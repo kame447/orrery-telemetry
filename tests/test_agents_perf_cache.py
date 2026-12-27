@@ -1101,11 +1101,15 @@ def test_stopped_codex_checks_configured_cli_once_per_poll(mixed_roster, http, m
     (root / "env.sh").write_text(f"export AGENTSTACK_CODEX_BIN={binary}\n")
     calls, available = [], server._codex_resume_available
     monkeypatch.setattr(server, "_codex_resume_available", lambda path: calls.append(path) or available(path))
+    builds, build = [], server.build_agents
+    monkeypatch.setattr(server, "build_agents", lambda *args, **kwargs: builds.append(1) or build(*args, **kwargs))
     assert _post_and_read(http, name)["resume_capability"] == "ready"
-    assert calls == [str(root)]
+    # A roster invalidated while it is built is built again. Each build may check once, not once per agent.
+    assert set(calls) == {str(root)} and len(calls) <= len(builds)
     binary.unlink()
+    checked = len(calls)
     assert _post_and_read(http, name)["resume_capability"] == "cli_missing"
-    assert len(calls) == 2
+    assert checked < len(calls) <= len(builds)
 
 
 def test_stopped_claude_rechecks_launch_under_original_id(mixed_roster, http):
@@ -2221,10 +2225,34 @@ def test_one_named_agent_does_not_read_every_registration(mixed_roster, http, mo
 
     monkeypatch.setattr(server, "_db", connect)
     assert len(http()["agents"]) == 102 and len(rows) > 300
+    monkeypatch.setattr(server, "tmux_state", lambda: sessions)
+    for name in sessions:
+        rows.clear()
+        assert server.history_binding_row(name)["name"] == name
+        assert len(rows) < 15, name
     for name in (*(names[program][0] for program in programs), *sessions, "Nobody"):
         rows.clear()
         assert len(http(f"/api/agents?name={name}")["agents"]) == (name != "Nobody")
         assert len(rows) < 15, name
+
+
+def test_bulk_scan_yields_once_even_when_readers_keep_arriving(monkeypatch):
+    calls = []
+    real_wait = server.wait
+
+    def observe(readers, *, timeout):
+        calls.append((len(readers), timeout))
+        return real_wait(readers, timeout=timeout)
+
+    monkeypatch.setattr(server, "wait", observe)
+    checkpoint = server._bulk_checkpoint()
+    checkpoint()  # A reader may arrive after the scan has started.
+    with ThreadPoolExecutor(1) as pool, server._interactive_read():
+        pool.submit(checkpoint).result(timeout=2)
+        for _ in range(5):
+            with server._interactive_read():
+                checkpoint()
+    assert calls == [(1, 0.3)]
 
 
 def test_a_read_of_one_registration_does_not_answer_for_another(roster_world):
@@ -2426,3 +2454,121 @@ def test_the_phone_reads_the_same_graph_without_edges_or_resume_checks(mixed_ros
         assert instance or all(rows[name]["act_state"] == "ask" for name in live)
         assert rows[old]["retired"] and len(shown["graph"]["spawn"]) == 1
     assert old not in named_rows(agents)
+
+
+@pytest.mark.parametrize("view", ["graph", "monitor"])
+def test_due_panes_are_read_together_and_missing_targets_fall_back(roster_world, monkeypatch, view):
+    runtime = server._roster_runtime
+    db, _, _, sessions = roster_world(0, running=3)
+    monkeypatch.setattr(server, "_roster_runtime", runtime)
+    names = list(sessions)
+    for i, session in enumerate(sessions.values()):
+        session.update(server_pid="40", pane_pid=100 + i, session_id=f"${i}")
+    monkeypatch.setattr(server, "_rt_cache", {})
+    monkeypatch.setattr(server, "_human_wait_captures", {})
+    monkeypatch.setattr(server, "_provider_captures", {})
+    monkeypatch.setattr(server, "_agent_process_alive", lambda *_: True)
+    monkeypatch.setattr(server, "tmux_state", lambda: sessions)
+    monkeypatch.setattr(server, "_stall_parent", lambda *_: "")
+    monkeypatch.setattr(server, "_runtime_screen", lambda target, *args: fallback.append(target) or "Ready")
+    batches, fallback = [], []
+
+    def batch(inventory, captures, variables):
+        batches.append(set(captures))
+        assert not variables
+        # A changed target is explicitly unavailable. Only an omitted target is retried.
+        return {names[0]: "Ready", names[1]: None}, {}
+
+    monkeypatch.setattr(server, "_legacy_tmux_consumer", lambda: SimpleNamespace(dashboard_observations=batch))
+    if view == "graph":
+        enable_instance_scope(db, monkeypatch)
+        server.graph_payload(1, True, reader=True)
+    else:
+        server._provider_stall_samples([])
+    assert batches == [set(names)]
+    assert len(fallback) == 1 and names[2] in fallback[0]
+
+
+@pytest.mark.parametrize("view", ["roster", "graph", "monitor"])
+def test_empty_pane_list_never_reads_unrelated_commands(roster_world, monkeypatch, view):
+    db, _, _, sessions = roster_world(0, running=1)
+    name = next(iter(sessions))
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE agents SET program='dsh'")
+    replies = {"list-sessions": server.SEP.join((name, "1", "2")), "list-panes": "", "list-clients": ""}
+    inventory, _ = server._read_tmux_state(lambda args: replies[args[0]])
+    assert inventory[name]["pane_pid"] == 0
+    sessions.update(inventory)
+    tree = server._parse_process_tree("1 0 init\n20 1 node\n21 1 node\n")
+    monkeypatch.setattr(server, "tmux_state", lambda: sessions)
+    monkeypatch.setattr(server, "_process_tree_snapshot", lambda: tree)
+    monkeypatch.setattr(server, "_NATIVE_COMMAND_CACHE", {})
+    calls = []
+
+    def capture(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=1, stdout="")
+
+    monkeypatch.setattr(server.subprocess, "run", capture)
+    if view == "roster":
+        server.build_agents()
+    elif view == "graph":
+        enable_instance_scope(db, monkeypatch)
+        server.graph_payload(1, True, reader=True)
+    else:
+        server._provider_stall_samples([])
+    assert not [argv for argv in calls if argv[0] == "ps"]
+
+
+def test_pane_commands_share_ps_without_reusing_expired_or_unrelated_rows(monkeypatch):
+    sessions = {name: {"pane_pid": pid} for pid, name in enumerate(("Deep", "Hermes", "Other"), 10)}
+    agents = {"Deep": {"program": "dsh"}, "Hermes": {"program": "hermes"}, "Other": {"program": "claude"}}
+    sessions["Deep"]["pane_pid"] = 9
+    tree = server._parse_process_tree("9 1 bash\n10 9 node\n11 1 hermes\n12 1 node\n")
+    calls = []
+
+    def ps(argv, **options):
+        assert "-ww" in argv
+        calls.append(argv[2])
+        if argv[2] == "10,11":
+            return SimpleNamespace(returncode=0, stdout="10 node /x/node_modules/@deepseek-ai/dsh/lib/bin.js\n12 node\n")
+        return SimpleNamespace(returncode=0, stdout="hermes")
+
+    monkeypatch.setattr(server, "_NATIVE_COMMAND_CACHE", {10: (-10, "old")})
+    monkeypatch.setattr(server.subprocess, "run", ps)
+    server._read_pane_commands(sessions, agents, tree)
+    assert server._agent_process_alive(10, tree, "dsh")
+    assert server._agent_process_alive(11, tree, "hermes")
+    server._read_pane_commands(sessions, agents, tree)
+    assert calls == ["10,11", "11"]
+    assert set(server._NATIVE_COMMAND_CACHE) == {10, 11}
+
+
+def test_graph_reuses_unchanged_receipts_but_rechecks_ownership(roster_world, monkeypatch):
+    db, runtime, _, sessions = roster_world(0, running=1)
+    enable_instance_scope(db, monkeypatch)
+    monkeypatch.setattr(server, "_agent_process_alive", lambda *_: True)
+    monkeypatch.setattr(server, "tmux_state", lambda: sessions)
+    reads, contexts = [], []
+    read = server.claude_history._history_regular_json
+    monkeypatch.setattr(server.claude_history, "_history_regular_json", lambda p: reads.append(p) or read(p))
+    monkeypatch.setattr(server, "_session_context_fields", lambda row, *_: contexts.append(row["name"]) or {})
+
+    def refresh():
+        contexts.clear()
+        reads.clear()
+        server.graph_payload(1, True, reader=True)
+        return contexts.copy()
+
+    index = runtime / "session_index"
+    claim = json.loads((index / "1.json").read_text())
+    assert refresh() == list(sessions)
+    assert refresh() == list(sessions)
+    assert not reads
+    rival = index / "9999.json"
+    private_json(rival, dict(claim, agent_id=9999, agent_name="Rival", registered_by="Rival"))
+    assert refresh() == []
+    rival.unlink()
+    assert refresh() == list(sessions)
+    private_json(index / "1.json", dict(claim, registered_by="Rival"))
+    assert refresh() == []

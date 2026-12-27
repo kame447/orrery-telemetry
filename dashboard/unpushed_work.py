@@ -1,149 +1,231 @@
-"""Where one agent worked, and what there is not pushed yet.
+"""Read a local agent's reserved worktrees once, when its card opens.
 
-Read only, on request, for the cockpit on this computer. The places come from
-the agent's file reservations (released ones included); its working folder is
-often a shared checkout and says nothing about where the work is. The answer
-names folders, never paths, file names or commit text.
+The launch directory can differ from the checkout where work remains. Use
+reservation history, including released entries, and return display names only.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
+import time
 
+
+HEADER = "X-Orrery-Unpushed-Work"
 MAX_PLACES = 5
 MAX_SHARED_NAMES = 3
 GIT_TIMEOUT = 2.0
-_GLOB = re.compile(r"[*?\[]")
-_DRIVER = re.compile(r"filter\.([A-Za-z0-9_-]+)\.(?:clean|process)\Z", re.IGNORECASE)
+REQUEST_BUDGET = 5.0
 
 
-def _git(root, *args):
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
-    done = subprocess.run(
-        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
-         "-C", root, *args],
-        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=GIT_TIMEOUT, check=True)
-    if done.stderr and not done.stdout:
-        # Git skips a folder it cannot read with a warning and exit 0, so an
-        # empty answer means unknown. Never pass on the path it names.
-        raise OSError
-    return done.stdout.decode("utf-8", "replace")
+@dataclass(frozen=True)
+class _Place:
+    folder: Path
+    state: str
+    git_dir: Path | None = None
+    repository: str | None = None
 
 
-def _place(pattern, seen):
-    """(kind, folder) that holds a reserved path; None when it names no folder."""
-    if not isinstance(pattern, str) or not os.path.isabs(pattern) or "\0" in pattern:
+def _boundary(path, roots):
+    return next((root for root in roots if path.is_relative_to(root)), None)
+
+
+def _git_pointer(file, prefix, roots):
+    """A linked worktree's gitdir and commondir must also be in scope."""
+    info = file.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+        raise ValueError
+    line = os.fsdecode(file.read_bytes()).rstrip("\r\n")
+    if not line.startswith(prefix) or not line[len(prefix):]:
+        raise ValueError
+    target = Path(os.path.abspath(file.parent / line[len(prefix):]))
+    if _boundary(target, roots) is None or target.resolve(strict=True) != target or not target.is_dir():
+        raise ValueError
+    return target
+
+
+def _locate(pattern, roots):
+    """Walk the literal part of a reservation without following links or expanding globs."""
+    if not isinstance(pattern, str) or not pattern.isprintable():
         return None
     path = Path(pattern)
-    parts = path.parts
-    cut = next((i for i, part in enumerate(parts) if _GLOB.search(part)), None)
-    folder = Path(*parts[:cut]) if cut else path.parent
-    if folder not in seen:
-        seen[folder] = _resolve(folder)
-    return seen[folder]
-
-
-def _resolve(folder):
-    missing = None
-    for candidate in (folder, *folder.parents):
-        if not candidate.is_dir():
-            missing = candidate
-        elif (candidate / ".git").exists():
-            return "git", str(candidate)
-    return ("missing", str(missing)) if missing else ("not_git", str(folder))
-
-
-def _uncommitted(root):
-    """True or False, or None when Git would have to run an external filter."""
-    try:
-        names = _git(root, "config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process)$").split()
-    except subprocess.CalledProcessError as error:
-        if error.returncode != 1:
-            raise
-        names = []
-    matches = [_DRIVER.match(name) for name in names]
-    if not all(matches):
+    if not path.is_absolute() or ".." in path.parts:
         return None
-    drivers = sorted({match[1] for match in matches})
-    if drivers and _git(root, "ls-files", "--", *(f":(top,attr:filter={name})" for name in drivers)):
+    glob = next((i for i, part in enumerate(path.parts) if re.search(r"[*?\[]", part)), None)
+    if glob is not None:
+        path = Path(*path.parts[:glob])
+    boundary = _boundary(path, roots)
+    if boundary is None:
         return None
-    return bool(_git(root, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=all"))
 
-
-def _inspect(place):
-    kind, root = place
-    result = {"folder": os.path.basename(root) or root, "state": kind, "unpushed": None,
-              "uncommitted": None, "detached": False, "upstream": False}
-    if kind != "git":
-        return result
-    try:
-        head = _git(root, "rev-parse", "--symbolic-full-name", "HEAD").strip()
-        result["detached"] = head == "HEAD"
-        if not result["detached"]:
-            result["upstream"] = bool(_git(root, "for-each-ref", "--format=%(upstream)", head).strip())
-        if _git(root, "remote").strip():
-            result["unpushed"] = int(_git(root, "rev-list", "--count", "HEAD", "--not", "--remotes"))
+    folder = boundary
+    for part in path.relative_to(boundary).parts:
+        child = folder / part
+        leaf = child == path and glob is None
+        try:
+            mode = child.lstat().st_mode
+        except FileNotFoundError:
+            if leaf:  # the file itself need not exist
+                break
+            return _Place(child, "missing")
+        if stat.S_ISLNK(mode):
+            return None
+        if stat.S_ISDIR(mode):
+            folder = child
+        elif leaf:
+            break
         else:
-            result["state"] = "no_remote"
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return {**result, "state": "unavailable"}
-    try:
-        result["uncommitted"] = _uncommitted(root)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return result
+            return None
+
+    candidate = folder
+    while True:
+        marker = candidate / ".git"
+        try:
+            mode = marker.lstat().st_mode
+        except FileNotFoundError:
+            if candidate == boundary:
+                return _Place(folder, "not_git")
+            candidate = candidate.parent
+            continue
+        git_dir = marker if stat.S_ISDIR(mode) else _git_pointer(marker, "gitdir: ", roots)
+        common = git_dir
+        if os.path.lexists(git_dir / "commondir"):
+            common = _git_pointer(git_dir / "commondir", "", roots)
+        if (common / "objects").is_symlink() or os.path.lexists(common / "objects/info/alternates"):
+            return None
+        return _Place(candidate, "git", git_dir, common.parent.name if common.name == ".git" else None)
 
 
-def _repository(root):
+def _uncommitted(git):
+    # A status refresh can run a clean/process driver. A configured driver
+    # such as Git LFS need not make unrelated checkouts unreadable.
     try:
-        common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
-    except (OSError, subprocess.SubprocessError):
+        names = git("config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process)$")
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        names = b""
+    drivers = set()
+    for name in filter(None, names.split(b"\0")):
+        match = re.fullmatch(rb"filter\.([a-zA-Z0-9_.-]+)\.(clean|process)", name)
+        if not match:
+            return None
+        drivers.add(match[1].decode("ascii"))
+    if drivers and git("ls-files", "--", *(f":(top,attr:filter={driver})" for driver in sorted(drivers))):
         return None
-    return common.parent.name if common.name == ".git" else common.name.removesuffix(".git")
+    return bool(git("status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=all"))
 
 
-def _shared_with(db, agent_id, place, seen):
-    """Other agents that reserved files in the same place, newest first."""
-    root = place[1]
+def _inspect(place, deadline):
+    row = {"folder": place.folder.name, "state": place.state, "unpushed": None, "uncommitted": None}
+    if place.git_dir is None:
+        return row
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="",
+               GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+
+    def git(*args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        done = subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+             "-C", str(place.folder), f"--git-dir={place.git_dir}", f"--work-tree={place.folder}", *args],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=True, timeout=min(GIT_TIMEOUT, remaining))
+        if done.stderr and not done.stdout:
+            # Git skips a folder it cannot read with a warning and exit 0, so
+            # an empty answer means unknown. Never pass on the path it names.
+            raise OSError
+        return done.stdout
+
+    try:
+        if not git("remote").strip():
+            row["state"] = "no_remote"
+        elif not git("for-each-ref", "--count=1", "--format=%(objectname)", "refs/remotes/").strip():
+            row["state"] = "no_remote_refs"
+        else:
+            row["unpushed"] = int(git("rev-list", "--count", "HEAD", "--not", "--remotes"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        row["state"] = "unavailable"
+    try:
+        row["uncommitted"] = _uncommitted(git)
+    except (OSError, subprocess.SubprocessError):
+        pass  # The commit count is still useful.
+    return row
+
+
+def _shared(db, agent_id, project_id, place, locate):
+    if place.git_dir is None:
+        return []
+    root = str(place.folder)
     names = {}
     for name, pattern in db.execute(
             "SELECT a.name, r.path_pattern FROM file_reservations r JOIN agents a ON a.id = r.agent_id "
-            "WHERE r.agent_id != ? AND r.path_pattern >= ? AND r.path_pattern < ? "
+            "WHERE r.project_id = ? AND a.project_id = r.project_id AND r.agent_id != ? "
+            "AND a.program != 'peer-mail' AND (r.path_pattern = ? OR instr(r.path_pattern, ?) = 1) "
             "GROUP BY a.name, r.path_pattern ORDER BY MAX(r.id) DESC",
-            (agent_id, root, root + "\U0010ffff")):
-        if name not in names and _place(pattern, seen) == place:
+            (project_id, agent_id, root, root + os.sep)):
+        if name not in names and locate(pattern) == place:
             names[name] = True
     return list(names)
 
 
-def collect(open_mail, agent_id):
-    """The payload for one agent. No reservation means unknown, never zero."""
-    seen, places, shared = {}, {}, {}
+def collect(open_mail, project, name, allowed_roots):
+    """Resolve the owner and its reservations in one read-only Mail snapshot."""
+    deadline = time.monotonic() + REQUEST_BUDGET
+    roots = sorted(map(Path, allowed_roots), key=lambda root: len(root.parts), reverse=True)
+
+    @lru_cache(maxsize=512)
+    def locate(pattern):
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        try:
+            return _locate(pattern, roots)
+        except (OSError, RuntimeError, ValueError):
+            return None
+
     with open_mail() as db:
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        # A name shared across projects does not identify a unique roster row.
+        owners = db.execute(
+            "SELECT a.id, a.project_id, p.human_key, a.program FROM agents a "
+            "JOIN projects p ON p.id = a.project_id WHERE a.name = ? COLLATE BINARY LIMIT 2", (name,)
+        ).fetchall()
+        if len(owners) != 1:
+            return None
+        agent_id, project_id, key, program = owners[0]
+        if not project or key != project or program == "peer-mail":
+            return None
+        places = {}
+        unchecked = False
         for (pattern,) in db.execute(
-                "SELECT path_pattern FROM file_reservations WHERE agent_id = ? "
-                "GROUP BY path_pattern ORDER BY MAX(id) DESC", (agent_id,)):
-            if (place := _place(pattern, seen)) is not None:
+                "SELECT path_pattern FROM file_reservations WHERE project_id = ? AND agent_id = ? "
+                "GROUP BY path_pattern ORDER BY MAX(id) DESC", (project_id, agent_id)):
+            place = locate(pattern)
+            if place is not None and place.folder.name:
                 places[place] = True
-        # Work can only be left in a folder that still exists, so those come first.
-        ordered = sorted(places, key=lambda place: place[0] != "git")
-        shown = ordered[:MAX_PLACES]
-        for place in shown:
-            shared[place] = _shared_with(db, agent_id, place, seen) if place[0] == "git" else []
-    with ThreadPoolExecutor(max_workers=MAX_PLACES) as pool:
-        rows = list(pool.map(_inspect, shown))
-    folders = [row["folder"] for row in rows]
-    for place, row in zip(shown, rows):
-        row["repository"] = (_repository(place[1])
-                             if place[0] == "git" and folders.count(row["folder"]) > 1 else None)
-        row["shared_with"] = shared[place][:MAX_SHARED_NAMES]
-        row["shared_more"] = len(shared[place]) - len(row["shared_with"])
-    return {"known": bool(rows), "source": "file_reservations", "places": rows,
-            "more": len(ordered) - len(shown),
+            else:
+                unchecked = True
+        shown = list(places)[:MAX_PLACES]
+        shared = [_shared(db, agent_id, project_id, place, locate) for place in shown]
+
+    # Do not hold the Mail snapshot open while waiting for Git.
+    rows = []
+    folders = [place.folder.name for place in shown]
+    for place, names in zip(shown, shared):
+        row = _inspect(place, deadline)
+        row["repository"] = place.repository if folders.count(row["folder"]) > 1 else None
+        row["shared_with"] = names[:MAX_SHARED_NAMES]
+        row["shared_more"] = len(names) - len(row["shared_with"])
+        rows.append(row)
+    return {"ok": True, "name": name, "known": bool(rows), "source": "file_reservations",
+            "places": rows, "more": len(places) - len(rows), "unchecked": unchecked,
             "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}

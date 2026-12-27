@@ -1,242 +1,395 @@
-"""#472: where an agent worked and what is not pushed, for this computer only."""
+"""A local card asks about one agent's reserved worktrees, only when opened."""
 from __future__ import annotations
 
+from datetime import datetime
 import http.client
 import json
 import os
+from pathlib import Path
 import sqlite3
 import subprocess
 import threading
-from http.server import ThreadingHTTPServer
 
 import pytest
 
-from dashboard import mobile_relay, server, unpushed_work
+from _dashboard_http_fixture import dashboard_http_fixture
+from dashboard import mobile_relay, server
 
 
-def git(folder, *args):
-    env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
-           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
-    return subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid",
-                           "-C", str(folder), *args], env=env, check=True, capture_output=True, text=True).stdout
+ROUTE = "/api/unpushed-work"
+TARGET = ROUTE + "?name=CopperFixture"
+HEADER = "X-Orrery-Unpushed-Work"
 
 
-def commit(folder, name="file.txt"):
-    (folder / name).write_text(name)
-    git(folder, "add", name)
-    git(folder, "commit", "-qm", "secret subject")
+def git(directory, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TEMPLATE_DIR="")
+    return subprocess.run(
+        ["git", "-C", str(directory), "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+         *args], env=env, capture_output=True, check=True).stdout
+
+
+def commit(repo, name):
+    (repo / name).write_text(name)
+    git(repo, "add", name)
+    git(repo, "commit", "-qm", "private subject")
+
+
+def repository(root, name="launch"):
+    git(root, "init", "-q", "-b", "main", name)
+    repo = root / name
+    commit(repo, "tracked")
+    # Model a last fetch with local refs only. No server or network is involved.
+    git(repo, "remote", "add", "origin", "fixture-remote")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return repo
 
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
-    root = (tmp_path / "work").resolve()
+    home = tmp_path.resolve()
+    root = home / "allowed"
     root.mkdir()
-    git(root, "init", "-q", "--bare", "-b", "main", "origin.git")
-    git(root, "clone", "-q", str(root / "origin.git"), "repo")
-    repo = root / "repo"
-    git(repo, "checkout", "-qb", "main")
-    commit(repo)
-    git(repo, "push", "-qu", "origin", "main")
-    path = tmp_path / "storage.sqlite3"
-    db = sqlite3.connect(path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "config"))
+    monkeypatch.setenv("AGENTSTACK_SPAWN_ROOTS", str(root))
+    monkeypatch.delenv("AGENTSTACK_DASHBOARD_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.setattr(server, "_INSTANCE_SCOPE", None)
+    monkeypatch.setattr(server, "DB_PATH", str(home / "fixture.db"))
+    monkeypatch.setattr(server, "PROJECT_KEY", "/fixture")
+    db = sqlite3.connect(server.DB_PATH, isolation_level=None)
     db.executescript("""
-        CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, human_key TEXT);
-        CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, last_active_ts TEXT);
-        CREATE TABLE file_reservations (id INTEGER PRIMARY KEY, project_id INTEGER, agent_id INTEGER,
-          path_pattern TEXT, released_ts TEXT);
-        INSERT INTO agents VALUES (1, 1, 'MossyCurie', '2026-12-23'), (2, 1, 'CalmBohr', '2026-12-23'),
-          (3, 1, 'IdleNoether', '2026-12-23');
+        CREATE TABLE projects (id INTEGER PRIMARY KEY, human_key TEXT);
+        CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, program TEXT);
+        CREATE TABLE file_reservations (id INTEGER PRIMARY KEY, project_id INTEGER,
+                                        agent_id INTEGER, path_pattern TEXT, released_ts TEXT);
+        INSERT INTO projects VALUES (1, '/fixture');
+        INSERT INTO agents VALUES (1, 1, 'CopperFixture', 'codex'), (2, 1, 'OtherFixture', 'claude'),
+                                  (3, 1, 'RemoteFixture', 'peer-mail');
     """)
-    monkeypatch.setattr(server, "DB_PATH", str(path))
 
-    def reserve(agent, *paths, released="2026-12-23"):
-        for item in paths:
-            db.execute("INSERT INTO file_reservations (project_id, agent_id, path_pattern, released_ts) "
-                       "VALUES (1, ?, ?, ?)", (agent, str(item), released))
-        db.commit()
-    yield root, repo, reserve
-    db.close()
+    def reserve(*paths, agent=1, project=1, released="2026-01-01"):
+        db.executemany("INSERT INTO file_reservations VALUES (NULL, ?, ?, ?, ?)",
+                       [(project, agent, str(path), released) for path in paths])
 
-
-def collect(agent=1):
-    return unpushed_work.collect(server._db, agent)
-
-
-def tree(repo, name, *args):
-    git(repo, "worktree", "add", "-q", *args, f"../{name}")
-    return repo.parent / name
-
-
-def test_released_reservations_lead_to_the_worktree_and_its_unpushed_commits(world):
-    root, repo, reserve = world
-    work = tree(repo, "feature", "-b", "feature")
-    commit(work, "one.txt")
-    commit(work, "two.txt")
-    (work / "draft.txt").write_text("draft")
-    reserve(1, work / "one.txt", work / "new" / "deep.txt", work / "src/**")
-    result = collect()
-    assert result["known"] is True and result["more"] == 0
-    [place] = result["places"]
-    assert place == {"folder": "feature", "repository": None, "state": "git", "unpushed": 2,
-                     "uncommitted": True, "detached": False, "upstream": False,
-                     "shared_with": [], "shared_more": 0}
-
-
-def test_each_state_is_told_apart(world):
-    root, repo, reserve = world
-    detached = tree(repo, "detached", "--detach")
-    commit(detached, "loose.txt")
-    git(root, "init", "-q", "-b", "main", "local")
-    commit(root / "local")
-    (root / "plain").mkdir()
-    reserve(1, repo / "file.txt", detached / "loose.txt", root / "local/file.txt",
-            root / "plain/a.txt", root / "gone/src/a.txt")
-    rows = {row["folder"]: row for row in collect()["places"]}
-    pick = lambda name: tuple(rows[name][key] for key in ("state", "unpushed", "detached", "upstream"))  # noqa: E731
-    assert pick("repo") == ("git", 0, False, True)
-    assert pick("detached") == ("git", 1, True, False)
-    assert pick("local") == ("no_remote", None, False, False)
-    assert pick("plain") == ("not_git", None, False, False)
-    assert pick("gone") == ("missing", None, False, False)
-    # Folders that can hold work come before the others.
-    assert {row["folder"] for row in collect()["places"][:3]} == {"repo", "detached", "local"}
-
-
-def test_no_usable_reservation_is_unknown_not_zero(world):
-    root, repo, reserve = world
-    reserve(3, "src/relative.py")
-    result = collect(3)
-    assert result["known"] is False and result["places"] == []
-
-
-def test_a_shared_worktree_names_the_other_agents(world):
-    root, repo, reserve = world
-    work, sibling = tree(repo, "shared", "-b", "a"), tree(repo, "shared-two", "-b", "b")
-    reserve(1, work / "a.txt")
-    reserve(2, sibling / "a.txt")
-    assert collect()["places"][0]["shared_with"] == []
-    reserve(2, work / "b.txt")
-    assert collect()["places"][0]["shared_with"] == ["CalmBohr"]
-
-
-def test_newest_places_first_and_the_rest_are_counted(world):
-    root, repo, reserve = world
-    for index in range(7):
-        reserve(1, tree(repo, f"w{index}", "-b", f"b{index}") / "a.txt")
-    result = collect()
-    assert [row["folder"] for row in result["places"]] == ["w6", "w5", "w4", "w3", "w2"]
-    assert result["more"] == 2
-
-
-def test_equal_folder_names_carry_the_repository(world):
-    root, repo, reserve = world
-    (root / "x").mkdir()
-    git(repo, "worktree", "add", "-q", "-b", "same", "../x/same")
-    (root / "other").mkdir()
-    git(root / "other", "init", "-q", "-b", "main", "same")
-    commit(root / "other/same")
-    reserve(1, root / "x/same/a.txt", root / "other/same/a.txt")
-    assert {row["repository"] for row in collect()["places"]} == {"repo", "same"}
-
-
-def test_reading_runs_no_filter_and_leaves_the_index_alone(world):
-    root, repo, reserve = world
-    marker = root / "filter-ran"
-    git(repo, "config", "filter.demo.clean", f"touch '{marker}'; cat")
-    reserve(1, repo / "file.txt")
-    index = repo / ".git/index"
-    os.utime(repo / "file.txt", (1, 1))
-    before = index.read_bytes()
-    # The driver is configured, but no file uses it: the answer is known.
-    assert collect()["places"][0]["uncommitted"] is False
-    (repo / ".gitattributes").write_text("*.txt filter=demo\n")
-    assert collect()["places"][0]["uncommitted"] is None
-    assert index.read_bytes() == before and not marker.exists()
-
-
-@pytest.mark.skipif(os.geteuid() == 0, reason="file modes do not restrict root")
-def test_a_folder_git_cannot_read_is_unknown_instead_of_clean(world):
-    _, repo, reserve = world
-    reserve(1, repo / "file.txt")
-    hidden = repo / "hidden"
-    hidden.mkdir()
-    (hidden / "note").write_text("draft")
-    hidden.chmod(0)
     try:
-        place = collect()["places"][0]
+        yield root, reserve, db
     finally:
-        hidden.chmod(0o700)
-    assert place["unpushed"] == 0 and place["uncommitted"] is None
-    assert collect()["places"][0]["uncommitted"] is True
-
-
-def test_a_slow_git_is_reported_as_not_checked(world, monkeypatch):
-    root, repo, reserve = world
-    reserve(1, repo / "file.txt")
-
-    def slow(*args, **kwargs):
-        assert kwargs["timeout"] <= 2
-        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
-    monkeypatch.setattr(unpushed_work.subprocess, "run", slow)
-    [place] = collect()["places"]
-    assert place["state"] == "unavailable" and place["unpushed"] is None
+        db.close()
 
 
 @pytest.fixture
-def ask():
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+def request_card(world):
+    httpd = dashboard_http_fixture(server)
+    worker = threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True)
+    worker.start()
 
-    def get(target="/api/unpushed-work?name=MossyCurie", **headers):
-        connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=30)
+    def request(path=TARGET, *, opt_in=True, headers=()):
+        connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
         try:
-            connection.request("GET", target, headers={k.replace("_", "-"): v for k, v in headers.items()})
+            connection.putrequest("GET", path)
+            if opt_in:
+                connection.putheader(HEADER, "1")
+            for key, value in headers:
+                connection.putheader(key, value)
+            connection.endheaders()
             response = connection.getresponse()
-            return response.status, response.read().decode()
+            return response.status, response.getheader("Cache-Control"), response.read()
         finally:
             connection.close()
-    yield get
-    httpd.shutdown()
-    httpd.server_close()
+
+    try:
+        yield request
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
 
 
-def test_the_answer_has_no_path_file_name_or_commit_text(world, ask):
-    root, repo, reserve = world
-    reserve(1, repo / "file.txt", root / "gone/src/a.txt")
-    status, body = ask()
-    assert status == 200 and json.loads(body)["name"] == "MossyCurie"
-    for secret in (str(root), "/", "file.txt", "a.txt", "secret subject"):
-        assert secret not in body, secret
+def read(request):
+    status, cache, body = request()
+    assert status == 200, (status, body)
+    assert cache == "no-store"
+    data = json.loads(body)
+    assert data["ok"] is True and data["name"] == "CopperFixture"
+    assert datetime.fromisoformat(data["checked_at"]).tzinfo is not None
+    return data
 
 
-def test_only_a_local_cockpit_page_may_ask(world, ask, monkeypatch):
-    monkeypatch.setattr(unpushed_work, "collect", lambda *_a: pytest.fail("must not read"))
-    for headers in ({"X_Forwarded_For": "100.64.0.2"}, {"X_Forwarded_Host": "mac.example.ts.net"},
-                    {"X_Forwarded_Proto": "https"}, {"Forwarded": "for=100.64.0.2"},
-                    {"Host": "mac.example.ts.net"}, {"Origin": "https://example.com"},
-                    {"Sec_Fetch_Site": "cross-site"}):
-        status, body = ask(**headers)
-        assert status in (400, 403), (headers, status, body)
-    monkeypatch.setattr(server, "ip_address", lambda _value: server.ipaddress.ip_address("192.0.2.7"))
-    assert ask()[0] == 403
+def test_released_worktree_not_the_clean_launch_folder(world, request_card):
+    root, reserve, _ = world
+    launch = repository(root)
+    work = root / "topic"
+    git(launch, "worktree", "add", "-qb", "topic", str(work))
+    commit(work, "one")
+    commit(work, "two")
+    (work / "draft").write_text("private draft")
+    reserve(work / "one", work / "two", work / "**")
+    reserve(work / "other", agent=2, released=None)
+    assert git(launch, "status", "--porcelain") == b""
+    assert git(launch, "rev-list", "--count", "HEAD", "--not", "--remotes") == b"0\n"
+    data = read(request_card)
+    assert data["known"] is True and data["more"] == 0
+    [row] = data["places"]
+    assert (row["folder"], row["state"], row["unpushed"]) == ("topic", "git", 2)
+    assert row["uncommitted"] is True and row["shared_with"] == ["OtherFixture"]
+    for private in ("/", "private", "fixture-remote", "tracked", "draft", "one", "two"):
+        assert private not in json.dumps(data)
 
 
-def test_other_surfaces_do_not_offer_it(world, ask):
-    route = "/api/unpushed-work"
-    assert route not in server._PEER_RELAY_ALLOWED_GET_PATHS
-    assert route not in mobile_relay.PEER_RELAY_ALLOWED_GET_PATHS
-    status, body = ask("/api/peer-relay/other/api/unpushed-work?name=MossyCurie")
+def test_counts_use_all_last_known_remote_refs_and_recheck_on_open(world, request_card):
+    root, reserve, _ = world
+    repo = repository(root)
+    reserve(repo / "tracked", released=None)
+    row = read(request_card)["places"][0]
+    assert row["unpushed"] == 0 and row["uncommitted"] is False
+    git(repo, "checkout", "-q", "--detach")
+    commit(repo, "loose")
+    assert read(request_card)["places"][0]["unpushed"] == 1
+    git(repo, "remote", "add", "other", "second-fixture")
+    git(repo, "update-ref", "refs/remotes/other/elsewhere", "HEAD")
+    (repo / "tracked").write_text("changed")
+    row = read(request_card)["places"][0]
+    assert row["unpushed"] == 0 and row["uncommitted"] is True
+    git(repo, "add", "tracked")
+    assert read(request_card)["places"][0]["uncommitted"] is True
+
+
+def test_no_comparison_is_unknown_even_when_status_is_known(world, request_card):
+    root, reserve, _ = world
+    git(root, "init", "-q", "-b", "main", "local")
+    repo = root / "local"
+    (repo / "tracked").write_text("new")
+    reserve(repo / "tracked")
+    row = read(request_card)["places"][0]
+    assert row["unpushed"] is None and row["uncommitted"] is True
+    commit(repo, "tracked")
+    row = read(request_card)["places"][0]
+    assert row["state"] == "no_remote" and row["unpushed"] is None and row["uncommitted"] is False
+    git(repo, "remote", "add", "origin", "empty-fixture")
+    row = read(request_card)["places"][0]
+    assert row["state"] == "no_remote_refs" and row["unpushed"] is None
+
+
+def test_recent_places_include_non_git_and_missing_folders(world, request_card):
+    root, reserve, _ = world
+    repo = repository(root)
+    reserve(repo / "tracked")
+    for number in range(5):
+        folder = root / f"f{number}"
+        folder.mkdir()
+        reserve(folder / "entry")
+    reserve(root / "gone" / "entry", root / "f2" / "later")
+    data = read(request_card)
+    assert data["more"] == 2
+    assert [row["folder"] for row in data["places"]] == ["f2", "gone", "f4", "f3", "f1"]
+    assert [row["state"] for row in data["places"]] == ["not_git", "missing", "not_git", "not_git", "not_git"]
+    assert all(row["unpushed"] is None and row["uncommitted"] is None for row in data["places"])
+
+
+def test_same_named_checkouts_and_other_reservers_stay_separate(world, request_card):
+    root, reserve, db = world
+    repo = repository(root)
+    (root / "nested").mkdir()
+    other = repository(root / "nested", "topic")
+    work = root / "topic"
+    git(repo, "worktree", "add", "-qb", "topic", str(work))
+    reserve(work / "a", other / "b")
+    db.execute("INSERT INTO projects VALUES (2, '/other')")
+    db.execute("INSERT INTO agents VALUES (4, 2, 'ElsewhereFixture', 'codex')")
+    reserve(work / "a", agent=4, project=2)
+    reserve(work / "a", agent=3)
+    reserve(other / "a", agent=2)
+    for agent in range(5, 9):
+        db.execute("INSERT INTO agents VALUES (?, 1, ?, 'codex')", (agent, f"Fixture{agent}"))
+        reserve(work / "b", work / "c", agent=agent)
+    rows = {row["repository"]: row for row in read(request_card)["places"]}
+    assert rows["topic"]["shared_with"] == ["OtherFixture"]
+    assert rows["launch"]["shared_with"] == ["Fixture8", "Fixture7", "Fixture6"]
+    assert rows["launch"]["shared_more"] == 1
+
+
+def test_unusable_reservations_never_fall_back_to_a_parent_or_launch(world, request_card, monkeypatch):
+    root, reserve, _ = world
+    outside = repository(root.parent, "allowed-other")
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    nested = root / "nested"
+    nested.mkdir()
+    (nested / ".git").symlink_to(outside / ".git", target_is_directory=True)
+    work = root / "linked"
+    git(outside, "worktree", "add", "-qb", "linked", str(work))
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(a))
+    for path in (None, "src/relative", outside / "tracked", root / ".." / outside.name / "tracked",
+                 root / "link/tracked", nested / "tracked", work / "tracked"):
+        if path:
+            reserve(path)
+        data = read(request_card)
+        assert data["known"] is False and data["places"] == []
+    assert calls == []
+
+
+def test_project_and_instance_owners_are_checked_before_reading(world, request_card, monkeypatch):
+    from bin.lib.instance_scope import InstanceScope
+
+    root, reserve, db = world
+    reserve(root / "file")
+    assert request_card(ROUTE + "?name=RemoteFixture")[0] == 404
+    assert request_card(ROUTE + "?name=MissingFixture")[0] == 404
+    db.executescript("""
+        CREATE TABLE mail_instances (id INTEGER PRIMARY KEY, instance_id TEXT);
+        INSERT INTO mail_instances VALUES (1, 'fixture-id');
+        CREATE TABLE namespace_metadata (key TEXT PRIMARY KEY, value TEXT);
+        INSERT INTO namespace_metadata VALUES ('scope_mode', 'instance');
+    """)
+    monkeypatch.setattr(server, "_INSTANCE_SCOPE", InstanceScope("/fixture", frozenset(), "fixture-id"))
+    assert read(request_card)["known"] is True
+    monkeypatch.setattr(server, "_INSTANCE_SCOPE", InstanceScope("/fixture", frozenset(), "other-id"))
+    assert request_card()[0] == 503
+    monkeypatch.setattr(server, "_INSTANCE_SCOPE", None)
+    db.execute("INSERT INTO projects VALUES (2, '/other')")
+    db.execute("INSERT INTO agents VALUES (4, 2, 'CopperFixture', 'codex')")
+    assert request_card()[0] == 404
+
+
+def test_only_explicit_local_card_requests_reach_mail(request_card, monkeypatch):
+    def unexpected():
+        pytest.fail("must reject before opening Mail")
+
+    monkeypatch.setattr(server, "_db", unexpected)
+    assert request_card(opt_in=False)[0] == 403
+    for key, value in ((HEADER, "1"), ("Origin", "https://example.invalid"), ("Forwarded", "for=proxy"),
+                       ("X-Forwarded-For", "192.0.2.1"), ("Referer", "https://example.invalid/"),
+                       ("X-Forwarded-Host", "relay.example.invalid"), ("X-Forwarded-Proto", "https"),
+                       ("Sec-Fetch-Site", "cross-site")):
+        assert request_card(headers=[(key, value)])[0] == 403
+    for query in ("", "?name=", "?name=../foo", "?name=CopperFixture&name=", "?name=CopperFixture&path="):
+        assert request_card(ROUTE + query)[0] == 400
+    monkeypatch.setattr(server, "_is_loopback_client", lambda _: False)
+    assert request_card()[0] == 403
+
+
+def test_other_surfaces_do_not_offer_it(request_card):
+    status, _, body = request_card("/api/peer-relay/other" + TARGET)
     assert status in (400, 403, 404), body
-    folder = os.path.dirname(server.__file__)
     for module in ("mobile_relay.py", "mobile_projection.py", "external_mcp.py"):
-        with open(os.path.join(folder, module), encoding="utf-8") as source:
-            text = source.read()
-        assert "unpushed" not in text, module
+        assert "unpushed" not in Path(server.__file__).with_name(module).read_text(encoding="utf-8"), module
 
 
-def test_unknown_agents_are_refused(world, ask):
-    for target in ("/api/unpushed-work", "/api/unpushed-work?name=NoSuchAgent",
-                   "/api/unpushed-work?name=MossyCurie&name=CalmBohr"):
-        assert ask(target)[0] == 404
+def test_a_slow_git_is_reported_as_not_checked(world, request_card, monkeypatch):
+    root, reserve, _ = world
+    repo = repository(root)
+    reserve(repo / "tracked")
+
+    def slow(command, **options):
+        assert 0 < options["timeout"] <= 2
+        raise subprocess.TimeoutExpired(command, options["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    [place] = read(request_card)["places"]
+    assert place["state"] == "unavailable" and place["unpushed"] is None
+    assert place["uncommitted"] is None
+
+
+def test_no_changes_to_the_ordinary_roster_or_peer_routes(world, request_card, monkeypatch):
+    assert ROUTE not in server._PEER_RELAY_ALLOWED_GET_PATHS
+    assert ROUTE not in mobile_relay.PEER_RELAY_ALLOWED_GET_PATHS
+    calls = []
+    monkeypatch.setattr(server, "build_agents", lambda *args, **kwargs: [{"name": "CopperFixture"}])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(a))
+    server.invalidate_display_reuse()
+    try:
+        status, _, body = request_card("/api/agents", opt_in=False)
+        assert status == 200 and b"unpushed" not in body and calls == []
+    finally:
+        server.invalidate_display_reuse()
+
+
+def test_filter_is_not_executed_and_index_is_unchanged(world, request_card):
+    root, reserve, _ = world
+    repo = repository(root)
+    reserve(repo / "tracked")
+    git(repo, "config", "filter.fixture.clean", "touch filter-ran; cat")
+    index = repo / ".git/index"
+    os.utime(repo / "tracked", (1, 1))
+    before = index.read_bytes()
+    assert read(request_card)["places"][0]["uncommitted"] is False
+    (repo / ".gitattributes").write_text("tracked filter=fixture\n")
+    row = read(request_card)["places"][0]
+    assert row["unpushed"] == 0 and row["uncommitted"] is None
+    assert not (repo / "filter-ran").exists() and index.read_bytes() == before
+
+
+@pytest.mark.parametrize("failure", ["rev-list", "status"])
+def test_a_failed_check_does_not_invent_a_zero_or_discard_the_other_result(
+        world, request_card, monkeypatch, failure):
+    root, reserve, _ = world
+    repo = repository(root)
+    commit(repo, "loose")
+    (repo / "draft").write_text("new")
+    reserve(repo / "draft")
+    run = subprocess.run
+
+    def limited(command, **options):
+        assert 0 < options["timeout"] <= 2
+        assert "--no-optional-locks" in command and "core.fsmonitor=false" in command
+        assert options["env"]["GIT_NO_LAZY_FETCH"] == "1"
+        assert "GIT_DIR" not in options["env"]
+        if failure in command:
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+        return run(command, **options)
+
+    monkeypatch.setenv("GIT_DIR", str(root / "not-a-checkout"))
+    monkeypatch.setattr(subprocess, "run", limited)
+    row = read(request_card)["places"][0]
+    if failure == "status":
+        assert row["unpushed"] == 1 and row["uncommitted"] is None
+    else:
+        assert row["unpushed"] is None and row["uncommitted"] is True
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="file modes do not restrict root")
+@pytest.mark.parametrize("tracked", [False, True])
+def test_a_folder_git_cannot_read_is_unknown_instead_of_clean(world, request_card, tracked):
+    root, reserve, _ = world
+    repo = repository(root)
+    reserve(repo / "tracked")
+    hidden = repo / "hidden"
+    hidden.mkdir()
+    if tracked:
+        commit(repo, "hidden/note")
+    (hidden / "note").write_text("draft")
+    hidden.chmod(0)
+    try:
+        row = read(request_card)["places"][0]
+    finally:
+        hidden.chmod(0o700)
+    assert row["unpushed"] == int(tracked) and row["uncommitted"] is None
+    assert read(request_card)["places"][0]["uncommitted"] is True
+
+
+def test_unchecked_distinguishes_no_history_from_only_skipped_reservations(world, request_card):
+    _, reserve, _ = world
+    reserve("other/private", agent=2)
+    empty = read(request_card)
+    assert empty["unchecked"] is False
+    reserve("private/relative")
+    data = read(request_card)
+    assert data["unchecked"] is True and data["known"] is False and data["places"] == []
+
+
+def test_skipped_reservations_add_only_a_flag_to_a_clean_result(world, request_card):
+    root, reserve, db = world
+    repo = repository(root)
+    reserve(repo / "tracked")
+    clean = read(request_card)
+    assert clean["unchecked"] is False and clean["places"][0]["unpushed"] == 0
+    link = root / "private-link"
+    link.symlink_to(repo, target_is_directory=True)
+    for path in (root.parent / "outside", link / "tracked", repo / "tracked" / "unreachable"):
+        reserve(path)
+        data = read(request_card)
+        assert data["unchecked"] is True
+        assert data == {**clean, "unchecked": True, "checked_at": data["checked_at"]}
+        db.execute("DELETE FROM file_reservations WHERE path_pattern = ?", (str(path),))
