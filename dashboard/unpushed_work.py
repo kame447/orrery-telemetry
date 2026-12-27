@@ -24,11 +24,16 @@ _DRIVER = re.compile(r"filter\.([A-Za-z0-9_-]+)\.(?:clean|process)\Z", re.IGNORE
 def _git(root, *args):
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
-    return subprocess.run(
+    done = subprocess.run(
         ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
          "-C", root, *args],
-        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=GIT_TIMEOUT, check=True).stdout.decode("utf-8", "replace")
+        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=GIT_TIMEOUT, check=True)
+    if done.stderr and not done.stdout:
+        # Git skips a folder it cannot read with a warning and exit 0, so an
+        # empty answer means unknown. Never pass on the path it names.
+        raise OSError
+    return done.stdout.decode("utf-8", "replace")
 
 
 def _place(pattern, seen):

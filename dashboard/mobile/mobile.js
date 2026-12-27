@@ -1,6 +1,13 @@
 /* Phone dashboard, with page-local history for authenticated Mail Readers. */
 (function(){
 'use strict';
+// Keep IME candidate keys out of shortcuts in both the shell and Reader panes.
+window.addEventListener('keydown',event=>{
+ if(!event.isComposing||!['Escape','Enter','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(event.key))return;
+ event.stopPropagation();
+ // Chromium clears search fields and cancels dialogs. Let Safari cancel its IME.
+ if(event.key==='Escape'&&navigator.userAgent.includes('Chrome/'))event.preventDefault();
+},true);
 if(location.pathname==='/reader-pane'){
  const parentView=window.OrreryMobilePane?.parent;
  if(parentView){
@@ -21,6 +28,71 @@ const tabletView=matchMedia('(min-width: 740px) and (min-height: 540px)');
 let readingView='graph',tabletLayout=tabletView.matches;
 let snapshot=null,kind='all',agentFilter='',desiredWindow='day',timer=0,active=null,pending=false,receivedAt=0,lastNotices=[];
 let lastRosterObserved=false,lastRosterFresh=false;
+const UI_VER_RE=/^[0-9a-f]{12}$/,UI_GUARD_PREFIX='orrery-ui-guard:';
+const initialUiVersion=(()=>{const v=document.querySelector?.('meta[name="orrery-ui-version"]')?.getAttribute('content')||'';return UI_VER_RE.test(v)?v:'';})();
+let updateBar=null,updateBarObserver=null,dismissedUiVersion='';
+function readUiGuard(){try{const r=window.name||'';return r.startsWith(UI_GUARD_PREFIX)?r.slice(UI_GUARD_PREFIX.length):'';}catch(_){return '';}}
+function writeUiGuard(v){try{const r=window.name||'';if(r&&!r.startsWith(UI_GUARD_PREFIX))return false;const n=v?UI_GUARD_PREFIX+v:'';window.name=n;return window.name===n;}catch(_){return false;}}
+function hasPendingWork(){return Boolean(window.OrreryStickers?.pending?.()||window.OrreryMobileTerminal?.switchPending?.());}
+function hasUnsentLoss(){return Boolean(hasPendingWork()||document.querySelector('#terminal-text')?.value?.trim()||document.querySelector('#spawn-task')?.value?.trim());}
+function isSafeAutoReload(){
+ if(document.hidden||document.querySelector('dialog[open],.workspace-card')||hasPendingWork())return false;
+ if(document.querySelector('#settings')?.hidden===false||document.activeElement?.matches?.('input,textarea,[contenteditable]')||document.querySelector('#spawn-task')?.value?.trim())return false;
+ try{if(window.getSelection?.()?.isCollapsed===false)return false;}catch(_){}
+ return true;
+}
+function placeUpdateBar(){
+ if(!updateBar)return;
+ // Modal order survives blur and can differ from DOM order.
+ const host=window.OrreryMobileBack.topDialog()||document.body;
+ if(updateBar.parentElement!==host)host.append(updateBar);
+ try{
+  if(updateBar.showPopover&&updateBar.matches(':popover-open'))updateBar.hidePopover();
+  updateBar.showPopover?.();
+ }catch(_){}
+}
+document.addEventListener('toggle',event=>{
+ if(updateBar&&event.target!==updateBar&&event.newState==='open'&&event.target.hasAttribute('popover'))placeUpdateBar();
+},true);
+function reloadFromBar(version){
+ if(document.querySelector('dialog.sticker-deck[open]'))history.replaceState(history.state,'',location.pathname+location.search+'#stickers');
+ else if(document.querySelector('#terminal-sheet[open]')){
+  const n=window.OrreryMobileTerminal?.current?.()||'';
+  let writable=false;try{sessionStorage.setItem('orrery-p','1');writable=sessionStorage.getItem('orrery-p')==='1';sessionStorage.removeItem('orrery-p');}catch(_){}
+  if(!writable&&/^[A-Za-z][A-Za-z0-9_-]{0,95}$/.test(n))history.replaceState(history.state,'',location.pathname+location.search+'#notify='+n);
+ }
+ writeUiGuard(version);window.location.reload();
+}
+function hideUpdateBar(){
+ delete document.documentElement.dataset.uiUpdate;
+ updateBarObserver?.disconnect();updateBarObserver=null;
+ if(updateBar){try{if(updateBar.matches?.(':popover-open'))updateBar.hidePopover();}catch(_){}updateBar.remove();updateBar=null;}
+}
+function showUpdateBar(version){
+ if(dismissedUiVersion===version)return;
+ if(!updateBar){
+  updateBar=node('div','ui-update-bar');updateBar.setAttribute('role','status');
+  if(typeof updateBar.showPopover==='function')updateBar.setAttribute('popover','manual');
+  const label=node('span','','ORRERY was updated'),btn=node('button','ui-update-reload','Reload'),close=node('button','ui-update-dismiss','×');
+  btn.type=close.type='button';close.setAttribute('aria-label','Dismiss update notice');
+  btn.onclick=()=>reloadFromBar(updateBar.dataset.version||'');
+  close.onclick=()=>{dismissedUiVersion=updateBar?.dataset.version||'';hideUpdateBar();};
+  updateBar.append(label,btn,close);
+  updateBarObserver=new MutationObserver(rs=>{if(!updateBar.isConnected||rs.some(r=>r.attributeName==='open'&&r.target.tagName==='DIALOG'))placeUpdateBar();});
+  updateBarObserver.observe(document.body,{subtree:true,childList:true,attributeFilter:['open']});
+ }
+ updateBar.dataset.version=version;document.documentElement.dataset.uiUpdate='1';
+ const loss=hasUnsentLoss();
+ updateBar.children[0].textContent=loss?'Unsent text will be lost':'ORRERY was updated';
+ updateBar.children[1].textContent=loss?'Reload anyway':'Reload';
+ placeUpdateBar();
+}
+function noteUiVersion(version){
+ if(!initialUiVersion||!UI_VER_RE.test(version||'')){hideUpdateBar();return;}
+ if(version===initialUiVersion){if(readUiGuard())writeUiGuard('');hideUpdateBar();return;}
+ if(!readUiGuard()&&isSafeAutoReload()&&writeUiGuard(version)){window.location.reload();return;}
+ showUpdateBar(version);
+}
 const mailRef=a=>a&&typeof a.mail_instance_id==='string'&&/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.test(a.mail_instance_id)&&Number.isSafeInteger(a.mail_agent_id)&&a.mail_agent_id>0?{mail_instance_id:a.mail_instance_id,mail_agent_id:a.mail_agent_id}:null;
 function markRef(element,value){
  if(typeof value?.name==='string')element.dataset.agentName=value.name;
@@ -206,6 +278,17 @@ window.OrreryMobileGraph={
  pickWith(callback){network.pickNode=callback;},
  resize(){if(network.svg.clientHeight&&network.svg.clientWidth){if(network.userView)network.applyView();else network.fit();}},
 };
+function mailOnly(agent){
+ return agent?.terminal!==true&&(agent?.mail_only===true||agent?.program==='orrery-dot'||agent?.program==='orrery-muse');
+}
+function showAgentActivity(name,filter){
+ if($('#message-sheet').open)clearDetail();
+ if($('#pair-sheet').open)clearPair();
+ window.OrreryMobileWorkspace?.showActivity?.();
+ graphFullscreen?.exit();setGraphSearch(false);
+ agentFilter=name;kind=filter;syncFilters();showView('activity');renderActivity();
+ $('#activity').scrollTop=0;$('#agent-filter').focus({preventScroll:true});
+}
 function openGraphAgent(name,returnFocus,mailNode){
  const terminal=window.OrreryMobileTerminal,status=$('#graph-reader-status');
  if(mailNode?.choices){
@@ -219,6 +302,10 @@ function openGraphAgent(name,returnFocus,mailNode){
   nodeReader?.open(mailNode,{trigger:()=>returnFocus?.isConnected?returnFocus:network.elements.node.get(name)?.grp,
    available:snapshot?.capabilities?.mail_node_history===1&&mailNode.isRemote!==true});
   return;
+ }
+ if(mailOnly(findAgentEntry(name)?.agent)){
+  status.hidden=true;
+  showAgentActivity(name,'mail');return;
  }
  status.hidden=terminal?.available()===true;
  if(!status.hidden){status.textContent='Reader is unavailable. Check Phone access on the desktop.';return;}
@@ -389,6 +476,7 @@ window.OrreryMobileProfile={forName:readerProfile,offHelp,paintPermissions,paint
  harness:value=>HARNESS_LABELS[value]||'',browser:value=>BROWSER_LABELS[value]||'',
  agent:name=>findAgentEntry(name)?.agent||null,
  target:name=>findAgentEntry(name),
+ mailOnly,showAgentActivity,
  localMachine:()=>localPeerMachine(),
  snapshotRefreshing:()=>snapshot?.refreshing===true,
  refreshPermissions:refreshNow,face(name,model){const e=face(readerProfile(name,model)||findAgentEntry(name)?.agent||{name},1);e.setAttribute('aria-hidden','true');return e;}};
@@ -452,6 +540,10 @@ function eventMachine(name,fallback){
  }
  return fallback||localPeerMachine();
 }
+function mailParty(name,machine=eventMachine(name)){
+ if(!machine)return name;
+ return machine.isLocal?shortAgentName(name):shortAgentName(name)+'@'+remoteMailKey(machine);
+}
 function machineDisplayName(machine){return machine?String(machine.name||machine.slug||machine.peer_id||''):'';}
 function machineForAgentName(name){
  const raw=String(name),at=raw.lastIndexOf('@');
@@ -497,6 +589,7 @@ async function remoteMailLoad(mode='latest'){
      const fromMachine=eventMachine(event.source,source.machine);
      const toMachine=eventMachine(event.target,source.machine);
      fetched.push({...event,_relay:source.prefix,
+      _parties:[mailParty(event.source,fromMachine),mailParty(event.target,toMachine)],
       _from:shortAgentName(event.source),_to:shortAgentName(event.target),
       _fromMachine:machineDisplayName(fromMachine),_toMachine:machineDisplayName(toMachine),
       _fromColor:fromMachine&&fromMachine.color?String(fromMachine.color):'',
@@ -580,11 +673,15 @@ function renderActivity(){
   [a.displayName||'',a.provider||'',a.model||'',a.isRemote?1:0,a.machineSlug||'',a.machineName||'',a.machineColor||'',a.qualified_name||''].join('\u0000'));
  const visual=name=>visuals.get(name)||'';
  const base=JSON.stringify([merged,snapshot.window,mailPage?.window||'',kind,agentFilter,mergedNote]);
+ // The roster can drop a past agent while its Mail filter is still active.
+ const exactMail=agentFilter&&mailParty(agentFilter);
  const rows=[];let previousMailMinute=null;const seenKeys=new Set(),duplicateCounts=new Map();
  if(mergedNote)rows.push({key:'note',sig:mergedNote,repeat:null,build:()=>node('p','empty',mergedNote)});
  for(const e of events){
   if(kind!=='all'&&e.type!==kind)continue;
-  if(agentFilter){
+  if(exactMail&&e.type==='mail'){
+   if(!(e._parties||[mailParty(e.source),mailParty(e.target)]).includes(exactMail))continue;
+  }else if(agentFilter){
    const baseName=agentFilter.split('@')[0];
    if(![e._from,e._to,e.source,e.target,e._agentName,e._targetName,e.name].filter(Boolean).some(n=>n===agentFilter||n.split('@')[0]===baseName))continue;
   }
@@ -872,8 +969,7 @@ function render(data){
   const status=node('span','attention-status');status.append(icon(review?'review':'unknown'));
   row.append(face(a),node('span','name',a.name),status);
   row.onclick=()=>{
-   agentFilter=a.name;kind='all';syncFilters();showView('activity');renderActivity();
-   $('#activity').scrollTop=0;$('#agent-filter').focus({preventScroll:true});
+   showAgentActivity(a.name,mailOnly(a)?'mail':'all');
   };
   attention.append(row);
  }
@@ -982,6 +1078,7 @@ async function poll(){
   }else{
    retryCount=0;refreshCount=0;fastRefresh=false;
   }
+  noteUiVersion(data.ui_version);
   render(data);
   if(switched.size)nextDelay=2000;
  }catch(_){
@@ -1120,6 +1217,11 @@ async function openMessage(event,period,relay=''){
  clearDetail(false);const generation=detailGeneration,controller=new AbortController();detailController=controller;
  const sheet=$('#message-sheet');if(!sheet.open)sheet.showModal();
  $('#message-route').textContent=(event._from||event.source)+' → '+(event._to||event.target)+' · '+time(event.event_at)+' · '+event.kind;
+ // Pair pages also carry names local to the machine serving the message.
+ if(relay&&!event._parties){
+  const origin={slug:decodeURIComponent(relay.split('/').pop())};
+  event={...event,_parties:[event.source,event.target].map(n=>mailParty(n,eventMachine(n,origin)))};
+ }
  globalThis.OrreryMobileTerminal?.mail(event);
  $('#message-status').textContent='Loading one message…';
  const timeout=setTimeout(()=>controller.abort(),8000);
@@ -1439,7 +1541,7 @@ window.addEventListener('popstate',event=>{
  if(count()>depth())event.stopImmediatePropagation();
  for(let n;(n=count())>depth();){dismiss();if(count()===n)break;}
 },true);
-window.OrreryMobileBack={enter,leave,sync:()=>queueMicrotask(sync)};
+window.OrreryMobileBack={enter,leave,topDialog:()=>open().at(-1),sync:()=>queueMicrotask(sync)};
 sync();
 })();
 
@@ -1779,7 +1881,7 @@ function restoreSavedView(){
  if(pane||document.hidden)return;
  if(pendingSavedIdentity){verifyPendingIdentity();return;}
  if(verifiedByLive&&sheet.open){checkVerifiedAgainstRoster();return;}
- if(!startupReady||!(enabled||history))return;
+ if(!startupReady)return;
  const notification=/^#notify=([A-Za-z][A-Za-z0-9_-]{0,95})$/.exec(window.location?.hash||'');
  if(notification){
   const rows=window.OrreryMobileIdentity?.roster();if(!rows)return;
@@ -1805,7 +1907,7 @@ function restoreSavedView(){
   }
   open(found[0].name,identity);return;
  }
- if(!restoreView||sheet.open)return;
+ if(!(enabled||history)||!restoreView||sheet.open)return;
  const identity=window.OrreryMobileIdentity?.forName(restoreView.agent);
  const fresh=Boolean(window.OrreryMobileIdentity?.roster()&&!window.OrreryMobileProfile?.snapshotRefreshing?.());
  const saved=ref(restoreView);
@@ -1899,14 +2001,16 @@ function close(fromBack=false,keepView=false){
 }
 window.addEventListener('popstate',event=>{if(!sheet.open||!backEntry||window.history.state?.orreryEntry===backEntry.id)return;event.stopImmediatePropagation();backEntry=null;close(true);},true);
 function updateEntry(b){
- const label=history?'History':'Terminal';
- b.disabled=!(enabled||history);
+ const profile=window.OrreryMobileProfile;
+ const onlyMail=profile?.mailOnly?.(profile.agent(b.dataset.terminalName));
+ const label=onlyMail?'Mail':history?'History':'Terminal';
+ b.disabled=!onlyMail&&!(enabled||history);
  const actionLabel='Open '+label+' for '+b.dataset.terminalName;
  b.title=b.disabled?'Reader unavailable':actionLabel;
  b.setAttribute('aria-label',actionLabel);
  if(b.dataset.entryKind===label)return;
  b.dataset.entryKind=label;
- const symbol=history?'history':'terminal';
+ const symbol=onlyMail?'mail':history?'history':'terminal';
  b.innerHTML='<svg class="mobile-icon" aria-hidden="true"><use href="#icon-'+symbol+'"></use></svg>';
 }
 function entry(n,cls='',identity=null,mailNode=null){
@@ -1932,7 +2036,8 @@ function entries(){
 new MutationObserver(entries).observe(q('#attention'),{childList:true});new MutationObserver(entries).observe(q('#events'),{childList:true});
 function mail(event){
  q('.terminal-mail-people')?.remove();const people=make('div','terminal-mail-people');
- for(const [label,n,id]of[['From',event.source,event.source_agent_id],['To',event.target,event.target_agent_id]]){
+ const [from,to]=event._parties||[event.source,event.target];
+ for(const [label,n,id]of[['From',from,event.source_agent_id],['To',to,event.target_agent_id]]){
   const row=make('div','terminal-mail-person');
   const mailNode=window.OrreryMobileNodeMail?.forIdentity(event.mail_instance_id,id);
   row.append(make('span','',label+' '+n),entry(n,'',ref({mail_instance_id:event.mail_instance_id,mail_agent_id:id}),mailNode));
@@ -1941,9 +2046,15 @@ function mail(event){
  q('#message-route').after(people);
 }
 async function open(n,identity=null,initialTab=null,onClose=null,verifyIdentity=null){
- if(busy()||sheet.open&&phase==='unknown'||!(enabled||history)||document.hidden)return;
+ if(busy()||sheet.open&&phase==='unknown'||document.hidden)return;
+ const profile=window.OrreryMobileProfile,resolved=profile?.target?.(n)||null;
+ if(profile?.mailOnly?.(resolved?.agent)){
+  if(window.location.hash==='#notify='+n)consumeNotification();
+  if(!pane&&sheet.open)close();
+  profile.showAgentActivity(n,'mail');return;
+ }
+ if(!(enabled||history))return;
  if(pane&&n!==pane.name){pane.openPeer(n,identity);return;}
- const resolved=window.OrreryMobileProfile?.target?.(n)||null;
  const opening=!sheet.open;
  // Keep the entry route while navigating to another agent within this sheet.
  if(opening){previousFocus=document.activeElement;afterClose=onClose;}
@@ -3753,6 +3864,9 @@ function render({restoreFocus=true}={}){
  if(readTop!==null&&pre){terminalText(pre,historyView?historyText:readOutput);pre._preview=historyView?historyPreview:readPreview;pre._scrollView=readView;pre.scrollTop=readTop;}
  refreshOutput();
 }
+sheet.addEventListener('beforeinput',event=>{
+ if(event.target.id==='terminal-text'&&event.inputType==='insertLineBreak'&&singleLineInput())event.preventDefault();
+});
 sheet.addEventListener('keydown',e=>{if(e.key==='Escape'&&!e.defaultPrevented){e.preventDefault();if(!dismissLayer())close();}});
 sheet.addEventListener('cancel',e=>{if(e.target!==sheet)return;e.preventDefault();if(!dismissLayer())close();});sheet.addEventListener('close',()=>{if(name&&!sheet.open)close();});
 function pauseView(){
@@ -3787,7 +3901,7 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)pauseView()
 // Read the roster now: the Reader opens from a fresh one, never from the last.
 window.addEventListener('hashchange',()=>{if(/^#notify=/.test(window.location.hash))window.OrreryMobileAgents?.refresh();});
 window.addEventListener('pagehide',()=>{rememberView();close(true,true);},true);
-window.OrreryMobileTerminal={open,close,store,dismissLayer,handlesBack:()=>sheet.open&&backEntry,layers,current:()=>name,switchingModel:key=>modelSwitch?.switching(key)===true,mail,refreshRuntime:()=>{const box=sheet.querySelector('.reader-summary');if(box)window.OrreryMobileProfile?.paintRuntime?.(box);},restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,refreshReference,refreshAgent:()=>{q('.reader-input-bar')?.refreshPrimary?.();sendOptions?.refresh();modelSwitch?.refresh();},canReference:()=>phase==='editing'&&tab==='conversation'&&previewOK&&!!target,
+window.OrreryMobileTerminal={open,close,store,dismissLayer,handlesBack:()=>sheet.open&&backEntry,layers,current:()=>name,switchingModel:key=>modelSwitch?.switching(key)===true,switchPending:()=>modelSwitch?.pending?.()===true,mail,refreshRuntime:()=>{const box=sheet.querySelector('.reader-summary');if(box)window.OrreryMobileProfile?.paintRuntime?.(box);},restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,refreshReference,refreshAgent:()=>{q('.reader-input-bar')?.refreshPrimary?.();sendOptions?.refresh();modelSwitch?.refresh();},canReference:()=>phase==='editing'&&tab==='conversation'&&previewOK&&!!target,
  stopVoice:()=>voice?.close(),canLeave:()=>!busy()&&phase!=='unknown'&&!attachmentController};entries();
 const historyChecked=window.OrreryMobileConversation?window.OrreryMobileConversation.enabled():Promise.resolve(false);
 historyChecked.then(value=>{if(value!==true)return;history=true;const mode=document.querySelector('body>header>span');if(mode)mode.textContent=enabled?'History · Terminal':'History enabled';entries();});

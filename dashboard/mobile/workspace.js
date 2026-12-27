@@ -176,6 +176,7 @@
     const cutoff = Date.now() / 1000 - days * 86400;
     const current = [], previous = [];
     for (const agent of agents.values()) {
+      if (OrreryMobileProfile.mailOnly(agent)) continue;
       if (!window.OrreryMobileNetwork.isPast(agent)) current.push(agent);
       else if (!days || agent.last_active >= cutoff) previous.push(agent);
     }
@@ -264,6 +265,10 @@
       status.textContent = mailNode?.choices
         ? 'Choose the terminal from Open agents when multiple nodes share a name.'
         : 'Leave workspace selection and open this node in Graph to view Mail history.';
+      return;
+    }
+    if (OrreryMobileProfile.mailOnly(OrreryMobileProfile.agent(name))) {
+      OrreryMobileProfile.showAgentActivity(name, 'mail');
       return;
     }
     if (draft.has(name)) {draft.delete(name); selectedRefs.delete(name);}
@@ -641,6 +646,15 @@
   });
   window.OrreryMobileWorkspace = Object.freeze({
     viewFor(frame){return bindings.get(frame);},
+    showActivity(){
+      if (picker.open) picker.close();
+      if (readerSelection && $('#terminal-sheet').open) window.OrreryMobileTerminal.close();
+      readerSelection = null;
+      if (!active && !picking && !graphOnly) return;
+      if (picking) stopGraphPick(true);
+      active = graphOnly = false;
+      render();
+    },
     refresh(){
       if (picker.open) refreshPicker();
       for (const card of cards.values()) {

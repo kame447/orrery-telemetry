@@ -1,5 +1,7 @@
 """Deployment and client policy boundaries for the shared pane parser."""
 
+import __future__
+import ast
 from dataclasses import replace
 import inspect
 from pathlib import Path
@@ -21,6 +23,24 @@ submission = runpy.run_path(str(LIB / "pane_submission.py"))
 core = submission["_core"]
 RULE = "─" * 60
 SPINNER = "⣷  Running command... 4s"
+
+
+@pytest.mark.parametrize("filename", ["pane_submission.py", "pane_submission_core.py"])
+def test_watcher_can_load_pane_helpers_on_python39(filename):
+    # macOS launchd can select system python3. Its grammar accepts str | None
+    # as an expression but evaluating it at import time raises TypeError.
+    tree = ast.parse((LIB / filename).read_text(encoding="utf-8"), feature_version=(3, 9))
+    code = compile(tree, filename, "exec", dont_inherit=True)
+    assert code.co_flags & __future__.annotations.compiler_flag
+
+
+@pytest.mark.parametrize("editor", ["claude", "codex", "agy", "dsh", "hermes"])
+def test_model_refresh_confirms_only_the_matching_picker(editor):
+    before = SimpleNamespace(identity=1, editor=editor, slash_view=None)
+    after = SimpleNamespace(identity=1, slash_view=(editor, "/model"))
+    assert core.accepted_after_enter(before, after, "/model --refresh")
+    assert not core.accepted_after_enter(before, after, "/models --refresh")
+    assert not core.accepted_after_enter(before, after, "/model\nother")
 
 
 @pytest.mark.parametrize("case", [
@@ -146,9 +166,7 @@ def test_installed_facade_loads_its_sibling_with_both_loaders(tmp_path):
 
 def test_future_annotations_and_pickle_work_after_runpy_returns(tmp_path):
     shutil.copy2(LIB / "pane_submission.py", tmp_path)
-    source = (LIB / "pane_submission_core.py").read_text(encoding="utf-8")
-    (tmp_path / "pane_submission_core.py").write_text(
-        "from __future__ import annotations\n" + source, encoding="utf-8")
+    shutil.copy2(LIB / "pane_submission_core.py", tmp_path)
     isolated(tmp_path, r"""
         import pickle, runpy
         from pathlib import Path

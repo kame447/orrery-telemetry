@@ -1624,11 +1624,24 @@ def _kept_in_roster(name):
             del _SWITCHING[name]
 
 
+_DEFERRED_MODEL = object()
+
+
+def _fill_history_model(row):
+    raw, program = row["model_raw"], row["program"]
+    row.update(_agent_model_fields(None, raw, program))
+    if program not in harness_runtime.HARNESSES:
+        row["ctx_window"] = _ctx_window(raw)
+
+
 def _switching_row(row: dict) -> dict:
     """Keep a closed agent in the live list during its switch, as one that this pass could not observe."""
     if _SWITCHING.get(row["name"], 0) < time.monotonic() or _is_live_roster_row(row):
         return row
-    return {**row, "category": "agent", "running": None, "retired": False, "switching": True}
+    row = {**row, "category": "agent", "running": None, "retired": False, "switching": True}
+    if row.get("model") is _DEFERRED_MODEL:
+        _fill_history_model(row)
+    return row
 
 
 def _roster_reuse_key(reuse, history_days, scope, name=None):
@@ -2123,11 +2136,12 @@ def _instruction_chunks(names, limit):
     return tuple(names[start:start + size] for start in range(0, len(names), size))
 
 
-def agentmail_state(*, instruction_names=None, name: str | None = None) -> tuple[dict, dict]:
+def agentmail_state(*, instruction_names=None, name: str | None = None, registration_names=None) -> tuple[dict, dict]:
     """Return registrations and latest instructions for requested session names.
 
     `name` limits the registrations to that agent. Its instruction does not go
     into the memo, which holds the answer for the whole roster.
+    `registration_names` limits registration formatting to the requested panes.
 
     None preserves the original all-recipient query. An empty collection means
     the consumer does not use instructions at all.
@@ -2142,7 +2156,10 @@ def agentmail_state(*, instruction_names=None, name: str | None = None) -> tuple
         con.row_factory = sqlite3.Row
         cur = con.cursor()
 
-        agents.update(_mail_registrations(con, *(() if name is None else (name,))))
+        if registration_names is not None:
+            agents.update(_mail_registrations(con, name, registration_names))
+        else:
+            agents.update(_mail_registrations(con, *(() if name is None else (name,))))
 
         names = None if instruction_names is None else tuple(sorted(set(instruction_names)))
         if names == ():
@@ -2778,7 +2795,7 @@ def _apply_codex_app_runtime(row: dict, runtime: dict, *, now: int | None = None
         row.update(category="finished")
 
 
-def _mail_registrations(con, name: str | None = None) -> dict[str, dict]:
+def _mail_registrations(con, name: str | None = None, names=None) -> dict[str, dict]:
     """The registration each name stands for: its unretired row with the
     latest activity, and on a tie the one registered last (highest id).
 
@@ -2798,6 +2815,8 @@ def _mail_registrations(con, name: str | None = None) -> dict[str, dict]:
     ).fetchall()
     chosen: dict[str, dict] = {}
     for r in rows:  # ascending: the last row of a name is the one chosen
+        if names is not None and r["name"] not in names:
+            continue
         chosen[r["name"]] = {
             "model": _display_model(r["model"]),
             "model_raw": r["model"],
@@ -4373,7 +4392,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     # For one agent, read only its rows. SQLite hands the interpreter to another
     # thread at every row, so whole reads side by side take seconds, not milliseconds.
     try:
-        mail_agents, mail_instr = agentmail_state(instruction_names=panes, **({} if only is None else {"name": only}))
+        selection = {"registration_names": panes} if defer_history else {}
+        if only is not None:
+            selection["name"] = only
+        mail_agents, mail_instr = agentmail_state(instruction_names=panes, **selection)
     except TypeError:
         mail_agents, mail_instr = agentmail_state()
     registrations = _batched_registrations()
@@ -4554,9 +4576,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                     "category": "retired" if retired else "gone",
                     "running": False, "attached": False, "mail_linked": False,
                     "cmd": "", "live": "",
-                    **_agent_model_fields(None, r["model"], r["program"]),
+                    # Reserve the original JSON key order for a later full answer.
+                    "model": _DEFERRED_MODEL, "model_raw": r["model"], "provider": "",
                     "program": r["program"] or "",
-                    "ctx_window": None if r["program"] in harness_runtime.HARNESSES else _ctx_window(r["model"]),
+                    "ctx_window": None,
                     "ctx_used": None, "act_state": None,
                     "work_disp": None, "last_disp": None,
                     "task": r["task_description"] or "",
@@ -4571,6 +4594,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 # live dashboard agent, but only provider-validated snapshots
                 # are allowed to promote it from gone/retired.
                 runtime = None if retired or external else codex_apps.get(r["name"])
+                bridge = running_bridges.get(r["name"])
+                gateway = None if retired or pane_row is not None else _HERMES_GATEWAYS.row(r["name"], row["program"])
+                if not defer_history or external or runtime or bridge or gateway or notice:
+                    _fill_history_model(row)
                 if _INSTANCE_SCOPE is not None and runtime and not _instance_app_matches(runtime, r["program"], r["name"], project_key):
                     runtime = None
                 if runtime:
@@ -4582,7 +4609,6 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                         continue
                 if _INSTANCE_SCOPE is not None:
                     _add_mail_observation(row, r["id"], observed=runtime is not None)
-                bridge = running_bridges.get(r["name"])
                 if not row["running"] and bridge is not None and bridge.agent_id == r["id"]:
                     row.update(category="agent", running=True)
                     if pane_row is None:
@@ -4598,7 +4624,6 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                             _add_mail_observation(row, r["id"], observed=True)
                         else:
                             row["observation"] = {"state": "observed", "reason": None}
-                gateway = None if retired or pane_row is not None else _HERMES_GATEWAYS.row(r["name"], row["program"])
                 if gateway:
                     row.update(gateway)
                     if _INSTANCE_SCOPE is not None:
@@ -4818,6 +4843,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         owner = history_owners.get(id(row))
         if deferred:
             row = dict(row)
+        if row.get("model") is _DEFERRED_MODEL:
+            _fill_history_model(row)
         name = row["name"]
         program = row.get("program")
         session = sessions.get(name) if name not in unbound_panes else None
@@ -5828,9 +5855,9 @@ def _write_annotation(name: str, role=_ANNOT_UNSET, group=_ANNOT_UNSET,
 DECLARED_WAITS_PATH = os.path.join(RUNTIME_DIR, "declared-waits.json")
 
 
-def _running_session_revisions(names, *, fresh: bool = False) -> dict:
+def _running_session_revisions(names, *, sessions: dict | None = None, fresh: bool = False) -> dict:
     """{name: generation} of the agents running now. A resumed or reused name gets another one."""
-    sessions = _display_tmux_state()
+    sessions = _display_tmux_state() if sessions is None else sessions
     tree = _process_tree_snapshot(fresh=fresh)
     launches = {}
     for name in names:
@@ -6157,6 +6184,9 @@ def graph_payload(days: float, show_all: bool, reader: bool = False) -> dict:
 
     didx = _deliverables_index()  # {agent: [...]}（60秒キャッシュ）
     annots = _annotations()       # {agent: {role, group, task?}}（mtime キャッシュ）
+    # Phones do not get declared waits (#1080).
+    waits = {} if reader else declared_waits.current(
+        DECLARED_WAITS_PATH, lambda names: _running_session_revisions(names, sessions=sessions)) or {}
     substitutions = _name_substitutions()  # {registered: requested}
     fn = [
         {**{k: v for k, v in n.items() if k not in {"_mail_agent_id", "_external_mcp_display_provider"}},
@@ -6187,6 +6217,8 @@ def graph_payload(days: float, show_all: bool, reader: bool = False) -> dict:
     for row in fn:
         if row.get("node_kind") == external_mcp.NODE_KIND:
             continue
+        if row.get("act_state") == "wait" and row["name"] in waits:
+            row["declared_wait"] = waits[row["name"]]
         row.update(harness_runtime.metadata(RUNTIME_DIR, row["name"], row.get("program")))
         category = (
             "retired"
@@ -17792,10 +17824,12 @@ def _pane_agent_process(session: str, ps_output: str | None = None) -> str:
     return ""
 
 
-def do_exit(session: str, *, history_session_id=_TOOLS_UNSET, expected_start=_TOOLS_UNSET, interrupt=True) -> dict:
+def do_exit(session: str, *, history_session_id=_TOOLS_UNSET, expected_start=_TOOLS_UNSET, interrupt=True,
+            own_draft=False, on_typed=None) -> dict:
     if history_session_id is _TOOLS_UNSET:
         try:
-            return _do_exit(session, **({"expected_start": expected_start} if expected_start is not _TOOLS_UNSET else {}))
+            return _do_exit(session, own_draft=own_draft, on_typed=on_typed,
+                            **({"expected_start": expected_start} if expected_start is not _TOOLS_UNSET else {}))
         except RuntimeError as exc:
             # Abort the action. Missing process or environment evidence is not a safe default.
             if str(exc) != "TMUX_TARGET_UNAVAILABLE":
@@ -17877,14 +17911,14 @@ def _pending_exit_tmux(*args):
         return False
 
 
-def _pending_exit_leave(name, key):
+def _pending_exit_leave(name, key, *, own_draft=False):
     """Send /exit only to the launch the request named."""
     live = tmux_state().get(name)
     fields = live and _action_launch_fields(live, _agent_program(name), _process_tree_snapshot(fresh=True))
     if not fields or exit_after_turn.launch_key(fields) != key:
         return {"ok": False, "error": "The session launch changed. Choose Exit again"}
-    revision = _action_launch_revision(fields, _action_process_births(set(fields[3:5])))
-    return do_exit(name, expected_start=revision)
+    revision, typed = _action_launch_revision(fields, _action_process_births(set(fields[3:5]))), []
+    return {**do_exit(name, expected_start=revision, own_draft=own_draft, on_typed=typed.append), "left": any(typed)}
 
 
 def _pending_exit_gone(name):
@@ -17959,12 +17993,16 @@ def do_exit_after_turn(session: str, *, expected_start=_TOOLS_UNSET, stop_now=No
     offer = exit_after_turn.stop_key(program)
     booked = {"ok": True, "session": session, "booked": True, "actions": ["exit-booked"],
               **({"stop_now": "working"} if offer else {})}
-    if (_valid(session) and _pending_exit_state(session) == "working"
+    seen = _valid(session) and _pending_exit_state(session)
+    if (seen == "working"
             and (expected_start is _TOOLS_UNSET or _expected_action_launch(session, expected_start, program))
             and _PENDING_EXITS.request(session)):
         return booked
+    # Another launch may take this name once /exit is typed. Behind a question Exit types nothing.
+    asked = () if seen == "waiting" else (_pending_exit_launch(session) or ())[1:2]
+    typed = []  # One entry when /exit was typed without its Enter: whether it can still be in the input.
     try:
-        result = do_exit(session, expected_start=expected_start)
+        result = do_exit(session, expected_start=expected_start, on_typed=typed.append)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         result = {"ok": False, "error": str(exc)}  # It ended or changed during the checks.
     if stop_now and result.get("category") in ("gone", "retired", "idle", "finished") and _pending_exit_ended(session, result):
@@ -17972,11 +18010,17 @@ def do_exit_after_turn(session: str, *, expected_start=_TOOLS_UNSET, stop_now=No
     api = _runtime_tmux_api()
     if result.get("error") == api["EXIT_APPROVAL_WAITING"]:
         return {**result, "error_code": "exit_waiting", **({"stop_now": "waiting"} if offer else {})}
+    if result.get("error") == api["EXIT_TEXT_LEFT"] and any(typed):
+        # Keep the original warning for an unidentified launch. A key first seen
+        # after the paste cannot authorize a request or identify whose input this is.
+        if not asked and _pending_exit_launch(session) is None:
+            return result
+        result = {**result, "error": api["EXIT_COMMAND_UNCONFIRMED"]}
     if result.get("error") not in {api[name] for name in (
             "EXIT_AGENT_WORKING", "EXIT_INPUT_BUSY", "EXIT_INPUT_UNCONFIRMED", "EXIT_COMMAND_UNCONFIRMED")}:
         return result
-    if not _PENDING_EXITS.request(session):
-        return result
+    if typed and not asked or not _PENDING_EXITS.request(session, *asked, typed=any(typed)):
+        return result  # Nobody can tell whether the launch that got /exit is still the one under this name.
     return booked
 
 
@@ -18027,7 +18071,8 @@ def _write_exit_refusal_frame(session, reason, frame, *, harness=None):
                                      log_label="Exit refused")
 
 
-def _do_exit(session: str, *, sessions=None, verified_program=None, expected_start=_TOOLS_UNSET, interrupt=True, menu=True) -> dict:
+def _do_exit(session: str, *, sessions=None, verified_program=None, expected_start=_TOOLS_UNSET, interrupt=True, menu=True,
+             own_draft=False, on_typed=None) -> dict:
     """running/finished エージェントに `/exit` を送り、Claude を graceful exit させる。
 
     安全弁:
@@ -18147,9 +18192,12 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
     error, interrupted = tmux_api['submit_terminal_exit'](
         lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
         lambda: observed_target() == observed and same_launch(), pane, interrupt_key=interrupt_key,
-        activity=_exit_activity(program),
+        activity=_exit_activity(program), own_draft=own_draft, on_typed=on_typed,
         on_refusal=lambda reason, frame: _write_exit_refusal_frame(
             session, reason, frame, harness=program))
+    if (error and error in (tmux_api.get("EXIT_INPUT_UNCONFIRMED"), tmux_api.get("EXIT_INPUT_NOT_FOUND"))
+            and _pending_exit_gone(session)):
+        return {"ok": True, "session": session, "actions": [*actions, "exit-sent"]}
     if menu and program in {"claude", "claude-code"} and error in tmux_api.get('EXIT_INPUT_REFUSALS', ()):
         # Claude opens this menu by itself when a limit is reached. Escape only closes it and keeps a draft.
         screen = _tmux_run(['capture-pane', '-p', '-t', pane], timeout=3, capture_output=True, text=True)
@@ -18157,7 +18205,7 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
                 and not _tmux_run(['send-keys', '-t', pane, 'Escape'], timeout=3).returncode):
             time.sleep(1)
             return _do_exit(session, sessions=sessions, verified_program=verified_program, expected_start=expected_start,
-                            interrupt=interrupt, menu=False)
+                            interrupt=interrupt, menu=False, own_draft=own_draft, on_typed=on_typed)
     if error:
         if (program.startswith("antigravity")
                 and error in tmux_api['EXIT_INPUT_REFUSALS']):
