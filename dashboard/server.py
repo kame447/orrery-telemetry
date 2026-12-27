@@ -4480,6 +4480,8 @@ _MOBILE_RUNNING_FIELDS = (
 def _mobile_roster_row(row):
     """Inputs to mobile_projection.project_agent and mobile_push.project_roster."""
     result = {k: row[k] for k in _MOBILE_FIELDS if k in row}
+    if row.get("node_kind") == external_mcp.NODE_KIND:
+        result["node_kind"] = external_mcp.NODE_KIND
     annot = row.get("annot")
     if isinstance(annot, dict) and "role" in annot:
         result["annot"] = {"role": annot["role"]}
