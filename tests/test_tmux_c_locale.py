@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 
 import pytest
 
@@ -110,6 +111,13 @@ def test_fork_readers_keep_session_generations_and_scope_under_c_locale(tmp_path
         subprocess.run([*tmux, "new-session", "-d", "-s", "Child", "-c", scope, "sleep 60"], check=True, capture_output=True, timeout=10)
         try:
             subprocess.run([*tmux, "set-environment", "-t", "Child", "PARENT_AGENT", "Parent", ";", "set-environment", "-t", "Child", "AGENTSTACK_PROJECT_KEY", scope], check=True, capture_output=True, timeout=10)
+            # tmux answers before the new pane has moved to its start directory. Wait for the move, at most
+            # ten seconds: a busy machine otherwise reads the directory the tests were started in.
+            place = [*tmux, "display-message", "-p", "-t", "Child", "#{pane_current_path}"]
+            deadline = time.monotonic() + 10
+            while (subprocess.run(place, check=True, capture_output=True, text=True, timeout=10).stdout.strip() != scope
+                   and time.monotonic() < deadline):
+                time.sleep(.02)
             # Scope migration enumerates managed sockets, not the PATH wrapper below.
             sessions, notes, issues = scope_migrate.inspect_sessions({}, tmux_base=base)
             assert notes == [] and issues == []

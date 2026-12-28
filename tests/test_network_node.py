@@ -51,6 +51,10 @@ El.prototype.querySelector=function(sel){return this.children.find(el=>el.attrs.
 El.prototype.getAttribute=function(key){return this.attrs[key]??null;};
 El.prototype.removeAttribute=function(key){delete this.attrs[key];};
 Object.defineProperty(El.prototype,'dataset',{get(){return this._dataset||={};}});
+// The shared stand-in can only add a class. The adapter also asks whether a node has one.
+Object.defineProperty(El.prototype,'classList',{get(){return this._classList;},set(list){
+ this._classList={...list,contains:name=>(this.attrs.class||'').split(' ').includes(name)};
+}});
 Object.defineProperty(El.prototype,'style',{get(){
  return this._style||={setProperty(){},removeProperty(key){delete this[key];}};
 }});

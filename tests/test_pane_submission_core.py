@@ -387,7 +387,10 @@ def test_agy_timers_do_not_hide_a_running_tool(count):
         pane = submission["frame"]("/unused/tmux.sock\t100\t%1\t200\t1\t0\t2\t1\tagy",
                                    [rule, "> ", rule, *rows, rule, "plan"], "%1")
         assert pane.editor == "agy" and pane.empty
-        return pane.running
+        # The fork does not count these rows as a turn: they run in the background, so Exit must keep working.
+        assert not pane.running
+        # The shared check itself still tells a tool from a timer.
+        return core.agy_running([rule], [rule, *map(str.strip, rows), rule, "plan"], menu=False)
 
     assert not running(timers)
     for index in range(len(timers) + 1):
