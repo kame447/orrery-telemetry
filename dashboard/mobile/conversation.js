@@ -417,6 +417,8 @@ async function request(token,slot){
   if(!v||typeof v!=='object')throw Error('unavailable');
   if(v.ok===true&&v.agent!==from.key)return {ok:false,error:'invalid_agent'};
   if(v.ok===true&&(!Array.isArray(v.events)||v.events.length>40))throw Error('unavailable');
+  // Search can open another agent's record, so each page answers for its own messages.
+  if(v.ok===true)for(const e of v.events)e.oneSend=['claude','codex','dsh','hermes'].includes(v.provider);
   return v;
  }catch(e){
   // A request replaced by a newer one of the same kind is not a failure;
@@ -1081,6 +1083,15 @@ function localCommand(e){
 const compactRecord=e=>e?.kind==='tool'&&e.step_boundary===true&&e.text==='Context compacted';
 // A desktop recipient notice and identical typed text leave the same record.
 const recipientNotice=/^Also (?:sent|addressed) to [^\r\n]+\. You can contact each other via ORRERY Mail\.(?:\r?\n\r?\n|$)/;
+// How a send with a quote, notes, a sticker answer or a generated packet starts.
+const composedStart=/^(?:Reference:|Document notes[:\r\n]|Overall(?: attachments)?: "|Note \d+: File:|\[Sticker\]|Read the attached document review notes and follow each instruction in order:)/u;
+// Antigravity records everything that waited in its queue as one text, a newline
+// apart. When a line starts like a send of its own, nothing marks where the words
+// before it end. Rows of an earlier conversation do not name their provider.
+function joinedSends(e,parts){
+ return (!e.oneSend||e.id.startsWith('past.'))&&parts.some(part=>
+  part.split('\n').some(line=>composedStart.test(line+'\n')||recipientNotice.test(line)));
+}
 // A numbered comment can itself contain a blank line and "Message:".
 // Only a later quote or "Message:" at a field boundary makes that split ambiguous.
 function laterField(reply){
@@ -1166,14 +1177,15 @@ function myMessage(e,reference,sticker,presentation,notes){
   if(passage)parts=[stripVoiceTag(passage.reply,true).body];
   else{
    const start=shown.trimStart();
-   if(/^(?:Reference:|Document notes[:\r\n]|Overall(?: attachments)?: "|Note \d+: File:|\[Sticker\]|Read the attached document review notes and follow each instruction in order:)/u.test(start))return '';
+   if(composedStart.test(start))return '';
    if(/^(?:You are \S+\. The parent agent is \S+\. The child name |あなたは \S+（親: \S+）。この起動は --embed-task mode)/u.test(start))return '';
    parts=[presentation.body];
   }
   if(recipientNotice.test(parts[0]))return '';
  }
  // A partly resolved caption must not leak a path or offer an incomplete copy.
- if(!parts||parts.some(part=>/(?:^|\s)(?:@?\.\/\.orrery-input-(?:files|images)\/|\[(?:image|file): ')|ORRERY Mail notification: message | \[Voice [a-f0-9]{8} · |<(?:task-notification|system-reminder)>/u.test(part)))return '';
+ // A file sent from another computer is recorded with its full path.
+ if(!parts||parts.some(part=>/\/\.orrery-input-(?:files|images)\/|(?:^|\s)\[(?:image|file): '|ORRERY Mail notification: message | \[Voice [a-f0-9]{8} · |<(?:task-notification|system-reminder)>/u.test(part))||joinedSends(e,parts))return '';
  return parts.filter(part=>part.trim()).join('\n\n');
 }
 function messageCopy(text,owner=null){
@@ -1183,7 +1195,7 @@ function messageCopy(text,owner=null){
   if(owner&&(!recordConfirmed||eventRows.get(owner.dataset.id)!==owner))return;
   clearTimeout(timer);
   try{
-   const masked=owner&&window.OrreryDemo?.on;
+   const masked=owner?.hasAttribute('data-demo-copy-masked')&&window.OrreryDemo?.on;
    await navigator.clipboard.writeText(masked?window.OrreryDemo.mask(text):text);button.textContent='Copied';
   }
   catch(_){button.textContent='Copy unavailable';}
