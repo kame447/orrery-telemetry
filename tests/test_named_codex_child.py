@@ -84,6 +84,19 @@ def test_a_named_account_reads_speed_choices_from_its_own_catalog(monkeypatch, p
     assert result["ok"], result
     assert result["argv"][result["argv"].index("--speed") + 1] == "fast"
 
+    # Only the settings of the chosen account count.
+    default = directory / "default"
+    default.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(default))
+    off = "[features]\nfast_mode = false\n"
+    (default / "config.toml").write_text(off)
+    assert server.do_spawn(request)["ok"]
+    (default / "config.toml").unlink()
+    with (home / "config.toml").open("a") as config:
+        config.write(off)
+    # A real start is refused before any registration: preview_env forbids Mail calls.
+    assert server.do_spawn(dict(request, dry_run=False))["error_code"] == "speed_not_declared"
+
 
 def test_a_parented_spawn_checks_the_login_before_registration(monkeypatch, preview_env):
     directory, _ = preview_env

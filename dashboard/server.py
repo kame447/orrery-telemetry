@@ -17129,7 +17129,8 @@ def do_spawn(payload: dict, *, model_only: bool = False) -> dict:
             return {"ok": False, "error": str(exc)}
         speed_args = ()
         if "speed" in payload:
-            error = codex_speeds.validate(launcher, catalog, model, payload["speed"])
+            error = codex_speeds.validate(launcher, catalog, model, payload["speed"],
+                                          named_account.codex_home if named_account else None)
             if error:
                 return _speed_error(error)
             speed_args = ("--speed", payload["speed"])

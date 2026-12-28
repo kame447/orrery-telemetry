@@ -45,11 +45,11 @@ def _read_settings(path: Path) -> dict:
     return tomllib.loads(models.read_metadata(path.resolve(strict=True)).decode())
 
 
-def _preference() -> tuple[bool, str | None]:
+def _preference(home: Path | None = None) -> tuple[bool, str | None]:
     """Return Fast availability and the saved speed. Only an unset value falls back to the model."""
     try:
         try:
-            config = _read_settings(_home() / "config.toml")
+            config = _read_settings((home or _home()) / "config.toml")
         except FileNotFoundError:
             config = {}
         overlay = os.environ.get("AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY", "")
@@ -123,13 +123,14 @@ def picker_fields(launcher, catalog) -> dict:
     }
 
 
-def validate(launcher, catalog, model: str, speed: object) -> str:
+def validate(launcher, catalog, model: str, speed: object, home: Path | None = None) -> str:
+    """`home` is the account the child will use, when it is not this process's own."""
     if not isinstance(speed, str) or speed not in _TIERS:
         return "invalid_speed"
     choices, error = _evidence(launcher, catalog)
     if error:
         return error
-    if model not in catalog.models or model not in choices or not _preference()[0]:
+    if model not in catalog.models or model not in choices or not _preference(home)[0]:
         return "speed_not_declared"
     return ""
 
