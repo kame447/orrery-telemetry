@@ -310,8 +310,7 @@ def test_approval_and_receipt_cannot_be_pressed_over_another_record(talk, phone,
         tap(client, js, '#terminal-text')
         client.call('Input.insertText', text='Check this')
         tap(client, js, '#terminal-review')
-        wait("!!document.querySelector('.terminal-confirm')")
-        tap(client, js, '.terminal-confirm')
+        assert not js("!!document.querySelector('.terminal-confirm')")
         selector = '.reader-receipt.unknown button'
     wait(f"!!document.querySelector('{selector}')?.offsetHeight")
     point = js(f"document.querySelector('{selector}').getBoundingClientRect().toJSON()")
@@ -442,17 +441,12 @@ def test_late_photo_stays_only_with_the_original_draft(talk, phone):
     client, js, wait = talk
     state = phone[3]
     start(js, wait, state)
-    js("""const beforeUpload=window.fetch;
-        window.fetch=async(...args)=>{
-          const result=await beforeUpload(...args);
-          if(String(args[0]).endsWith('/image')&&JSON.parse(args[1].body).image!==null)
-            await new Promise(resolve=>window.finishUpload=resolve);
-          return result;
-        }""")
+    from mobile_reader_browser import hold_image_response
+    hold_image_response(js)
     select(js, 1)
-    wait("!!window.finishUpload")
+    wait("!!window.releaseImage")
     open_ended(js, wait)
-    js("finishUpload()")
+    js("releaseImage()")
     wait("OrreryMobileTerminal.composerAttachmentCount()===1")
     assert js("OrreryMobileConversation.reading()")
     assert not js("document.querySelector('.reader-image-thumb')?.offsetHeight")

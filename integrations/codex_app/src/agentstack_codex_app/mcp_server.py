@@ -1396,7 +1396,8 @@ TOOL_DEFINITIONS = [
             "Fetch this bound agent's inbox without exposing credentials. "
             "For descending ID order, start with before_id=9007199254740991, "
             "then pass the smallest ID received. Both ID bounds are exclusive. "
-            "unacked_only lists pending acknowledgement requests. Use unread_only for unread mail."
+            "unread_only selects unread mail. unacked_only selects pending ACK requests. "
+            "Both together require both conditions. read_ts and ack_ts are yours or null."
         ),
         "inputSchema": _schema(
             {

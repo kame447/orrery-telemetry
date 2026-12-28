@@ -20,7 +20,8 @@ def test_reader_header_keeps_name_space_and_full_touch_targets(phone):
       return {
         name:title.textContent, width:title.getBoundingClientRect().width,
         overhead:bounds.width-who.getBoundingClientRect().width-rects.reduce((n,r)=>n+r.width,0),
-        innerOverhead:who.getBoundingClientRect().width-title.getBoundingClientRect().width,
+        // Room beside a name that is shown whole is not lost to anything.
+        innerOverhead:title.scrollWidth>title.clientWidth?who.getBoundingClientRect().width-title.getBoundingClientRect().width:0,
         controls:rects.length,
         targets:rects.every(r=>r.width>=44&&r.height>=44&&r.left>=bounds.left&&r.right<=bounds.right+1),
         separated:rects.every((r,i)=>i===0||rects[i-1].right<=r.left+1),

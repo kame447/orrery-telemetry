@@ -5,6 +5,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -64,6 +65,37 @@ def test_a_parented_spawn_is_pinned_to_the_account(monkeypatch, preview_env):
     assert result["ok"], result
     assert result["launcher_env"]["AGENTSTACK_NAMED_CODEX_HOME"] == str(home)
     assert result["launcher_env"]["AGENTSTACK_NAMED_CODEX_ID"] == "lab"
+
+
+def test_a_named_account_reads_speed_choices_from_its_own_catalog(monkeypatch, preview_env):
+    directory, _ = preview_env
+    home = _lab(directory)
+    monkeypatch.setattr(server, "named_codex_providers", lambda: [_account(home)])
+    monkeypatch.setattr(server.codex_models, "resolve_launcher", lambda:
+                        server.codex_models.LauncherPolicy(binary="/selected/codex", version=(0, 160, 1)))
+    request = _payload(directory, dry_run=True, speed="fast")
+    assert server.do_spawn(request)["error_code"] == "speed_catalog_unavailable"
+
+    (home / "models_cache.json").write_text(json.dumps({
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "models": [{"slug": "gpt-6.1-sol", "visibility": "list", "service_tiers": [{"id": "priority"}],
+                    "supported_reasoning_levels": [{"effort": "high"}]}]}))
+    result = server.do_spawn(request)
+    assert result["ok"], result
+    assert result["argv"][result["argv"].index("--speed") + 1] == "fast"
+
+    # Only the settings of the chosen account count.
+    default = directory / "default"
+    default.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(default))
+    off = "[features]\nfast_mode = false\n"
+    (default / "config.toml").write_text(off)
+    assert server.do_spawn(request)["ok"]
+    (default / "config.toml").unlink()
+    with (home / "config.toml").open("a") as config:
+        config.write(off)
+    # A real start is refused before any registration: preview_env forbids Mail calls.
+    assert server.do_spawn(dict(request, dry_run=False))["error_code"] == "speed_not_declared"
 
 
 def test_a_parented_spawn_checks_the_login_before_registration(monkeypatch, preview_env):

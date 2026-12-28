@@ -307,6 +307,10 @@ The adjectives are synchronized word-for-word with ORRERY Mail's canonical `SIMP
 
 Codex augments bundled candidates with the entries its local CLI cache lists publicly (`visibility=list`). Entries fetched more than 300 seconds ago still count for the model list and aliases, but not for effort choices or for hiding bundled candidates. Explicit `AGENTSTACK_CODEX_MODELS` restricts candidates to that allowlist; invalid configuration appears in `model_error`. `model_source` is `bundled`, `local_cache`, or `override`. With no configured default and no allowlist, and with selected CLI 0.159.0+ or an unknown version, omission uses the first publicly listed model in the cache (by its `priority`), even from an expired snapshot. When no model is listed, the CLI is older, or an allowlist is set, the initial default is `gpt-6.1-sol` with CLI 0.159.0+, otherwise `gpt-6-sol`; unknown versions use fresh catalog evidence. If that ID is absent from the selected `CODEX_HOME` cache, choose the next cached candidate in order: `gpt-6.1-sol` → `gpt-6-sol` → `gpt-6-luna` → `gpt-5.6-terra` → `gpt-5.6-luna`. Expired snapshots can lower the default too, but an older CLI never moves up to GPT-6.1 Sol. Without a usable cache or next candidate, the existing default remains. Explicit formal IDs are never substituted. Provider `model_note` is empty when the preferred default is unchanged, otherwise it reports both IDs and the reason; a stale snapshot also supplies its timestamp and guidance to start `codex` to refresh it. Cache `identity` is not checked against the current login, and fallback does not prove account authorization. Provider dictionaries `model_efforts` and `model_effort_defaults`, keyed by model ID, take precedence in the UI. New effort levels in a fresh cache are added to the lists. An empty effort list means omit effort and use the CLI default. See [configuration](https://github.com/gyroid-eth/orrery/blob/master/docs/en/telemetry-configuration.md#codex-model-catalog).
 
+Providers that support speed selection return `model_speeds` (choices) and `model_speed_defaults` (initial values), both keyed by model ID. Codex currently offers `["standard", "fast"]` for public models that list `priority`. The child overlay takes precedence over the saved setting, then the model default applies. An empty string means the initial value is unknown. Omit `speed` when the choices are empty or the field is absent, including on older servers.
+
+When opening the picker, call `GET /api/spawn-names?view=models&refresh=1` from the same origin. This asks the selected Codex CLI for missing speed information or information older than 300 seconds. Ordinary reads and launches skip that query. Models and Effort remain available if the refresh fails.
+
 ## GET `/api/name-status`
 
 Performs an exact check of a complete identity name.
@@ -776,7 +780,7 @@ The response has the form `{"ok":true,"deliveries":{"8452":{"WindyFermi":{"state
 | `no_session` | No tmux session had the recipient's name. It is not sent again |
 | `unconfirmed` | It was attempted, but nothing has confirmed yet that it appeared |
 
-- A recipient that is not listed means that nothing is known. **It does not mean undelivered.** A record goes about 7 days after the last attempt. Recipients that use no terminal (`orrery-daemon`, `codex-app`, `orrery-dot` and `orrery-muse`), recipients of an unknown kind, recipients in another project or on another computer, a Mail that was read before its notice appeared, a terminal that ended after Enter was pressed but before the notice was confirmed, and a success recorded by a watcher older than this endpoint are not listed either.
+- A recipient that is not listed means that nothing is known. **It does not mean undelivered.** A record goes about 7 days after the last attempt. Recipients that use no terminal (`orrery-daemon`, `codex-app`, `orrery-dot`, `orrery-muse` and `orrery-chatgpt`), recipients of an unknown kind, recipients in another project or on another computer, a Mail that was read before its notice appeared, a terminal that ended after Enter was pressed but before the notice was confirmed, and a success recorded by a watcher older than this endpoint are not listed either.
 - `shown` does not mean the Mail was read or the work started. Read (`read_ts`) and ACK (`ack_ts`) are separate values; none is inferred from another, and this endpoint changes neither.
 - It reads this computer's record only. It is not available through the peer relay (`/api/peer-relay/`) or to phones.
 - This is the form since API 88 of this fork. API 87 took `of=NAME:ID`, repeated, and answered with a list of `recipient`, `id`, `state` and `ts_unix`. Its `delivered` is now `shown`, and a recipient that was `unknown` is now not listed. `of` on API 88 is HTTP 400, and so is `ids` on API 87. Tell the two apart by `api` in [`/api/version`](#get-apiversion).
@@ -1119,6 +1123,10 @@ While an agent with a declared wait is in `wait`, NETWORK shows `WAIT UNTIL 14:3
 
 ## POST `/api/spawn`
 
+Send `speed` only when changing the selection. For this child alone, `fast` passes `service_tier=priority` and `standard` passes `service_tier=default` to override saved Fast. Saved settings stay unchanged. Omitting the field adds no launch argument. Only explicit choices are echoed in previews, successful launches, and asynchronous acceptance and completion responses.
+
+Other providers return `speed_unsupported_provider`. Invalid values including an empty string or `null` return `invalid_speed`, and unsupported models return `speed_not_declared`. On `speed_catalog_stale` (expired) or `speed_catalog_unavailable` (unverified), refresh the list and select again. If the choices expire after asynchronous acceptance, check the launch status for `failure.code`.
+
 On WSL in instance mode, a launch requires an existing `dir` within `AGENTSTACK_SPAWN_ROOTS`. The default is the Linux `$HOME`. To launch in a Windows folder, add its mounted path, such as `/mnt/c/...`, explicitly.
 
 To start a standard child with the browser integration off, keep the default `base` and send `tools.browser_off: true` (`--tools no-browser` on the CLI). Built-in harness tools remain available. `GET /api/spawn-names` advertises this option with `supports_browser_off: true`.
@@ -1196,7 +1204,7 @@ Request:
 | `model` | DeepSeek / Local / OpenCode Go required | Formal ID matching an available provider/model/harness catalog entry. Existing Claude/Codex omitted-model defaults are unchanged |
 | `url_index`, `url_key` | dynamic Local required | Copy both from the selected model row. Index is a nonnegative integer; key binds the configured URL. A changed/reordered URL is refused and requires refreshed selection. These fields are not accepted for fixed-model or other providers |
 | `effort` | Required only for Antigravity | For Antigravity, send a value from the selected model's `model_efforts` (such as `low`, `medium` or `high`). Claude / Codex use `model_efforts` / `model_effort_defaults`. DeepSeek / Local use the selected model and harness capabilities. Send known values. Where omission is allowed, the CLI or harness default applies |
-| `service_tier` | Codex only, no | A tier ID listed for the selected model in the catalog's `model_service_tiers` (currently `priority`, shown as Fast). Unlisted IDs, and any ID when the local Codex catalog is stale, are refused before launch. Omitted: the launch arguments are unchanged. Faster tiers can use more of your usage limit |
+| `speed` | no | Choose from the selected model's `model_speeds` for a new launch. Currently Codex supports `standard` or `fast` |
 | `role` | no | At most 40 characters |
 | `group` | no | At most 24 characters |
 | `worktree` | no | Isolated worktree |

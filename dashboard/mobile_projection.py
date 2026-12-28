@@ -258,14 +258,14 @@ def project_agent(row, *, retain_decode_at=False, codex_catalog=None):
     external = row.get("node_kind") == "external_mcp" and not _is_peer_shadow_agent(row)
     aliases = {'claude': 'anthropic', 'claude-code': 'anthropic', 'codex': 'openai',
                'codex-cli': 'openai', 'dsh': 'deepseek', 'gemini': 'google',
-               'orrery-dot': 'dot', 'orrery-muse': 'muse'}
+               'orrery-dot': 'dot', 'orrery-muse': 'muse', 'orrery-chatgpt': 'chatgpt'}
     provider = aliases.get(provider, provider)
     locality = 'local' if row.get('locality') == 'local' or provider in {'strata', 'local'} else None
     if locality:
         provider = 'local'
-    if provider not in {'anthropic', 'openai', 'deepseek', 'google', 'local', 'opencode-go', 'dot', 'muse'}:
+    if provider not in {'anthropic', 'openai', 'deepseek', 'google', 'local', 'opencode-go', 'dot', 'muse', 'chatgpt'}:
         program = aliases.get(str(row.get('program') or '').lower(), '')
-        provider = program if program in {'anthropic', 'openai', 'google', 'dot', 'muse'} else ''
+        provider = program if program in {'anthropic', 'openai', 'google', 'dot', 'muse', 'chatgpt'} else ''
     if external and provider == 'openai' and raw_provider != 'openai':
         provider = ''
     model = row.get('model_raw') or row.get('model') or ''
@@ -278,7 +278,7 @@ def project_agent(row, *, retain_decode_at=False, codex_catalog=None):
             'ctx_used': number(row.get('ctx_used'), maximum=100) if running is True else None,
             # HTTP observation time does not prove a context sampling time.
             'context_sampled_at': None, 'last_active': number(row.get('last_active'))}
-    if row.get('program') in ('orrery-dot', 'orrery-muse') and row.get('terminal') is not True:
+    if row.get('program') in ('orrery-dot', 'orrery-muse', 'orrery-chatgpt') and row.get('terminal') is not True:
         result['mail_only'] = True
     if row.get('terminal') is False and row.get('lifecycle') == 'persistent':
         result['terminal'] = False

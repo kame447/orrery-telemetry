@@ -17,7 +17,8 @@ def page(phone):
         dict(key=f'{i:032x}', source='SampleAgent', target='Peer', kind='to', event_at=time.time()-60*i)
         for i in range(32)]
     js("document.dispatchEvent(new Event('visibilitychange'))")
-    wait("document.querySelectorAll('.activity-mail').length === 32")
+    # The closed list is not drawn, so wait for another part of the new roster.
+    wait("document.querySelector('#attention-count b').textContent === '1'")
     client.call('Emulation.setTouchEmulationEnabled', enabled=True)
     js("""window.main=document.querySelector('#mobile-main');
           window.handle=main.querySelector('.workspace-home-divider');
@@ -43,6 +44,7 @@ def test_activity_slide(phone):
         wait(f"Math.abs(window.deliveredY-{y-distance})<1")
         assert abs(js('topY()+12') - (y-distance)) < 2
         assert js("document.querySelector('#net').offsetHeight") == height
+        assert js("document.querySelectorAll('.activity-mail').length") == 32
     touch('End')
     wait("settled('activity')")
     assert js("document.querySelector('.attention-row').offsetHeight>0")

@@ -210,8 +210,6 @@ def cli_version() -> tuple[int, int, int] | None:
 class EffortPolicy:
     supported: tuple[str, ...]
     default: str
-    # (ID, display name) pairs from a fresh catalog row; never bundled or guessed.
-    service_tiers: tuple[tuple[str, str], ...] = ()
 
 
 _STANDARD = ("low", "medium", "high", "xhigh", "max", "ultra")
@@ -236,6 +234,7 @@ class ModelCatalog:
     default_model: str = FALLBACK_MODEL
     note: str = ""
     aliases: dict[str, str] | None = None
+    snapshot: CacheSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -247,6 +246,8 @@ class CacheSnapshot:
     client_version: tuple[int, int, int] | None
     scope: tuple
     stale_choices: tuple[str, ...]
+    # None means the cache lacks tier metadata. An empty map rules out Fast.
+    speed_defaults: dict[str, str] | None
 
 
 _CATALOG_LOCK = threading.Lock()
@@ -288,26 +289,6 @@ def _retain_launcher_choices(snapshot: CacheSnapshot | None, discovered: dict[st
 def is_model_id(value: object) -> bool:
     return (isinstance(value, str) and len(value) <= 128
             and MODEL_RE.fullmatch(value) is not None)
-
-
-# Tier IDs reach a child's argv; keep them to one plain token.
-_SERVICE_TIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-
-
-def _service_tiers(value: object) -> tuple[tuple[str, str], ...]:
-    """Well-formed catalog tiers; anything else offers no tier for that model."""
-    if not isinstance(value, list) or len(value) > 32:
-        return ()
-    tiers: dict[str, str] = {}
-    for tier in value:
-        if not isinstance(tier, dict):
-            return ()
-        tier_id, name = tier.get("id"), tier.get("name")
-        if not (isinstance(tier_id, str) and _SERVICE_TIER_RE.fullmatch(tier_id)
-                and isinstance(name, str) and 0 < len(name) <= 64):
-            return ()
-        tiers[tier_id] = name
-    return tuple(tiers.items())
 
 
 def _allow_list() -> tuple[str, ...] | None:
@@ -412,6 +393,29 @@ def _cache_open_path(path: Path) -> Path | None:
     return None
 
 
+def read_metadata(path: Path) -> bytes:
+    """Bound local metadata reads without blocking on FIFOs or following the final link."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+            raise ValueError("invalid metadata file")
+        raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("oversized metadata")
+    return raw
+
+
+def speed_default(tiers: object, default: object) -> str | None:
+    """None means no advertised Fast choice. An empty string is an unknown default."""
+    if not isinstance(tiers, list) or not any(
+            isinstance(tier, dict) and tier.get("id") == "priority" for tier in tiers):
+        return None
+    if default == "priority":
+        return "fast"
+    return "standard" if default in (None, "default") else ""
+
+
 def _read_cache(path: Path, now: float,
                 hidden_out: set[str] | None = None,
                 snapshot_out: list[CacheSnapshot] | None = None) -> dict[str, EffortPolicy]:
@@ -423,16 +427,7 @@ def _read_cache(path: Path, now: float,
         open_path = _cache_open_path(path)
         if open_path is None:
             return {}
-        # Never block on a FIFO and never follow the final path component.
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(open_path, flags), "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
-                return {}
-            raw = stream.read(MAX_BYTES + 1)
-        if len(raw) > MAX_BYTES:
-            return {}
-        data = json.loads(raw)
+        data = json.loads(read_metadata(open_path))
         if not isinstance(data, dict) or not isinstance(data.get("fetched_at"), str):
             return {}
         # Chrono emits up to nanoseconds; Python 3.9 accepts only 3/6 digits.
@@ -458,6 +453,8 @@ def _read_cache(path: Path, now: float,
         if not isinstance(rows, list) or not rows or len(rows) > MAX_MODELS:
             return {}
         policies: dict[str, EffortPolicy] = {}
+        speeds: dict[str, str] = {}
+        has_tiers = False
         order: list[tuple[bool, int, int, str]] = []
         hidden: set[str] = set()
         available: set[str] = set()
@@ -489,10 +486,17 @@ def _read_cache(path: Path, now: float,
             # Keep launchable models even when all reported tiers are new.
             # An unlisted default is left to Codex, never guessed from order.
             policy = EffortPolicy(supported, DEFAULT_EFFORT if DEFAULT_EFFORT in supported
-                                  else (default if default in supported else ""),
-                                  _service_tiers(row.get("service_tiers")))
+                                  else (default if default in supported else ""))
             if model in policies and policies[model] != policy:
                 return {}  # Conflicting duplicate metadata is not a trustworthy snapshot.
+            if fresh and snapshot_out is not None:
+                tiers = row.get("service_tiers")
+                has_tiers |= isinstance(tiers, list)
+                speed = speed_default(tiers, row.get("default_service_tier"))
+                if model in policies:
+                    speeds.pop(model, None)
+                elif speed is not None:
+                    speeds[model] = speed
             policies[model] = policy
             priority = row.get("priority")
             ranked = type(priority) is int
@@ -508,8 +512,11 @@ def _read_cache(path: Path, now: float,
                        and re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9}){2}", raw_version) else None)
             # Compare opaque cache identities without retaining their contents.
             identity = hashlib.sha256(json.dumps(data.get("identity"), sort_keys=True).encode()).digest()
+            for model in hidden:
+                speeds.pop(model, None)
             snapshot_out.append(CacheSnapshot(frozenset(available), data["fetched_at"], fresh,
-                                              timestamp, version, (path, open_path, identity), stale_choices))
+                                              timestamp, version, (path, open_path, identity), stale_choices,
+                                              speeds if has_tiers else None))
         if not fresh:
             return {}
         if hidden_out is not None:
@@ -574,7 +581,8 @@ def discover_models(now: float | None = None,
         return {}
 
 
-def named_account_model_metadata(codex_home: Path, now: float | None = None) -> dict[str, EffortPolicy]:
+def named_account_model_metadata(codex_home: Path, now: float | None = None,
+                                 snapshot_out: list[CacheSnapshot] | None = None) -> dict[str, EffortPolicy]:
     """Fresh observed per-home candidates only; not an authorization decision.
 
     No default/bundled model fallback for an unobserved named account.
@@ -583,6 +591,8 @@ def named_account_model_metadata(codex_home: Path, now: float | None = None) -> 
     policies = discover_models(now, snapshot_out=snapshots, codex_home=codex_home)
     if not snapshots or not snapshots[0].fresh:
         return {}
+    if snapshot_out is not None:
+        snapshot_out.extend(snapshots)
     return policies
 
 
@@ -687,10 +697,11 @@ def _save_live_catalog(path: Path, version: tuple[int, int, int], rows: list[dic
                 not isinstance(level, dict) or not isinstance(level.get("reasoningEffort"), str)
                 for level in levels):
             return False
-        tiers = [{"id": tier_id, "name": name}
-                 for tier_id, name in _service_tiers(row.get("serviceTiers"))]
+        tiers = row.get("serviceTiers")
+        tiers = [{"id": tier["id"]} for tier in tiers if isinstance(tier, dict) and isinstance(tier.get("id"), str)
+                 ] if isinstance(tiers, list) else None
         items.append({"slug": model, "visibility": "hide" if row["hidden"] else "list",
-                      "service_tiers": tiers,
+                      "service_tiers": tiers, "default_service_tier": row.get("defaultServiceTier"),
                       "supported_reasoning_levels": [{"effort": level["reasoningEffort"]} for level in levels],
                       "default_reasoning_level": row.get("defaultReasoningEffort")})
     if not items:
@@ -818,7 +829,7 @@ def resolve_catalog(now: float | None = None, *, launcher: LauncherPolicy | None
     overflow = () if allowed is not None else tuple(
         model for model in BUNDLED_OVERFLOW if model in models and model != default)
     return ModelCatalog(models, source, policies, error=config_error, overflow=overflow, default_model=default,
-                        note=note, aliases=aliases)
+                        note=note, aliases=aliases, snapshot=snapshot)
 
 
 def candidate_models() -> tuple[str, ...]:
@@ -879,24 +890,11 @@ def resolve_effort(model: str, raw: str = "", catalog: ModelCatalog | None = Non
     return effort
 
 
-def resolve_service_tier(model: str, raw: str, catalog: ModelCatalog | None = None) -> str:
-    """Empty stays unspecified; anything else must be listed for this model."""
-    if not isinstance(raw, str):
-        raise ValueError("invalid Codex service tier")
-    if not raw:
-        return ""
-    catalog = resolve_catalog() if catalog is None else catalog
-    policy = catalog.efforts.get(model)
-    listed = [tier_id for tier_id, _ in policy.service_tiers] if policy else []
-    if raw not in listed:
-        available = ", ".join(listed) or "none"
-        shown = raw if _SERVICE_TIER_RE.fullmatch(raw) else "(invalid ID)"
-        raise ValueError(f"Codex service tier {shown} is not listed for model {model} "
-                         f"in the current Codex catalog (listed: {available})")
-    return raw
-
-
 def provider_catalog() -> dict:
+    if __package__:
+        from . import codex_speeds
+    else:
+        import codex_speeds
     launcher = resolve_launcher()
     refresh_live_catalog(launcher)
     catalog = resolve_catalog(launcher=launcher)
@@ -921,10 +919,7 @@ def provider_catalog() -> dict:
         "efforts": efforts, "effort_default": configured_effort or DEFAULT_EFFORT,
         "model_efforts": {model: list(catalog.efforts[model].supported) if model in catalog.efforts else [] for model in catalog.models},
         "model_effort_defaults": {model: configured_effort or (catalog.efforts[model].default if model in catalog.efforts else "") for model in catalog.models},
-        "model_service_tiers": {model: [{"id": tier_id, "name": name}
-                                        for tier_id, name in catalog.efforts[model].service_tiers]
-                                for model in catalog.models
-                                if model in catalog.efforts and catalog.efforts[model].service_tiers},
+        **codex_speeds.picker_fields(launcher, catalog),
     }
 
 
@@ -957,10 +952,8 @@ def main() -> int:
                 print(f"note: {note}")
         elif len(sys.argv) == 4 and sys.argv[1] == "effort":
             print(resolve_effort(sys.argv[2], sys.argv[3]))
-        elif len(sys.argv) == 4 and sys.argv[1] == "service-tier":
-            print(resolve_service_tier(sys.argv[2], sys.argv[3]))
         else:
-            raise ValueError("usage: codex_models.py normalize MODEL | resolve MODEL | effort MODEL EFFORT | service-tier MODEL TIER | note")
+            raise ValueError("usage: codex_models.py normalize MODEL | resolve MODEL | effort MODEL EFFORT | note")
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

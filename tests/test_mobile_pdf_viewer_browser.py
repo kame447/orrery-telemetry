@@ -429,6 +429,7 @@ def test_sticker_clears_comment_dictation_and_returns(size, moved):
             wait(f"{pill}.left < {start['left'] - 100}")
         saved = js("localStorage.getItem('orrery.mobile.sticker-spot')")
         assert bool(saved) == moved
+        before = js(f"[{pill}.left,{pill}.top]")
         touch('.conversation-chip')
         wait("!!document.querySelector('.conversation-preview-frame')")
         initial = js(f"{pill}.bottom")
@@ -455,7 +456,8 @@ def test_sticker_clears_comment_dictation_and_returns(size, moved):
                     b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
                 })""")
             js("keyboard(0)")
-            assert js(f"{pill}.left >= pop.getBoundingClientRect().right")
+            assert js(f"""(()=>{{const s={pill},p=pop.getBoundingClientRect();
+                return s.right<=p.left||p.right<=s.left||s.bottom<=p.top||p.bottom<=s.top}})()""")
             assert js(f"Math.abs({pill}.bottom-{initial}) < 1")
         else:
             wait(f"{pill}.width>0 && {pill}.bottom <= document.querySelector('.doc-comment-popover').getBoundingClientRect().top")
@@ -463,6 +465,9 @@ def test_sticker_clears_comment_dictation_and_returns(size, moved):
         wait("document.querySelector('.doc-comment-popover').hidden")
         wait(f"Math.abs({pill}.bottom-{initial}) < 1")
         assert js("localStorage.getItem('orrery.mobile.sticker-spot')") == saved
+        touch('.conversation-preview-close')
+        wait("!document.querySelector('.conversation-preview')&&!document.querySelector('.sticker-pill').getAnimations().length")
+        assert js(f"[{pill}.left,{pill}.top]")==pytest.approx(before,abs=1)
 
 
 def test_document_control_geometry():
@@ -1105,7 +1110,8 @@ def test_pdf_keeps_its_place_while_the_reader_is_away(pdf_browser, away):
             wait_until(page, "document.querySelector('.pdf-page[data-page=\"1\"] canvas')?.width > 0")
             scroll_to_place(page, 6, 0.3)
             if away == 'terminal':
-                page.click('.reader-bar [aria-label="Terminal"]')
+                page.click('.reader-more')
+                page.click('.reader-tools [data-tab=terminal]')
                 assert not page.locator('.pdf-viewer').count()
                 page.click('.reader-bar [aria-label="Conversation"]')
             else:

@@ -297,9 +297,11 @@ class AgentMailClient:
         _put_optional(arguments, "topic", topic)
         _put_optional(arguments, "since_id", since_id)
         _put_optional(arguments, "before_id", before_id)
-        # Sent only when asked for, so an ordinary fetch also works with an older server.
-        _put_optional(arguments, "unread_only", unread_only or None)
-        _put_optional(arguments, "unacked_only", unacked_only or None)
+        # Older Mail servers reject unknown arguments, even when set to false.
+        if unread_only:
+            arguments["unread_only"] = unread_only
+        if unacked_only:
+            arguments["unacked_only"] = unacked_only
         value = self._call_tool("fetch_inbox", arguments)
         if isinstance(value, dict) and set(value) == {"result"}:
             value = value["result"]

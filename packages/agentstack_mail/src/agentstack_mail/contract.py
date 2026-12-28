@@ -119,8 +119,8 @@ def published_input_schema(tool: str, legacy_schema: dict) -> dict:
                 ],
                 "default": None,
             }
-        for name in ("unread_only", "unacked_only"):
-            schema["properties"][name] = {"type": "boolean", "default": False}
+        for flag in ("unread_only", "unacked_only"):
+            schema["properties"][flag] = {"type": "boolean", "default": False}
     if tool in {"send_message", "reply_message"}:
         schema["properties"]["wake"] = {
             "anyOf": [{"type": "string"}, {"type": "null"}],

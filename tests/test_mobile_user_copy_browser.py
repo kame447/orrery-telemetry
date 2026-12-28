@@ -85,13 +85,16 @@ def test_copy_only_author_words_from_both_composers():
      + 'a' * 64 + '; crop: ' + prefix + IMAGE + '.')
     for provider, prefix in [('codex', ''), ('claude-code', '@')]
 ] + [
+    ('codex', 'book.pdf', 'Ink · 2', 'Annotated page 2 · ' + IMAGE),
     ('codex', 'clip.mp4', 'Video · 1.0s – 3.0s',
      'Video frame at 1.500000 s, top-left x0,y0,x1,y1=1,2,30,40 px of 640x480. '
      'Video range [1.0, 3.0) s (end excluded). Frame: ' + IMAGE + '.'),
-], ids=['image', 'claude-image', 'video-range'])
+], ids=['image', 'claude-image', 'pdf-ink', 'video-range'])
 def test_copy_region_comments(provider, file, heading, quote):
+    intro = ('Read the handwritten marks and numbered comments. List the edits by number before revising. '
+             'Highlights may be for emphasis only. Ask about unclear marks.\\n' if file == 'book.pdf' else '')
     text = (f'Overall: "全体の文" | Note 1: File: "{file}" | Heading: "{heading}" | Quote: "{quote}"'
-            ' | Instruction: "ここを確認"')
+            f' | Instruction: "{intro}ここを確認"')
     receipt = ('@' if provider == 'claude-code' else '') + IMAGE
     events = [caption(key, shown + '\n\n' + receipt, shown, True) for key, shown in [
         ('region', text), ('unsafecomment', text.replace('ここを確認', '確認 ' + receipt)),
