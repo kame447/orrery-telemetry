@@ -1110,7 +1110,8 @@ def test_pdf_keeps_its_place_while_the_reader_is_away(pdf_browser, away):
             wait_until(page, "document.querySelector('.pdf-page[data-page=\"1\"] canvas')?.width > 0")
             scroll_to_place(page, 6, 0.3)
             if away == 'terminal':
-                page.click('.reader-bar [aria-label="Terminal"]')
+                page.click('.reader-more')
+                page.click('.reader-tools [data-tab=terminal]')
                 assert not page.locator('.pdf-viewer').count()
                 page.click('.reader-bar [aria-label="Conversation"]')
             else:

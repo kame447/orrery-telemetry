@@ -2091,8 +2091,6 @@ def test_unknown_receipt_never_restores_draft_when_later_accepted(phone):
     state.update(commit_state='unknown', receipt_state='unknown')
     wait("document.querySelector('#terminal-text')?.disabled===false")
     js("const f=document.querySelector('#terminal-text');f.value='Possibly delivered';f.dispatchEvent(new Event('input'));document.querySelector('#terminal-review').click()")
-    wait("document.querySelector('.terminal-confirm')!==null")
-    js("document.querySelector('.terminal-confirm').click()")
     wait("document.querySelector('.reader-receipt.unknown')!==null")
     js("window.oldReceipt=document.querySelector('.reader-receipt.unknown');window.oldStatus=oldReceipt.querySelector('button').onclick;oldStatus()")
     wait("!oldReceipt.isConnected&&document.querySelector('.reader-receipt.unknown')!==null")
@@ -2118,8 +2116,6 @@ def test_stale_receipt_check_cannot_query_a_later_input(phone, next_native_queue
         wait("document.querySelector('#terminal-text')?.disabled===false")
         js("(()=>{const f=document.querySelector('#terminal-text');f.value=" + json.dumps(text)
            + ";f.dispatchEvent(new Event('input'));document.querySelector('#terminal-review').click();})()")
-        wait("document.querySelector('.terminal-confirm')!==null")
-        js("document.querySelector('.terminal-confirm').click()")
         wait("document.querySelector('.reader-receipt.unknown')!==null")
 
     send('First delivery')

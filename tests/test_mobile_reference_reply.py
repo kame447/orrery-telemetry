@@ -435,7 +435,7 @@ def test_unwrapped_mobile_record_settles_local_receipt(phone):
 
 
 @pytest.mark.parametrize('first_state', ['refused', 'unknown'])
-def test_refused_input_restores_bound_reference_for_explicit_review(phone, first_state):
+def test_refused_input_restores_bound_reference_for_another_send(phone, first_state):
     client, js, wait, state = setup(phone)
     select(js, wait)
     js("document.querySelector('.reader-selection-reference').click()")
@@ -443,9 +443,6 @@ def test_refused_input_restores_bound_reference_for_explicit_review(phone, first
     draft(js, 'Keep the original reference.')
     state.update(commit_state=first_state, receipt_state='refused')
     js("document.querySelector('#terminal-review').click()")
-    wait("document.querySelector('.terminal-exact')!==null")
-    reviewed = js("document.querySelector('.terminal-exact').textContent")
-    js("document.querySelector('.reader-send-confirm').click()")
     if first_state == 'unknown':
         wait("document.querySelector('.reader-receipt.unknown')!==null")
         assert js("document.querySelector('#terminal-text').disabled&&document.querySelector('.reader-reference-card')===null")
@@ -455,8 +452,9 @@ def test_refused_input_restores_bound_reference_for_explicit_review(phone, first
     assert js("document.querySelector('.reader-reference-quote').textContent") == PASSAGE
     wait("!document.querySelector('#terminal-review').disabled")
     assert sum(op=='commit' for op,_ in state['calls']) == 1
+    state.update(commit_state='accepted')
     js("document.querySelector('#terminal-review').click()")
-    wait("document.querySelector('.terminal-exact')!==null")
-    assert js("document.querySelector('.terminal-exact').textContent") == reviewed
-    assert sum(op=='prepare' for op,_ in state['calls']) == 2
-    assert sum(op=='commit' for op,_ in state['calls']) == 1
+    wait("document.querySelector('.reader-receipt.accepted')!==null")
+    first, second = [body['text'] for op,body in state['calls'] if op=='prepare']
+    assert first == second and PASSAGE.splitlines()[0] in first
+    assert sum(op=='commit' for op,_ in state['calls']) == 2
