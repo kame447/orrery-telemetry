@@ -2094,7 +2094,7 @@ def test_unknown_receipt_never_restores_draft_when_later_accepted(phone):
     wait("document.querySelector('.reader-receipt.unknown')!==null")
     js("window.oldReceipt=document.querySelector('.reader-receipt.unknown');window.oldStatus=oldReceipt.querySelector('button').onclick;oldStatus()")
     wait("!oldReceipt.isConnected&&document.querySelector('.reader-receipt.unknown')!==null")
-    assert js("document.querySelector('#terminal-text').disabled&&document.querySelector('#terminal-text').value===''")
+    assert js("document.querySelector('#terminal-text').readOnly&&document.querySelector('#terminal-text').value==='Possibly delivered'")
     assert sum(op=='status' for op,_ in state['calls']) == 1
     state['receipt_state'] = 'accepted'
     js("document.querySelector('.reader-receipt.unknown button').click()")
@@ -2134,4 +2134,4 @@ def test_stale_receipt_check_cannot_query_a_later_input(phone, next_native_queue
     # queue outcome as a normal commit receipt. Keep the unknown draft locked.
     assert sum(op == 'status' for op, _ in state['calls']) == before
     assert js("document.querySelector('.reader-receipt.unknown')!==null")
-    assert js("document.querySelector('#terminal-text').disabled&&document.querySelector('#terminal-text').value===''")
+    assert js("document.querySelector('#terminal-text').readOnly&&document.querySelector('#terminal-text').value==='Second delivery'")

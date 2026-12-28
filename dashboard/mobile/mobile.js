@@ -585,6 +585,7 @@ const activitySlide=(()=>{
   if(reduced.matches)return;
   main.style.setProperty('--home-foot',foot+'px');
   main.classList.add('view-sliding');
+  renderActivity(); // The list is on screen from the first pull.
   position(y);
  }
  const reset=()=>finish();
@@ -828,7 +829,7 @@ function activityRow(e,merged,repeat,messages){
 let activityRows=new Map();
 function renderActivity(){
  if(activitySlide.dragging()){deferredActivity=true;return;}
- if(!snapshot||(!tabletLayout&&readingView!=='activity'))return;
+ if(!snapshot||(!tabletLayout&&readingView!=='activity'&&!$('#mobile-main').classList.contains('view-sliding')))return;
  const merged=remoteMail.active;
  const mail=merged?remoteMail.events:(mailPage?.events||snapshot.timeline.mail);
  const ownMachine=merged?localPeerMachine():null;
@@ -4202,6 +4203,8 @@ function wireRuntime(runtime,detail,toast){
    return;
   }
   if(fingerprint(a)===detailSignature){runtime.refreshDecode(a);return;}
+  const track=detail.querySelector('.reader-scrubber');
+  if(track?.scrubPointerId!=null&&track.hasPointerCapture?.(track.scrubPointerId))return;
   const focused=detail.contains(document.activeElement);
   build(a);
   if(focused)detail.focus({preventScroll:true});

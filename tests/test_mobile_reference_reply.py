@@ -445,7 +445,8 @@ def test_refused_input_restores_bound_reference_for_another_send(phone, first_st
     js("document.querySelector('#terminal-review').click()")
     if first_state == 'unknown':
         wait("document.querySelector('.reader-receipt.unknown')!==null")
-        assert js("document.querySelector('#terminal-text').disabled&&document.querySelector('.reader-reference-card')===null")
+        assert js("document.querySelector('#terminal-text').readOnly&&document.querySelector('.reader-reference-card')===null")
+        assert js("document.querySelector('#terminal-text').value") == 'Keep the original reference.'
         js("document.querySelector('.reader-receipt.unknown button').click()")
     wait("document.querySelector('.reader-receipt.refused')!==null")
     assert js("document.querySelector('#terminal-text').value") == 'Keep the original reference.'
