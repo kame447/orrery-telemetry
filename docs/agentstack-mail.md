@@ -199,12 +199,14 @@ command の異なる live な PID、owned PID file のない健全な endpoint�
 
 ### 受信箱の取得と古い message の削除
 
+共通の指示では、Mail の依頼に取りかかるときに `acknowledge_message` を 1 回呼んで受領を知らせます。通知に本文がすべてあり、受信箱を開かずに始める場合も同じです。端末に通知が出たことを示す **Shown in terminal** だけでは、受領や作業の完了は分かりません。
+
 - `fetch_inbox` に `since_id` を渡すと、その ID より大きい message だけを返します。
   `include_bodies` が `false`（既定）のときは、本文を DB から読みません。
-- `before_id` を渡すと、その ID より小さい message を ID の降順で返します。全部をたどるときは、
-  最初に `before_id=9223372036854775807`、以後は受け取った最小の ID を渡します。件数が `limit` と
-  同じなら続きがあるかもしれず、`limit` 未満ならそこで終わりです。1000 を超える `limit` は 1000 と
-  して数えます（bound proxy の上限は 100 です）。
+- `before_id` を渡すと、その ID より小さい message だけを、ID の大きい順に返します。
+  すべてをたどるときは、最初に `9007199254740991` を渡し、次からは受け取った中で
+  いちばん小さい ID を渡します。空の結果が返れば終わりです。`since_id` と併用できます。
+  件数が上限に達したら続きがある可能性があります。`limit` の上限はサーバーが1000、bound proxy が100です。
 - `unread_only` は自分が既読にしていないものだけ、`unacked_only` は ACK を求められていてまだ
   ACK していないものだけを返します。ACK を求めていないものは `unread_only` で探します。
 - 各 message の `read_ts` と `ack_ts` は、自分の分の時刻です（未設定は `null`）。取得しても

@@ -29,7 +29,11 @@ def publish(phone, *events):
 CARD = 'document.querySelector("[data-id=reply] .conversation-reply-reference")'
 
 
-def test_recorded_reply_separates_literal_quote_and_preserves_body(phone):
+@pytest.mark.parametrize('phone,clock', [
+    (dict(timezone='UTC'), '00:35'),
+    (dict(timezone='Asia/Tokyo'), '09:35'),
+], indirect=['phone'])
+def test_recorded_reply_separates_literal_quote_and_preserves_body(phone, clock):
     _, js, _, _ = phone
     quote = 'Check <img src=/fixture-pixel onerror=alert(1)>\n\nThen review the trace.'
     body = '  Reply to https://example.test/report\nwith the new result.  '
@@ -49,8 +53,8 @@ def test_recorded_reply_separates_literal_quote_and_preserves_body(phone):
     assert observed['portrait'] == 'SampleAgent' or observed['fallback'] == 'S'
     observed.pop('portrait')
     observed.pop('fallback')
-    assert observed == dict(quote=quote.split('\n')[0], title='quoted message from SampleAgent at 09:35 JST\n'+quote,
-                            label='Jump to quoted message from SampleAgent at 09:35 JST',
+    assert observed == dict(quote=quote.split('\n')[0], title=f'quoted message from SampleAgent at {clock}\n'+quote,
+                            label=f'Jump to quoted message from SampleAgent at {clock}',
                             arrow='↗', body=body, link='https://example.test/report', literal=True, ordered=True,
                             whiteSpace='nowrap', overflow='ellipsis', hasTime=False,
                             noClock='Jump to quoted message from SampleAgent')
@@ -131,6 +135,13 @@ def test_recorded_document_quote_shows_the_passage_above_the_reply(phone):
     assert js('document.querySelector("[data-id=broken] .conversation-reply-reference")===null')
 
 
+def saved_notes(ident, text):
+    # A relay can have just the attachment directive and the projected pairs.
+    wire = ('Read the attached document review notes and follow each instruction in order: '
+            '@./.orrery-input-files/' + 'b' * 32 + '.txt')
+    return project_event(event(ident, wire, 'user', input_display_text=text))
+
+
 def test_document_notes_show_in_pairs_with_the_rest_counted(phone):
     _, js, _, _ = phone
     line = ('Document notes: "SampleAgent" | File: "/workspace/docs/plan.md" | Note 1: Heading: "Steps" | Quote: "First step.\\nMore of it."'
@@ -140,8 +151,10 @@ def test_document_notes_show_in_pairs_with_the_rest_counted(phone):
     lost = 'Read the attached document review notes and follow each instruction in order: @./.orrery-input-files/' + 'a' * 32 + '.txt '
     area = ('Reference: SampleAgent · document | File: "/workspace/docs/report.pdf" | Heading: "PDF area · page 3 · TeX location unverified"'
             ' | Quote: "PDF area: physical page 3; x0,y0,x1,y1=1,2,3,4" | Reply: Redraw this.')
-    publish(phone, *(project_event(event(id, text, 'user')) for id, text in
-                     dict(area=area, notes=line + ' | Reply: Go | ahead.', alone=first, lost=lost).items()))
+    bundle = line + ' | Reply: Go | ahead.'
+    publish(phone, project_event(event('area', area, 'user')), saved_notes('notes', bundle),
+            saved_notes('alone', first), project_event(event('lost', lost, 'user')),
+            project_event(event('inline', bundle, 'user')), project_event(event('single', first, 'user')))
     parts = """(id=>[...document.querySelector('[data-id='+id+']').children].map(node=>{
       const box=node.getBoundingClientRect();return [node.className.split(' ')[0],node.textContent,Math.round(box.right),box.top,box.bottom];}))"""
     notes = js(parts + '("notes")')
@@ -160,22 +173,33 @@ def test_document_notes_show_in_pairs_with_the_rest_counted(phone):
     assert js("document.querySelector('[data-id=alone]').getBoundingClientRect().bottom") == alone[-1][4]
     assert js("document.querySelector('[data-id=lost]').textContent") == 'Document notes'
     assert [part[1] for part in js(parts + '("area")')] == ['report.pdfPDF area · page 3', 'Redraw this.']
+    inline = js("document.querySelector('[data-id=inline] .sent-notes').innerText")
+    assert all(t in inline for t in ('plan.md', 'First step.', 'Shorten | this', 'Second step.',
+                                     'Third step.', 'Keep', '+1 more', 'Go | ahead.'))
+    assert 'Fourth step.' not in inline and '/workspace/' not in inline
+    single = js("document.querySelector('[data-id=single] .sent-notes').innerText")
+    assert 'Shorten this' in single and ' more' not in single
 
 
-def test_document_notes_expand_and_fold_in_place(phone):
+@pytest.mark.parametrize('attached', [False, True])
+def test_document_notes_expand_and_fold_in_place(phone, attached):
     _, js, _, _ = phone
 
     def notes(ident, count):
         text = 'Document notes\nFile: "/fixture/guide.md"\n' + ''.join(
             f'\nNote {n}:\nQuote: "Part {n}"\nInstruction: "Review {n}"\n' for n in range(1, count + 1))
-        return project_event(event(ident, text + '\nReply: "Keep this reply."\n', 'user'))
+        text += '\nReply: "Keep this reply."\n'
+        if attached or ident == 'legacy':
+            return saved_notes(ident, text)
+        return project_event(event(ident, text, 'user'))
 
     legacy = notes('legacy', 20)
     legacy.pop('more_notes', None)
     publish(phone, notes('one', 1), notes('three', 3), notes('many', 20), legacy, notes('other', 20))
     js("""window.bubble=id=>document.querySelector('[data-id='+id+']');
-          window.notesIn=id=>[...bubble(id).querySelectorAll('.conversation-reference-note')].map(n=>n.textContent);
-          window.more=[...bubble('many').querySelectorAll('.conversation-reply-reference')].find(n=>n.textContent==='+17 more');
+          window.notesIn=id=>[...bubble(id).querySelectorAll('.conversation-reference-note,.sent-notes b')]
+            .filter(n=>!n.closest('[hidden]')).map(n=>n.matches('b')?n.nextElementSibling.querySelector('div').textContent:n.textContent);
+          window.more=bubble('many').querySelector('button[aria-expanded]');
           more.scrollIntoView({block:'center'});more.focus({preventScroll:true})""")
     assert js("['one','three','many','other'].map(id=>notesIn(id).length)") == [1, 3, 3, 3]
     assert not js("['one','three'].some(id=>bubble(id).textContent.includes(' more'))")
@@ -184,7 +208,7 @@ def test_document_notes_expand_and_fold_in_place(phone):
     js('more.click()')
     assert js("notesIn('many')") == [f'Review {n}' for n in range(1, 21)]
     assert js("more.tagName==='BUTTON'&&more.type==='button'&&more.getAttribute('aria-expanded')==='true'")
-    assert js("bubble('many').querySelector('.conversation-reference-body').textContent") == 'Keep this reply.'
+    assert js("bubble('many').querySelector('.conversation-reference-body,.sent-notes > div:last-of-type').textContent") == 'Keep this reply.'
     assert js("notesIn('other').length") == 3
     assert js('more.getBoundingClientRect().top') == pytest.approx(top, abs=2)
     js('more.click()')

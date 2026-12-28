@@ -119,9 +119,15 @@ AGY_COMMAND_MORE = re.compile(r'[↑↓] [1-9]\d* more')
 AGY_WORKING = re.compile(r'^[\u2800-\u28ff]\s+Working(?:…|\.\.\.)$')
 AGY_SPINNER = re.compile(r'^[\u2800-\u28ff]\s+\S.*(?:…|\.\.\.)(?: (?:\d+h )?(?:\d+m )?\d+s)?$')
 AGY_TOOL_RUNNING = re.compile(r'^● \[\d{2}:\d{2}:\d{2}\] \S.* running$')
+# Same native duration and clock as _AGY_TIMER in dashboard/screen_activity.py.
+AGY_TIMER = re.compile(
+    r'● \[(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\] \d+[hms](?: \d+[ms]){0,2} timer running')
 CODEX_PASTE = re.compile(r'\[PastedContent([1-9][0-9]{0,8})chars\]')
 CODEX_PASTE_STYLE = re.compile(r'\x1b\[(?:36|38;5;6)m(?=\[Pasted)')
 CODEX_QUEUE_HINT = 'tab to queue message'
+CODEX_STARS = ' ⠁⠂⠄⠈⠐⠠⡀⢀'
+CODEX_STAR_PROMPT = re.compile(rf'[›»][{CODEX_STARS}]Ask Codex to do anything[{CODEX_STARS}]*')
+CODEX_DIM_HINT = re.compile(r'\x1b\[2m(?:\x1b\[38;2;\d+;\d+;\d+m)?Ask Codex to do anything\x1b\[(?:0|22)m')
 CODEX_CONTEXT_FOOTER = re.compile(r'(?:Context (?:100|[1-9]?\d)% (?:left|used)|(?:100|[1-9]?\d)% context left)')
 CODEX_EFFORT_FOOTER = re.compile(
     r'[^·\n]+\s+(?:default|none|minimal|low|medium|high|xhigh|max|ultra|persistent)(?:\s+·(?:\s+.*)?)?', re.I)
@@ -438,8 +444,14 @@ def agy_running(above, tail, *, menu):
         return True
     # While a tool is running, Antigravity can show its activity between
     # two rules below the editor instead of the spinner or cancel hint.
-    return (len(tail) >= 4 and BORDER.fullmatch(tail[2]) is not None
-            and AGY_TOOL_RUNNING.fullmatch(tail[1]) is not None)
+    # Scheduled timers may surround a tool. Require a closing rule and footer.
+    running = False
+    for row in tail[1:-1]:
+        if BORDER.fullmatch(row):
+            return running
+        if AGY_TOOL_RUNNING.fullmatch(row) and not AGY_TIMER.fullmatch(row):
+            running = True
+    return False
 
 
 def _hermes_compact_hint(styled, draft):
@@ -674,6 +686,15 @@ class ScreenParser:
         # tmux adds a link target to the styled capture, separate from its visible text.
         lines=[OSC8.sub('',line) for line in lines]
         plain=[SGR.sub('',line) for line in lines]
+        # Codex Astra decorates the empty composer for 15 seconds. Only the
+        # native dim placeholder at the initial caret proves these are stars.
+        if (column == 2 and 0 < cursor < len(plain) - 1
+                and CODEX_STAR_PROMPT.fullmatch(plain[cursor]) and CODEX_DIM_HINT.search(lines[cursor])
+                and not plain[cursor-1].strip(CODEX_STARS) and not plain[cursor+1].strip(CODEX_STARS)
+                and (status := next((row.strip() for row in plain[cursor+2:] if row.strip()), ''))
+                and (CODEX_EFFORT_FOOTER.fullmatch(status) or status.startswith(('← for agents', '? for shortcuts')))):
+            plain[cursor] = plain[cursor][0] + ' Ask Codex to do anything'
+            plain[cursor+1] = ''
         colorless = lines == plain
         slash_view = _slash_view(plain)
         if bracketed is False:

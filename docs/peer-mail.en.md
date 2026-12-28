@@ -39,7 +39,7 @@ A computer with Full access can do more than send mail. Through the relay (`/v1/
 
 - Whatever the settings: change the role and task shown for an agent, check this computer's load, and close automated browsers left behind by agents that have ended.
 - With Phone access turned on, even with history off: list and read the Mail of every agent on this computer, message bodies included. Your own phone can read the same Mail.
-- With history turned on: read conversations, previews, documents and the Reader.
+- With history turned on: read conversations, previews, documents and the Reader. Search every recorded conversation, including those of ended agents, and read what it finds. A peer with Full access can also preview files that never appeared in the conversation by specifying an absolute path or a path starting with `~/`, subject to preview format and size limits.
 - With input turned on: type into terminals, approve permission prompts, interrupt, and start or exit agents.
 - With no phone settings file (`mobile.json`): start agents, even though input was never turned on. A computer where you turned off Phone access or Send from phone refuses.
 
@@ -484,4 +484,4 @@ These features need the other computer's Mail to allow the relay they use. Updat
 
 ### Known limitations
 
-A Reader on another computer cannot open PDFs or videos larger than 16 MiB.
+A Reader on another computer cannot open PDFs larger than 16 MiB. Videos up to 512 MiB play in small parts. For videos larger than 16 MiB, update ORRERY, Telemetry and Mail on both computers.

@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from queue import Empty, Queue
 from typing import Any
@@ -41,6 +42,9 @@ class CodexQuotaProvider:
         *,
         timeout: float = 8.0,
         reader: Callable[..., dict[str, Any]] | None = None,
+        home: Path | None = None,
+        account_name: str = "default",
+        primary: bool = True,
         account_id: str | None = None,
         codex_home: Path | None = None,
         expected_email: str | None = None,
@@ -49,13 +53,11 @@ class CodexQuotaProvider:
         # "" means the caller verified no usable CLI: run nothing, unlike None.
         self.command = "" if command == "" else configured or shutil.which("codex") or "codex"
         self.timeout = timeout
-        self._reader = reader or _read_app_server_rate_limits
         if (account_id is None) != (codex_home is None):
             raise ValueError("account_id and codex_home must be provided together")
         if account_id is not None:
             if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", account_id):
                 raise ValueError("invalid Codex account id")
-            self.provider_name = f"codex:{account_id}"
             # Never retain a previous named-account snapshot after an auth error.
             self.manages_fallback = True
             # A timeout or a lost connection says nothing about the sign-in,
@@ -65,27 +67,53 @@ class CodexQuotaProvider:
         self.codex_home = Path(codex_home).resolve(strict=True) if codex_home is not None else None
         if self.codex_home is not None and not self.codex_home.is_dir():
             raise ValueError("Codex account home must be a directory")
+        if self.codex_home is not None and home is not None:
+            raise ValueError("specify a single Codex home")
+        self.home = self.codex_home or home or default_home()
+        self.account_name = account_id or account_name
+        if account_id is not None or not primary:
+            self.provider_name = f"codex:{self.account_name}"
+        self._account_id: str | None = None
+        if self.codex_home is not None:
+            self._reader = reader or _read_app_server_rate_limits
+        else:
+            self._reader = reader or partial(_read_app_server_rate_limits, home=self.home)
 
     def credential_stamp(self) -> tuple[int, int, int] | None:
-        base = Path(os.environ.get("CODEX_HOME", "").strip() or "~/.codex").expanduser()
         try:
-            st = (base / "auth.json").stat()
+            st = (self.home / "auth.json").stat()
         except OSError:
             return None
         return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+    def cache_key(self, stamp):
+        # Both the TTL entry and the previous value need an identified response
+        # and a way to tell that it still belongs to this login.
+        if self._account_id is None or stamp is None:
+            return None
+        return self.account_name, self.home, self._account_id, stamp
 
     def read(self) -> QuotaSnapshot:
         if not self.command:
             raise OSError("no usable Codex CLI found")
         observed_at = int(time.time())
-        options = {"timeout": self.timeout}
+        if self.provider_name != "codex" and not self.home.is_dir():
+            self._account_id = None
+            raise FileNotFoundError
+        options: dict[str, Any] = {"timeout": self.timeout}
         if self.codex_home is not None:
             options["codex_home"] = self.codex_home
         if self.expected_email is not None:
             options["expected_email"] = self.expected_email
         payload = self._reader(self.command, **options)
+        account = payload.get("accountId")
+        self._account_id = account if isinstance(account, str) and account.strip() else None
         snapshot = parse_codex_rate_limits(payload, observed_at=observed_at)
         return replace(snapshot, provider=self.provider_name)
+
+
+def default_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME", "").strip() or "~/.codex").expanduser()
 
 
 def parse_codex_rate_limits(
@@ -185,10 +213,10 @@ def _shortest_valid_window_duration(record: Mapping[str, Any]) -> int:
 
 
 def _read_app_server_rate_limits(command: str, *, timeout: float,
-                                 codex_home: Path | None = None,
+                                 home: Path | None = None, codex_home: Path | None = None,
                                  expected_email: str | None = None,
                                  identity_only: bool = False) -> dict[str, Any]:
-    env = None
+    env = dict(os.environ, CODEX_HOME=str(home)) if home is not None else None
     if codex_home is not None:
         # Explicit profiles must not accidentally inherit an API-key login.
         env = dict(os.environ)

@@ -49,9 +49,11 @@ POST の Origin は、検証済み Host に対応する固定 origin とだけ�
 | GET | `/api/machine-resources` | なし | [マシンの状態とブラウザー](#machine-resources) |
 | POST | `/api/machine-resources/browsers/close` | `{id}` | 自動化ブラウザーへのローカル終了要求（`machine_resources: true`） |
 | GET | `/api/peer-snapshot` | なし | 接続コンピューター・エージェント・メッセージと `parent_party`（API 73） |
+| GET | `/api/peer-waiting` | なし | `{version, machines}`。通知用の接続状態、識別情報、付箋、活動状況、対応先のモデル操作結果。未到達なら `fresh: false`、`agents: []` |
 | GET / POST | `/api/computer-use` | operator capability | [起動世代の権限](#computer-use-api) |
-| GET | `/api/unpushed-work` | `name` | 1人分の、まだ push していない作業。ファイルの予約の記録にあるフォルダー名と commit の数だけを返し、パスは返さない。予約が無ければ `known: false`。この PC の Cockpit のページからだけ読める（標準の Dashboard のみ） |
-| GET | `/api/agents/<name>/history-binding` | なし | `{ok, agent}`（1人分の会話の記録の binding、API 36） |
+| GET | `/api/agents/<name>/history-binding` | なし | `{ok, agent}`（1人分の会話の記録の binding、API 36）。`<name>` に `/api/find` が返す `record` を渡すと、終わった会話の binding |
+| POST | `/api/find` | `{words, next?}` | `{ok, hits, next, back, unnamed, unread}`（この機体の会話の記録を探す。loopback だけ。約 4 秒で止め、`next` で続ける） |
+| GET | `/api/unpushed-work` | `name` | [作業フォルダーごとの、push していない作業](#get-apiunpushed-work)。この PC の中からだけ読める |
 | POST | `/api/switch` | JSON | 同じ名前のまま別のプロバイダーで続ける |
 | GET | `/api/graph` | `days`, `all`, `reader`, `spawn_only`, `topology_only` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
 | GET | `/api/history` | `session`, `limit` | transcript events |
@@ -74,6 +76,8 @@ POST の Origin は、検証済み Host に対応する固定 origin とだけ�
 | POST | `/api/peer-relay/<machine>/api/agent-role` | `{name, role}` | 接続先の role を保存または解除（API 73） |
 | GET | `/api/peer-relay/<machine>/api/machine-resources` | なし | 接続先の負荷と自動化ブラウザー（`machine_resources: true`） |
 | POST | `/api/peer-relay/<machine>/api/machine-resources/browsers/close` | `{id}` | 接続先の自動化ブラウザーへの終了要求（`machine_resources: true`） |
+| GET | `/api/peer-relay/<machine>/api/model-inventory` | なし | 接続先のローカルモデル一覧と利用状況（`ORRERY_MODEL_COMMAND` 設定時は直接 HTTP 検出を無効化し併用不可） |
+| POST | `/api/peer-relay/<machine>/api/model-control` | `{token}` | 接続先のローカルモデルの載せる・降ろす要求（512 byte 上限） |
 | POST | `/api/spawn` | spawn payload | child launch result |
 
 ## Machine resources
@@ -180,6 +184,36 @@ dsh opt-inが有効な時だけ `providers` に `provider: "dsh"` を加える�
 既存の同一origin検査とglobal operator admissionはそのまま使う。
 [公式の残高API](https://api-docs.deepseek.com/api/get-user-balance/) と
 [取得・実確認の手順](dsh-stage-a.md)も参照。
+
+## GET `/api/quotas` — Codex を複数の場所で使い分けている時の使用量
+
+`AGENTSTACK_CODEX_HOMES` に名前と既存の `CODEX_HOME` の場所を組にして書くと、場所ごとの使用量を並べて返します。**使用量を読むだけの設定で、エージェントを起動するアカウントは変わりません。** 未設定の場合は追加の場所を読みません。
+
+この fork で `AGENTSTACK_CODEX_ACCOUNTS_DIR` に登録した起動先は別に扱います。同じ場所を両方に指定すると、登録先の名前と本人確認を使って1回だけ読みます。登録名と同じ名前で別の場所を指定すると、使用量の追加設定は無効になります。起動先の一覧には表示用の場所を加えません。
+
+`env.sh` の値を JSON で書くか、環境変数で渡して、`scripts/install.sh` を流します。常駐のダッシュボードにも渡り、次に流し直したときも残ります。空の値（`AGENTSTACK_CODEX_HOMES=''`）を渡して流すと、元に戻ります。
+
+```sh
+AGENTSTACK_CODEX_HOMES='{"work":"/demo/work","personal":"/demo/personal"}' scripts/install.sh
+```
+
+- 今使っている場所（`CODEX_HOME`、無ければ `~/.codex`）は、書かなくても、いつも一緒に返します。名前は `default` です。同じ場所が書いてあれば、その名前で1回だけ返します。
+- 場所は、既にあるフォルダーの絶対パスか、`~` で始まるパスです。設定を読む時に、リンク先も含めて同じ場所が2回あれば、書き間違いとします。名前と場所の対応は Dashboard サービスの起動時に決まります。リンク先を変更したら、使用量を確認する前に Dashboard サービスを再起動してください。ブラウザの再読み込みだけでは、名前と場所の対応は更新されません。
+- 名前は空にできず、前後の空白、見えない文字、`/`・`\`・`:` は使えません。`default` は、今使っている場所にだけ付けられます。
+- 書き方、名前、場所のどれか1つでも使えない時は、表示用に足した分を全部除き、今使っている場所と登録済みの起動先を残します。応答の `codex_homes_error` は `invalid_config` になり、設定内容は応答に入れません。
+
+Codex の行の2つの項目は、次のとおりです。ほかの行は変わりません。
+
+| 項目 | 値 |
+|---|---|
+| `provider` | 今使っている場所は `codex`、足した場所は `codex:<名前>` |
+| `account_name` | 付けた名前。付けていない時は `default` |
+
+- 1つの場所が読めなくても、ほかの行は返します。
+- 同じ場所を読み取り中に別の問い合わせが来ると、その行は待たずに `status: "unavailable"`、`reason: "refresh_in_progress"` を返します。前回の値は付けません。設定を書いていない時も同じです。
+- 読めなかった時に前回の値を返すのは、前の Codex の返事にアカウントの識別子があり、`auth.json` がその時から変わっていない時だけです。その枠の `value_status` は `previous` になります。枠がリセットの時刻を過ぎたら `unknown` にして、数字は返しません。
+- 返事に識別子が無い時と、`auth.json` が無いなどで変わったかどうかを確かめられない時は、その回の値だけを返します。読み取りが終わった後の問い合わせでは、もう一度読みます。
+- アカウントの識別子と場所は、応答とログに出しません。`auth.json` は、変わったかどうかだけを見て、中身は読みません。
 
 ## GET `/api/spawn-names`
 
@@ -358,6 +392,8 @@ API 41 から利用できます。前後の空白を除いた `q` をフォル�
 任意の `under` で起点のフォルダを指定できます。`/api/fs/dirs` と同じ許可範囲にある実在のフォルダから、その配下を最大 4 階層検索します。起点自身は候補に含めません。空、重複、4,096 文字超過、許可範囲外、または存在しない `under` は HTTP 400 です。除外対象のフォルダ配下からは候補を返しません。検索結果の `path` は絶対パスです。
 
 ## GET `/api/agents`
+
+スマホの中継は、このマシンからクエリなしで一覧を取るときに `X-Orrery-Mobile-Roster: 1` を付けます。Dashboard は通常と同じ範囲・順序で、一覧と通知に使う欄だけを返します。たとえば `annot` は `role` だけで、`task`、`transcript_path`、再開用の情報は省きます。通常の全項目が必要な場合はこのヘッダーを付けないでください。旧版の Dashboard はこのヘッダーを無視し、旧版の中継は送信しません。どちらかが旧版の場合は従来の応答が中継の 4 MiB を超えることがあるため、両方を更新してください。
 
 `last_active` は最後に記録された活動の時刻です。API 57 から、稼働中の tmux agent では tmux session、Mail の活動、紐づけを確認済みの会話記録のうち最も新しい時刻を返します。Claude・Codex・dsh・Antigravity は履歴ファイルの更新時刻、Hermes は該当する SQLite session の最後のメッセージ時刻を使います。会話記録の時刻を確認できないときは tmux と Mail の時刻を使います。`last_active_rel` はその相対表示です。現在の作業状態は `running` と nullable な `act_state` で確認できます。稼働中の行は `act_state=work` を所要時間やコンテキスト使用率が無い場合も返します。長い処理の間に記録が書き込まれないと、最終活動時刻は進まない場合があります。
 
@@ -585,6 +621,45 @@ response（`?usage=1` なし）:
 - live roster の行でない名前（retired・gone・warm-up・未登録）と、形式の不正な名前は 404 `{"ok":false,"error":"agent_unavailable"}` です
 - 読むだけの GET で、Host・Origin の扱いは `/api/agents` と同じです（loopback）。fresh と global では 404 `agent_unavailable` を返し、legacy の判断はしません（global では、それより前の operator admission に失敗すると、どの route も 503 です）。fresh の保護された history 経路は変わりません
 - 利用者は `api` が 36 以上のときだけ使い、`agent_unavailable` 以外の失敗（他の 404・5xx・通信の失敗）や古い dashboard では、従来の `/api/agents?scope=live` で確かめてください
+
+## GET `/api/unpushed-work`
+
+この fork の API 89 から、同じ PC のカードで `X-Orrery-Unpushed-Work: 1` を 1 回だけ付けてください。API 87・88 で使えた名前だけの照会は 403 になります。接続元の確認も必要です。
+各行の `detached` と `upstream` は廃止しました。リモートを設定していても、そのブランチの記録がまだない時は `no_remote_refs` と `unpushed: null` を返します。確認できなかった予約の有無は応答全体の `unchecked` で分かります。
+更新の際は、先に新旧の応答を読める本体と同梱の MCP アダプターを用意し、次に Dashboard を更新してください。
+
+1 人のエージェントが作業したフォルダーごとに、push していない commit の数と、commit していない変更の有無を返します。場所はファイルの予約の記録（解放した分も）から探すので、起動したフォルダーとは別の worktree も分かります。名前を付けて聞いた時に 1 回だけ調べ、fetch はしません。名簿や graph の応答には含めません。
+
+```bash
+curl -s -H 'X-Orrery-Unpushed-Work: 1' 'http://127.0.0.1:8770/api/unpushed-work?name=AgentName'
+```
+
+```json
+{"ok":true,"name":"AgentName","known":true,"source":"file_reservations",
+ "places":[{"folder":"topic","state":"git","unpushed":2,"uncommitted":true,"repository":null,"shared_with":[],"shared_more":0}],
+ "more":0,"unchecked":false,"checked_at":"2026-12-26T08:56:05+00:00"}
+```
+
+- `known`: 場所が 1 つも分からない時は `false`。`places` は空です
+- `places`: 新しく予約した順に最大 5 件。入らなかった件数は `more`
+- `unchecked`: 調べられずに飛ばした予約が 1 つでもあれば `true`。その場所の名前は返しません
+- `state`: `git`（数えられた）、`no_remote`（リモートの設定が無い）、`no_remote_refs`（リモートの branch の記録がまだ無い）、`unavailable`（Git で調べられなかった）、`missing`（フォルダーがもう無い）、`not_git`（Git のフォルダーではない）
+- `unpushed`: 今の HEAD にあって、手元に記録のあるどのリモートの branch にも無い commit の数。`state` が `git` の時だけ整数で、ほかは `null`
+- `uncommitted`: 変更（stage した分も）か、追跡していない新しいファイルがあれば `true`。読めないフォルダーがあるなど、分からない時は `null`。submodule の中は見ません。Git LFS など、外部の filter を使うファイルがある時も `null`
+- `repository`: 同じ名前のフォルダーが並んだ時だけ、見分けるためのリポジトリの名前。分からなければ `null`
+- `shared_with`: 同じ場所を予約した、同じプロジェクトのほかのエージェント。新しい順に最大 3 人で、残りの人数は `shared_more`。変更した人や、今使っている人とは限りません
+- `checked_at`: 調べ終えた時刻（UTC）
+
+`null` は「残っていない」ではなく「分からない」です。`AGENTSTACK_SPAWN_ROOTS`（指定が無ければホーム）の外、symbolic link の先、相対パスの予約、object をほかの場所から借りている clone は、`places` にも `more` にも入らず、`unchecked` が `true` になります。予約せずに書いた場所は、分かりません。全部の行が `0` と `false` でも、そのエージェントの作業が全部 push 済みとは限りません。
+
+パス、ファイル名、commit の文、リモートの URL は返しません。Git の命令は 1 つ最大 2 秒で止めます。記録の読み取りと合わせて 5 秒を過ぎたら、残りのフォルダーは調べず、分からない扱いにします。
+
+| 失敗 | いつ |
+| --- | --- |
+| 400 `invalid_request` | `name` が無い、2 つある、形が違う、ほかの引数がある |
+| 403 `local_browser_required` | この PC の loopback 以外、別の origin、転送されたリクエスト、`X-Orrery-Unpushed-Work: 1` が無い |
+| 404 `agent_unavailable` | 名簿に無い、つないだほかの PC のエージェント、同じ名前が複数のプロジェクトにある |
+| 503 `work_unavailable` | 予約の記録を読めない、または読むのに時間がかかりすぎた |
 
 ## GET `/api/graph`
 
@@ -1298,6 +1373,9 @@ API 25: 旧 managed の `attempt_id` による起動・状態照会は廃止し�
 
 ## スマホ閲覧用（API 30）
 
+- スマホの直結先では `GET /view/model-inventory` で一覧を取得します。送信不可なら `review` は付きません。`POST /view/model-control` は送信可能なときだけ、確認時の `{token}` を受け取ります（スマホ・PC 間の中継とも上限 512 バイト）。`202` と `ticket` は受付を示し、最新の一覧と再照合してから実行します。
+- `GET /api/peer-waiting` の各 PC は `slug`、`fresh`、`agents` を持ち、最新なら `mail_instance_id` と `stickers` も返します。活動行は `name`、`id`、`created`、`act_state` のみで、本文や作業フォルダは含みません。「メールだけ」では活動行は空です。対応する「全部」の接続では直近 16 件のうち `done` と `error` を返します（`message` は 160 文字まで）。例　`"model_results":[{"ticket":"0123456789abcdef0123456789abcdef","phase":"done","message":"Loaded"}]`
+
 API 39から、snapshotのagentに任意の`work_disp`を含めます。稼働中かつ`act_state: work`で、上流の短い経過表示（例`2m05s`）を検証できたときだけです。停止・別状態・欠損・不正値では欄を付けず、表示側で経過を推測しません。
 
 API 67 では、稼働中の agent の速度が有限の 0.1〜5000 tok/s で、測定から 300 秒以内なら `decode_tps` と `decode_active` を投影します。上流の取得に失敗して保持したスナップショットにも同じ期限を適用します。有効な `decode_avg_tps` と `decode_estimated: true` は任意です。測定元と測定時刻はリレー内部に留めます。ブラウザーが手元に保持したスナップショットを stale と判定した時点で、Decode の測定値を取り除きます。API 69 では Hermes と Antigravity の対話セッションにも同じ投影を適用します。
@@ -1385,9 +1463,19 @@ prepareは1行4KiB UTF-8を改変せず束縛します。pending最大16件、�
 
 文書に付けた注釈を送った発言には、任意の `notes: {file, count, shown: [{quote, note}]}` が付きます。`file` は文書の名前、`count` は注釈の数で、`shown` には初めの3つの、引用の初めの行と書いた文が入ります。このときの `input_display_text` は、注釈と一緒に送った文です。注釈が4つ以上あるときは、4つ目からの引用と文が、同じ発言の任意の `more_notes: [{quote, note}]` に、`shown` と同じ形と順番で入ります。注釈が3つ以下のときと、この項目を持たない版の応答では付きません。そのときも、`count` と `shown` は今までどおり使えます。
 
-Historyがオンの間だけ`GET /view/conversation/preview?name=<NAME>&ref=<id>`があります。`files`の要素のうち、cockpitが付けた形の正しい参照を持つものだけに`ref`（このreaderが発行した32桁hex。名前とcockpitの参照ごとに1つ。時間では切れず、16384件を超えると長く返していない物から消える）が付きます。そのうち`.md`のfileには、cockpitが場所を渡していれば`file`（そのPCでの絶対パス）も付きます。別のPCのcockpitが、手元の同じ名前のvaultにあるノートを探すための値で、読み取りの許可にはなりません。queryは`name`と`ref`に加えて、画像の縮小表示用に`thumbnail=1`を受け付けます。別の名前に発行した`ref`・期限切れは上流を呼ばずに410 `preview_expired`、その他は400です。readerはOriginなしの固定loopback `GET /telemetry/conversation/preview?ref=<cockpitの参照>&mobile=1`を送り、縮小表示には`thumbnail=1`も付けます。旧版が`invalid_query`を返した場合は参照だけで再取得します。記録・binding・root・canonical path・種類・大きさ・画素数の確認はcockpitが毎回行います。名前では断らず、textも伏せません。上流JSONは約5.4 MiB・15秒までで、Content-Lengthがこれを超えると読まずに`preview_too_large`です。スマホへは`{ok, kind:"text", label, text, truncated, notice}`（textはUTF-8で先頭32 KiB）か`{ok, kind:"image", label, width, height, data, notice}`を返します。画像はIHDR・IDAT・IENDのchunkだけでCRCが正しく、IHDRの幅と高さがcockpitの値と一致し、1辺8192 px・8 Mpx・4 MiB以内のPNGだけで、dataはその標準base64です。失敗は固定codeの`{ok:false, error}`（`preview_too_large`・`preview_type_denied`・`preview_path_denied`・`preview_permission_denied`・`preview_changed`・`history_*`、それ以外は`preview_unavailable`）で、cockpitのcode以外の文字列は渡しません。cockpitの`reference_expired`は410、`record_too_large`（参照を持つ記録が1 MiBを超える）は`preview_too_large`です。Content-Lengthと長さが違う上流の本文は拒みます。
+Historyがオンの間だけ`GET /view/conversation/preview?name=<NAME>&ref=<id>`があります。`files`の要素のうち、cockpitが付けた形の正しい参照を持つものだけに`ref`（このreaderが発行した32桁hex。名前とcockpitの参照ごとに1つ。時間では切れず、16384件を超えると長く返していない物から消える）が付きます。そのうち`.md`のfileには、cockpitが場所を渡していれば`file`（そのPCでの絶対パス）も付きます。別のPCのcockpitが、手元の同じ名前のvaultにあるノートを探すための値で、読み取りの許可にはなりません。queryは`name`と`ref`に加えて、画像の縮小表示用に`thumbnail=1`を受け付けます。別の名前に発行した`ref`・期限切れは上流を呼ばずに410 `preview_expired`、不正なクエリは400です。
 
-Historyがオンの間だけ`POST /view/conversation/path`もあります。`{name,texts}`は最大32件・各2000文字・合計32768文字のliteralな候補から、cockpitの既存`POST /telemetry/conversation/path-probe`が返す実在する最長のpathだけを返します。`{name,path}`は1つのliteralなpathをPC と同じ検査で開きます。Markdown では relay が `POST /telemetry/conversation/path-image?mobile=1` に `{name,path}` を送り、vault 内のノートには会話に紐づくスマホ用の文書参照が付きます。旧版の cockpit では従来の経路で本文を表示します。pathを受け取るのはこのrouteだけで、`ref`のpreview経路は変わりません。
+通常のテキストと画像の場合、readerはOriginなしの固定loopback `GET /telemetry/conversation/preview?ref=<cockpitの参照>&mobile=1`を送り、縮小表示には`thumbnail=1`も付けます。旧版が`invalid_query`を返した場合は参照だけで再取得します。記録・binding・root・canonical path・種類・大きさ・画素数の確認はcockpitが毎回行います。名前では断らず、textも伏せません。上流JSONは約5.4 MiB・15秒までで、Content-Lengthがこれを超えると読まずに`preview_too_large`です。スマホへは`{ok, kind:"text", label, text, truncated, notice}`（通常の text は UTF-8 で先頭 32 KiB。文書参照のある Markdown はこれより長く表示可能）か`{ok, kind:"image", label, width, height, data, notice}`を返します。画像はチャンクの順序と CRC が正しく、IHDRの幅と高さがcockpitの値と一致し、1辺8192 px・8 Mpx・4 MiB以内のPNGだけで、dataはその標準base64です。パレット付き PNG とアニメーション PNG にも対応します。アニメーションは 300 コマまでで、幅 × 高さ × コマ数は 1,600 万までです。失敗時は `{ok:false, error}` を返します。`preview_not_found`、`preview_not_text`、`preview_text_too_large` など既知のコードはそのまま返し、未定義のコードと `history_unavailable` は `preview_unavailable` に置き換えます。cockpit のエラー本文は渡しません。cockpitの`reference_expired`は410、`record_too_large`（参照を持つ記録が1 MiBを超える）は`preview_too_large`です。Content-Lengthと長さが違う上流の本文は拒みます。
+
+ファイル形式によっては別の応答を返します。
+
+- PDF（Word・PowerPoint の変換後も含む）と動画は `kind` が `pdf` または `video` で、データ取得用の `media_ref` を返します。Excel の `workbook` は `sheets`、STL・OBJ の `mesh` は `format`・`mesh_version`・`data` を含みます。 表と 3D には `document_path` も付きます。文書参照付き Markdown は通常の 32 KiB を超えて表示できます。
+- HTML には `html=1` を付けます。中継が同じ参照で `POST /telemetry/conversation/html-document` を呼び、`kind: "html"` と `text`（元の HTML は 8 MiB まで）・`document_path` を返します。関連画像はさらに `image` に相対名の UTF-8 バイトを 16 進数で渡します。`thumbnail=1` とは併用できません。
+- 手元の旧版で HTML 専用の経路がなく、従来の閲覧経路で読める場合は `html_update_required` を返します。手元では `GET /view/conversation/html` に同じ `name` と `ref` を渡します。旧版の接続先が専用の要求を `400 invalid_preview_query` または `html_update_required` で断ったときは、同じ接続先に `html=1` を付けずに一度だけ要求し、原文を表示します。
+
+History がオンのとき、通常のプレビューは `ref`、パス指定は `POST /view/conversation/path` を使います。`{name,texts}`（32 件、各 2,000 文字、計 32,768 文字まで）に対し、`POST /telemetry/conversation/path-probe` が照合した最長の表示部分 `shown` と絶対パス `path` を返します。`{name,path}` は PC と同じ検査で開きます。Markdown は `POST /telemetry/conversation/path-image?mobile=1` を使い、vault 内のノートに会話の文書参照が付きます。旧版は本文を返します。未回答の付箋では文書参照と `document_path` を除きます。
+
+`POST /view/conversation/image-region` は `name`、`image_version` と、`ref`・`path`・`{document,target,wiki}` のいずれかで画像を確認します。成功時は `{"ok":true}` を返し、`box` 指定時だけ切り抜いた PNG、原寸、切り抜き寸法と画素位置を含めます。
 
 Phone access の Agent step 詳細は Terminal を有効にした本人に公開します。cockpit が会話参照を検証し、Shell・Edit・Read・MCP・Web の表示フィールドの選択、伏せ字、上限を適用します。relay は本人認証、agent と参照の対応、応答の型とサイズを検証し、その表示内容を中継します。
 

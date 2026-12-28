@@ -2891,15 +2891,6 @@ function setActiveThemeProfile(values,axes={}){
   }
   observeThemeProfileAdditions(activeThemeProfileValues);
 }
-function setActiveThemeAxis(axis,value,counts={
-    mutation:{unit:null,expected:0,applied:0}}){
-  const values=emptyThemeProfileValues(),axes={};
-  if(axis!==null){
-    values[axis]=value;
-    axes[axis]={status:'applied',mutation:counts.mutation};
-  }
-  setActiveThemeProfile(values,axes);
-}
 function themeProfileMutationError(mutation){
   return mutation.expected===0||mutation.applied!==mutation.expected
     ?`partial-axis:${mutation.applied}/${mutation.expected}`:null;
@@ -4127,11 +4118,24 @@ function netRenderNode(name,g){
   }
   return node;
 }
+// Physics can move a node under a stationary pointer and trigger mouseenter.
+let netMouseX,netMouseY,waitingNetNode;
+document.addEventListener('mousemove',ev=>{
+  if(ev.clientX===netMouseX&&ev.clientY===netMouseY)return;
+  netMouseX=ev.clientX;netMouseY=ev.clientY;
+  const node=waitingNetNode;waitingNetNode=null;
+  if(!drag&&node?.group.contains(ev.target)){focusNode(node.name);tipShow(node.name,ev);}
+},true);
+document.addEventListener('mouseleave',()=>{netMouseX=netMouseY=waitingNetNode=undefined;});
 function netNodeEvents(){
   return {
-    mouseenter:(ev,name)=>{if(!drag){focusNode(name);tipShow(name,ev);}},
+    mouseenter:(ev,name)=>{
+      if(drag)return;
+      if(ev.clientX===netMouseX&&ev.clientY===netMouseY)waitingNetNode={group:ev.currentTarget,name};
+      else{focusNode(name);tipShow(name,ev);}
+    },
     mousemove:ev=>{if(!drag)tipMove(ev);},
-    mouseleave:()=>{if(!drag){clearFocus();tipHide();}},
+    mouseleave:()=>{waitingNetNode=null;if(!drag){clearFocus();tipHide();}},
     pointerdown:(ev,name)=>onDown(ev,name,ev.currentTarget.__orreryMailNode),
     keydown:(ev,name)=>{
       const mailNode=ev.currentTarget.__orreryMailNode;
@@ -4245,14 +4249,6 @@ function netPatchNode(name){
   return true;
 }
 function netPairKey(a,b){return a<b?a+'\u0000'+b:b+'\u0000'+a;}
-function netPairTotals(edges){
-  const totals=new Map();
-  for(const e of edges){
-    const k=netPairKey(e.source,e.target);
-    totals.set(k,(totals.get(k)||0)+(+e.count||0));
-  }
-  return totals;
-}
 function netPairSet(edges){
   const set=new Set();
   for(const e of edges)set.add(netPairKey(e.source,e.target));
@@ -5980,13 +5976,6 @@ function _rbFireSpawnEdge(parent, child){
     }
   }
 }
-function _rbNodeFadeIn(name){
-  if(!name)return;
-  const o=gEls.node&&gEls.node.get&&gEls.node.get(name);
-  if(!o||!o.grp)return;
-  o.grp.classList.add('node-spawn-fadein');
-  setTimeout(()=>o.grp.classList.remove('node-spawn-fadein'), 1200);
-}
 function _rbNodeRetireFlash(name){
   if(!name)return;
   const o=gEls.node&&gEls.node.get&&gEls.node.get(name);
@@ -7449,6 +7438,7 @@ const USAGE_REASON={
   balance_key_missing:'no key found',
   balance_key_unavailable:'key unavailable',
   balance_unauthorized:'authentication failed',
+  refresh_in_progress:'Updating',
   usage_key_missing:'no key found',
   usage_key_unavailable:'key unavailable',
   usage_unauthorized:'authentication failed',
@@ -7466,7 +7456,7 @@ function usageReason(code){
   }
   return raw.replace(/_/g,' ');
 }
-let usageSeen=false, usageLast=null;
+let usageSeen=false, usageLast=null, usageLoading=false, usageRetry;
 // Which providers this browser shows (Settings › USAGE). Stored as the list
 // of hidden providers so a provider that appears later is shown by default.
 const USAGE_PREF_KEY='agentdash.usageHidden';
@@ -7482,8 +7472,8 @@ function renderUsageSettings(providers){
   const box=document.getElementById('usage-provider-rows');
   if(!box) return;
   if(!providers.length){ box.innerHTML='<p class="st-note">NO PROVIDER ANSWERED</p>'; return; }
-  box.innerHTML=providers.map(pv=>{
-    const id='usage-show-'+pv.provider.replace(/[^a-z0-9_-]/gi,'');
+  box.innerHTML=providers.map((pv,index)=>{
+    const id='usage-show-'+index;
     const on=usageShown(pv);
     const hint=pv.measurement_kind==='balance'?usageBalanceState(pv).text:
       pv.buckets&&pv.buckets.length?`${pv.buckets.length} window${pv.buckets.length===1?'':'s'}`:(usageReason(pv.reason)||'not observed');
@@ -7551,11 +7541,12 @@ function usageReset(ts,compact){
 // carry theirs.
 function usageGroups(provider,buckets){
   const ordinary=[], extra=new Map();
+  const base=provider.startsWith('codex:')?'codex':provider.toLowerCase();
   for(const b of buckets){
     const i=b.label.indexOf(' · ');
     if(i<0){ ordinary.push(b); continue; }
     const name=b.label.slice(0,i), win={...b,label:b.label.slice(i+3)};
-    if(name.toLowerCase()===provider.toLowerCase()){ ordinary.push(win); continue; }
+    if(name.toLowerCase()===base){ ordinary.push(win); continue; }
     if(!extra.has(name)) extra.set(name,[]);
     extra.get(name).push(win);
   }
@@ -7661,7 +7652,10 @@ function renderUsagePill(providers){
       continue;
     }
     if(!pv.buckets||!pv.buckets.length){
-      if(pv.provider==='claude'&&['sign_in_required','account_auth_rejected'].includes(pv.reason)){
+      if(pv.reason==='refresh_in_progress'){
+        parts.push(`<span class="up-p">${usageLogo(pv.provider)}<b>Updating</b></span>`);
+        tips.push(`${usageName(pv.provider)} Updating`);
+      }else if(pv.provider==='claude'&&['sign_in_required','account_auth_rejected'].includes(pv.reason)){
         const why=pv.reason==='sign_in_required'?'usage credentials not found':usageReason(pv.reason);
         parts.push(`<span class="up-p stale">${usageLogo(pv.provider)}<b>?</b><i class="up-flag">!</i></span>`);
         tips.push(`${usageName(pv.provider)} ${why}`);
@@ -7709,6 +7703,8 @@ function renderUsagePopover(data){
         <div class="up-balance ${b.cls}"><span>${esc(b.text)}</span><span>${esc(b.availability)}</span></div></div>`;
     }
     if(!pv.buckets||!pv.buckets.length){
+      if(pv.reason==='refresh_in_progress')
+        return `<div class="up-prov"><div class="up-h">${head}<span>Updating</span></div></div>`;
       const claudeAuth=pv.provider==='claude'&&['sign_in_required','account_auth_rejected'].includes(pv.reason);
       const why=claudeAuth&&pv.reason==='sign_in_required'?'usage credentials not found':usageReason(pv.reason)||'not observed';
       const when=pv.last_observed_at?`last read ${usageClock(pv.last_observed_at)}`:'';
@@ -7762,7 +7758,10 @@ function usageFetchFailed(){
   usageDraw(usageLast);
   renderUsageSettings(providers);
 }
-async function usageTick(){
+async function usageTick(retry=true){
+  if(usageLoading)return;
+  usageLoading=true;
+  clearTimeout(usageRetry);
   try{
     const r=await fetch('/api/quotas');
     if(!r.ok){ if(!usageSeen){ const p=document.getElementById('usage-pill'); if(p) p.hidden=true; } usageFetchFailed();return; }
@@ -7770,9 +7769,12 @@ async function usageTick(){
     if(!d||!Array.isArray(d.providers)||d.providers.some(p=>!p||typeof p.provider!=='string'))
       throw new Error('invalid usage response');
     usageSeen=true; usageLast=d;
+    if(retry&&!document.hidden&&d.providers.some(p=>p.reason==='refresh_in_progress'&&!p.buckets?.length))
+      usageRetry=setTimeout(()=>!document.hidden&&usageTick(false),2000);
     usageDraw(d);
     renderUsageSettings(d.providers||[]);
   }catch(e){usageFetchFailed();}
+  finally{usageLoading=false;}
 }
 usageTick();
 setInterval(()=>{ if(document.hidden)return; usageTick(); },60000);

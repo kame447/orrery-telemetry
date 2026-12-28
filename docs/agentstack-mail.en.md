@@ -195,13 +195,16 @@ closed, no probe result is added.
 
 ### Fetching the inbox and removing old messages
 
+The shared instructions ask agents to call `acknowledge_message` once when starting a task from Mail. This also applies when the notification contains the full request and the agent starts without opening the inbox. **Shown in terminal** only confirms that the notice appeared. It does not confirm acceptance or completion.
+
 - With `since_id`, `fetch_inbox` returns only messages with a greater ID.
   When `include_bodies` is `false` (the default), bodies are not read from the
   database.
-- With `before_id`, it returns messages with a smaller ID, ordered by ID descending. To walk
-  the whole inbox, pass `before_id=9223372036854775807`, then the smallest ID received. A page with
-  `limit` messages may have more behind it; a shorter page is the last. A `limit` above 1000 counts
-  as 1000 (the bound proxy allows up to 100).
+- With `before_id`, it returns only messages with a smaller ID, in descending ID
+  order. To read everything, start with `9007199254740991`, then pass the
+  smallest ID you received until the result is empty. It can be combined with
+  `since_id`.
+  A full page may have a next page. The server caps `limit` at 1000 and the bound proxy at 100.
 - `unread_only` returns only what you have not marked read. `unacked_only` returns only messages
   that asked for an acknowledgement and have none yet; use `unread_only` for the others.
 - `read_ts` and `ack_ts` on each message are your own timestamps (`null` when unset). Fetching

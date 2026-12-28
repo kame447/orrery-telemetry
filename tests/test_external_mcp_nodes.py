@@ -5,6 +5,8 @@ import sqlite3
 import sys
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 from dashboard import external_mcp, graph_data, mobile_projection, server
 from test_agent_lookup import PROJECT, _db, world
 
@@ -156,3 +158,13 @@ def test_mobile_keeps_reader_kind_without_reclassifying_project_feed():
     store = mobile_projection.SnapshotStore(lambda _key: {"scope_mode": "project", "agents": [external, ordinary]})
     store._refresh("agents", mobile_projection.project_agents, 123)
     assert store._compose_instance() is None
+
+
+@pytest.mark.parametrize(("kind", "kept"), [("external_mcp", "external_mcp"), ("unknown", None)])
+def test_short_mobile_roster_keeps_only_the_registered_mcp_kind(kind, kept):
+    full = dict(name="CopperFixture", node_kind=kind, running=False, terminal=False, mail_agent_id=1,
+                mail_instance_id=INSTANCE, task_description="not for the phone")
+    short = server._mobile_roster_row(full)
+    assert short.get("node_kind") == kept
+    assert "task_description" not in short
+    assert mobile_projection.project_agents({"agents": [short]}) == mobile_projection.project_agents({"agents": [full]})

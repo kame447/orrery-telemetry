@@ -48,9 +48,11 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | GET | `/api/machine-resources` | none | [Machine resources and browsers](#machine-resources) |
 | POST | `/api/machine-resources/browsers/close` | `{id}` | Request local automation browser termination (`machine_resources: true`) |
 | GET | `/api/peer-snapshot` | none | Peer machines, agents, messages, and `parent_party` (API 73) |
+| GET | `/api/peer-waiting` | none | `{version, machines}` for notifications includes connection state, identifiers, stickers, activity and supported model results. Unreachable peers have `fresh: false` and `agents: []`. |
 | GET / POST | `/api/computer-use` | Operator capability | [Launch permission](#computer-use-api) |
-| GET | `/api/unpushed-work` | `name` | One agent's unpushed work: folder names from its file reservations and commit counts, never paths. `known: false` when it has no reservation. Only a cockpit page on this computer may read it (standard Dashboard only) |
-| GET | `/api/agents/<name>/history-binding` | none | `{ok, agent}` (one agent's conversation-record binding, API 36) |
+| GET | `/api/agents/<name>/history-binding` | none | `{ok, agent}` (one agent's conversation-record binding, API 36). With a `record` returned by `/api/find` as `<name>`, the binding of an ended conversation |
+| POST | `/api/find` | `{words, next?}` | `{ok, hits, next, back, unnamed, unread}` (searches this computer's recorded conversations. Loopback only. Stops after about 4 seconds; continue with `next`) |
+| GET | `/api/unpushed-work` | `name` | [unpushed work in each work folder](#get-apiunpushed-work). Readable only from this machine |
 | POST | `/api/switch` | JSON | continues an agent under the same name on another provider |
 | GET | `/api/graph` | `days`, `all`, `reader`, `spawn_only`, `topology_only` | `{nodes, edges, spawn, timestamp_diagnostics, degraded, ts}` |
 | GET | `/api/history` | `session`, `limit` | transcript events |
@@ -73,6 +75,8 @@ with HTTP 400. A media-type mismatch is HTTP 415, a cross-origin POST is HTTP 40
 | POST | `/api/peer-relay/<machine>/api/agent-role` | `{name, role}` | save or clear a peer agent's role (API 73) |
 | GET | `/api/peer-relay/<machine>/api/machine-resources` | none | read peer pressure and automation browsers (`machine_resources: true`) |
 | POST | `/api/peer-relay/<machine>/api/machine-resources/browsers/close` | `{id}` | request peer automation browser termination (`machine_resources: true`) |
+| GET | `/api/peer-relay/<machine>/api/model-inventory` | none | read peer local model inventory and usage (when `ORRERY_MODEL_COMMAND` is set, direct HTTP detection is disabled and cannot be mixed) |
+| POST | `/api/peer-relay/<machine>/api/model-control` | `{token}` | request peer local model load or unload (512-byte limit) |
 | POST | `/api/spawn` | spawn payload | child launch result |
 
 ## Machine resources
@@ -168,6 +172,36 @@ The cockpit and the phone can preview text and images outside the working folder
 When dsh opt-in is enabled, `providers` includes an entry with `provider: "dsh"`. When disabled, no fetch runs and the existing quota response shape stays unchanged. Balance entries use `measurement_kind: "balance"`, `buckets: []`, and a `balance` object with `currency: "USD"`, `total_balance` (a monetary string, or `null` when no USD balance exists), and `is_available`. CNY is not returned, and original numeric precision is preserved. `is_available: false` represents a successful read reporting unavailability, distinct from a network failure. On failure or missing reads, the response returns `status: "unavailable"`, `balance: null`, and a fixed reason code—never replacing it with `0` or a percentage bucket. Observation timestamps are reported in `observed_at` / `last_observed_at` / `checked_at` with a 4-minute cache. Keys, Keychain responses, and raw HTTP errors are never returned.
 
 Only the reader worker accesses `deepseek-api` in Keychain; keys are never injected into the dashboard environment. Existing same-origin checks and global operator admission apply unchanged. See the [official DeepSeek balance API](https://api-docs.deepseek.com/api/get-user-balance/) and [verification notes (Japanese)](dsh-stage-a.md).
+
+## GET `/api/quotas` — Usage for several Codex homes
+
+Set `AGENTSTACK_CODEX_HOMES` to pairs of names and existing `CODEX_HOME` folders to list their usage. **This setting only reads usage. It does not change which account an agent starts with.** Leaving it unset adds no extra folders.
+
+This fork handles launch accounts registered under `AGENTSTACK_CODEX_ACCOUNTS_DIR` separately. A folder in both settings is read once, using its registered name and identity check. Reusing a registered name for a different folder makes the optional usage configuration invalid. The launch picker only offers registered accounts alongside the default.
+
+Write the value as JSON in `env.sh`, or pass it as an environment variable, and run `scripts/install.sh`. The installer also hands it to the Dashboard service and keeps it on later runs. To go back, run it with an empty value (`AGENTSTACK_CODEX_HOMES=''`).
+
+```sh
+AGENTSTACK_CODEX_HOMES='{"work":"/demo/work","personal":"/demo/personal"}' scripts/install.sh
+```
+
+- The current home (`CODEX_HOME`, or `~/.codex` without it) is always included, even when it is not listed. Its name is `default`. If the setting lists the same folder, it appears once, under that name.
+- A folder must already exist, given as an absolute path or a path starting with `~`. When the configuration loads, two entries cannot point to the same folder, including through a link. The Dashboard service matches names to folders at startup. If you change a link target, restart the Dashboard service before checking usage. Reloading the browser alone does not update the mapping.
+- A name cannot be empty, start or end with a space, or contain `/`, `\`, `:` or unprintable characters. Only the current home can be named `default`.
+- If the JSON, a name or a folder is invalid, the response keeps the current home and registered launch accounts, omits all additional usage homes and sets `codex_homes_error` to `invalid_config`. It does not repeat the configuration.
+
+Two fields identify a Codex row. Other rows are unchanged.
+
+| Field | Value |
+|---|---|
+| `provider` | `codex` for the current home, `codex:<name>` for an added one |
+| `account_name` | The given name, or `default` when none was given |
+
+- A home that cannot be read does not affect the other rows.
+- If another request arrives during a read of the same home, that row immediately returns `status: "unavailable"` and `reason: "refresh_in_progress"` with no previous value. This also applies when the setting is unset.
+- After a failed read, the previous value is returned only if the earlier Codex response carried an account identifier and `auth.json` has not changed since then. Its window has `value_status: "previous"`. Once the window passes its reset time, the status becomes `unknown` and the numbers are left out.
+- If the response carries no identifier, or if changes to `auth.json` cannot be checked (for example, because the file is missing), only that reading is returned. The next request after it finishes starts a new read.
+- Account identifiers and folders do not appear in the response or the log. ORRERY checks only whether `auth.json` has changed. It never reads the file's contents.
 
 ## GET `/api/spawn-names`
 
@@ -346,6 +380,8 @@ Search covers up to four levels under `AGENTSTACK_SPAWN_ROOTS` and presets expli
 The optional `under` parameter sets the starting directory. It accepts an existing directory within the roots allowed by `/api/fs/dirs` and searches up to four levels below it. Results exclude the starting directory. An empty, repeated, oversized (over 4,096 characters), disallowed, or nonexistent `under` returns HTTP 400. Starting inside an excluded directory returns no matches. The result `path` is absolute.
 
 ## GET `/api/agents`
+
+The mobile relay sends `X-Orrery-Mobile-Roster: 1` on loopback requests without a query string. The Dashboard returns the same rows in the same order with only the fields needed for the list and notifications. For example, it keeps only `role` in `annot` and omits `task`, `transcript_path` and resume details. Omit the header for full rows. Older dashboards ignore the header and older relays omit it. Update both components if the full response exceeds the relay's 4 MiB limit.
 
 `last_active` is the time of the last recorded activity. From API 57, running tmux agents use the newest of the tmux session, Mail activity, and verified conversation timestamps. Claude, Codex, dsh and Antigravity use the bound transcript file's modification time. Hermes uses the latest recorded message in the bound SQLite session. Without a verified, readable timestamp, the tmux and Mail timestamps still apply. `last_active_rel` gives the relative age. Use `running` and nullable `act_state` to read the current state. Running rows report `act_state=work` even when elapsed time and context usage are unavailable. The last event can stay old while a long operation writes no record.
 
@@ -572,6 +608,45 @@ Response (without `?usage=1`):
 - A name that is not a live-roster row (retired, gone, warm-up, unregistered) or is malformed returns 404 `{"ok":false,"error":"agent_unavailable"}`
 - A read-only GET with the same Host/Origin handling as `/api/agents` (loopback). Fresh and global answer 404 `agent_unavailable` without a legacy judgement (in global, a failed operator admission before any route answers 503). The protected fresh history path is unchanged
 - Use it only when `api` is 36 or later; on any other failure (another 404, a 5xx, a transport failure) or with an older dashboard, confirm with `/api/agents?scope=live` as before
+
+## GET `/api/unpushed-work`
+
+Starting with API 89 of this fork, the local card must send `X-Orrery-Unpushed-Work: 1` exactly once. Name-only requests accepted by APIs 87 and 88 now return 403. The server still checks the origin and local connection.
+Rows no longer include `detached` or `upstream`. If a remote is configured but no remote branch has been recorded, the row reports `no_remote_refs` and `unpushed: null`. The top-level `unchecked` flag indicates skipped reservations.
+Update the cockpit and bundled MCP adapters to support both versions before updating the dashboard.
+
+For each folder one agent worked in, returns how many commits are not pushed and whether there are uncommitted changes. Folders come from the agent's file reservations, including released ones, so a worktree other than the launch folder is found too. It checks once, when asked by name, and never fetches. The roster and graph responses do not include it.
+
+```bash
+curl -s -H 'X-Orrery-Unpushed-Work: 1' 'http://127.0.0.1:8770/api/unpushed-work?name=AgentName'
+```
+
+```json
+{"ok":true,"name":"AgentName","known":true,"source":"file_reservations",
+ "places":[{"folder":"topic","state":"git","unpushed":2,"uncommitted":true,"repository":null,"shared_with":[],"shared_more":0}],
+ "more":0,"unchecked":false,"checked_at":"2026-12-26T08:56:05+00:00"}
+```
+
+- `known`: `false` when no folder could be identified. `places` is then empty
+- `places`: up to 5, most recently reserved first. `more` counts the rest
+- `unchecked`: `true` when any reservation was skipped because its folder could not be checked. The folder is not named
+- `state`: `git` (counted), `no_remote` (no remote is configured), `no_remote_refs` (no remote branch has been recorded yet), `unavailable` (Git could not check), `missing` (the folder is gone), `not_git` (not a Git folder)
+- `unpushed`: commits in the current HEAD that no locally recorded remote branch contains. An integer only when `state` is `git`, otherwise `null`
+- `uncommitted`: `true` when there are changes, staged or not, or untracked files. `null` when unknown, for example when a folder cannot be read. Submodule contents are not checked. Also `null` when a file uses an external filter such as Git LFS
+- `repository`: a repository name that tells apart listed folders with the same name, otherwise `null`
+- `shared_with`: other agents in the same project that reserved the same place, newest first, up to 3. `shared_more` counts the rest. They are not necessarily the ones who made the changes or who use the folder now
+- `checked_at`: when the check finished (UTC)
+
+`null` means unknown, not that nothing remains. Folders outside `AGENTSTACK_SPAWN_ROOTS` (the home directory when unset), paths through symbolic links, relative reservations, and clones that borrow objects from elsewhere appear in neither `places` nor `more` and set `unchecked` to `true`. Folders written to without a reservation are not known at all. Even when every row is `0` and `false`, some of the agent's work may still be unpushed.
+
+Paths, file names, commit messages, and remote URLs are never returned. Each Git command stops after 2 seconds. Once the whole check, including reading the reservations, has taken 5 seconds, the remaining folders are not checked and are reported as unknown.
+
+| Failure | When |
+| --- | --- |
+| 400 `invalid_request` | `name` is missing, repeated, or malformed, or another parameter is present |
+| 403 `local_browser_required` | the request is not from this machine's loopback, has another origin, was forwarded, or lacks `X-Orrery-Unpushed-Work: 1` |
+| 404 `agent_unavailable` | the name is not on the roster, belongs to an agent on a connected machine, or exists in more than one project |
+| 503 `work_unavailable` | the reservations could not be read, or reading them took too long |
 
 ## GET `/api/graph`
 
@@ -1265,6 +1340,9 @@ See the [phone guide](https://github.com/gyroid-eth/orrery/blob/master/docs/en/m
 
 ## Mobile reader (API 30)
 
+- On the directly connected computer, `GET /view/model-inventory` omits `review` when sending is disabled. `POST /view/model-control` requires sending permission and accepts only the reviewed `{token}` (512 bytes maximum on both phone and peer relays). A `202` with a `ticket` acknowledges receipt. The controller rechecks the current inventory before running the operation.
+- Each machine in `GET /api/peer-waiting` has `slug`, `fresh` and `agents`. Fresh entries include `mail_instance_id` and `stickers`. Activity rows contain only `name`, `id`, `created` and `act_state`, excluding message bodies and working directories. Mail-only peers have no activity rows. Supported full-access peers include `done` and `error` results from the last 16 entries, with up to 160 characters per message. Example field `"model_results":[{"ticket":"0123456789abcdef0123456789abcdef","phase":"done","message":"Loaded"}]`
+
 From API 39, snapshot agents optionally include `work_disp` only while running with `act_state: work` and a validated compact upstream duration such as `2m05s`. The field is omitted for stopped agents, other states, missing or invalid values. The viewer does not invent elapsed time.
 
 API 67 projects `decode_tps` and `decode_active` for running agents when the speed is finite, between 0.1 and 5000 tok/s, and measured within the last 300 seconds. The same expiry applies to retained snapshots after upstream polls fail. A valid `decode_avg_tps` and `decode_estimated: true` are optional. The relay keeps the source and measurement timestamp private. When the browser marks its locally retained snapshot stale, it immediately clears the Decode readings. API 69 applies the same projection to interactive Hermes and Antigravity sessions.
@@ -1352,9 +1430,19 @@ When cockpit issues Markdown image references, the event includes an optional `m
 
 A message that carries notes on a document includes an optional `notes: {file, count, shown: [{quote, note}]}` field: the document name, the number of notes, and, for the first three, the first line of the quote and the written note. Its `input_display_text` is the message sent with the notes. When there are more than three notes, the quotes and notes from the fourth on come in an optional `more_notes: [{quote, note}]` field on the same message, in the same form and order as `shown`. The field is absent when there are three or fewer notes and in responses from versions that do not have it; `count` and `shown` still work as before.
 
-Only while History is on, `GET /view/conversation/preview?name=<NAME>&ref=<id>` exists. A `files` entry gets a `ref` only when cockpit attached a well-formed reference to it: a 32-hex ID issued by this reader, one per name and cockpit reference; IDs do not lapse with time, and beyond 16384 the least recently served are dropped. A `.md` file among them also carries `file`, its absolute path on that computer, when cockpit supplied it. A cockpit on another computer uses it to find the note in its own vault of the same name; it grants no read access. The query requires `name` and `ref` and accepts `thumbnail=1` for an inline image. A `ref` issued for another name, or an expired one, returns 410 `preview_expired` without an upstream call, and anything else returns 400. The reader makes an originless fixed loopback `GET /telemetry/conversation/preview?ref=<cockpit reference>&mobile=1` and adds `thumbnail=1` for inline images. If an older bridge returns `invalid_query`, the reader retries with the reference alone. Cockpit rechecks the record, binding, root, canonical path, type, size and pixel count on every read; it refuses nothing by name and does not mask text. Upstream JSON is limited to about 5.4 MiB and 15 seconds; a larger Content-Length is refused as `preview_too_large` without reading. The phone receives `{ok, kind:"text", label, text, truncated, notice}` (the first 32 KiB of UTF-8) or `{ok, kind:"image", label, width, height, data, notice}`. Images pass only as PNG with IHDR, IDAT and IEND chunks and valid CRCs, IHDR dimensions equal to cockpit's, at most 8192 px a side, 8 Mpx and 4 MiB; `data` is its standard base64. Failures are `{ok:false, error}` with fixed codes (`preview_too_large`, `preview_type_denied`, `preview_path_denied`, `preview_permission_denied`, `preview_changed`, `history_*`, otherwise `preview_unavailable`); no other cockpit text is forwarded. Cockpit's `reference_expired` becomes 410, and its `record_too_large` (the record holding the reference exceeds 1 MiB) becomes `preview_too_large`. An upstream body whose length differs from its Content-Length is refused.
+Only while History is on, `GET /view/conversation/preview?name=<NAME>&ref=<id>` exists. A `files` entry gets a `ref` only when cockpit attached a well-formed reference to it: a 32-hex ID issued by this reader, one per name and cockpit reference; IDs do not lapse with time, and beyond 16384 the least recently served are dropped. A `.md` file among them also carries `file`, its absolute path on that computer, when cockpit supplied it. A cockpit on another computer uses it to find the note in its own vault of the same name; it grants no read access. The query requires `name` and `ref` and accepts `thumbnail=1` for an inline image. A `ref` issued for another name, or an expired one, returns 410 `preview_expired` without an upstream call, and invalid queries return 400.
 
-Only while History is on, `POST /view/conversation/path` also exists. `{name,texts}` takes up to 32 literal candidates of at most 2,000 characters each and 32,768 in total, and returns only the longest existing path prefixes from cockpit's existing `POST /telemetry/conversation/path-probe`. `{name,path}` previews one literal path through the cockpit’s clicked-path checks. For Markdown the relay sends `{name,path}` to `POST /telemetry/conversation/path-image?mobile=1`. A vault note receives a phone document reference bound to the conversation. Older cockpits return a text preview through the original path endpoint. Only this route accepts a path; the `ref` preview route is unchanged.
+For ordinary text and images, the reader makes an originless fixed loopback `GET /telemetry/conversation/preview?ref=<cockpit reference>&mobile=1` and adds `thumbnail=1` for inline images. If an older bridge returns `invalid_query`, the reader retries with the reference alone. Cockpit rechecks the record, binding, root, canonical path, type, size and pixel count on every read; it refuses nothing by name and does not mask text. Upstream JSON is limited to about 5.4 MiB and 15 seconds; a larger Content-Length is refused as `preview_too_large` without reading. The phone receives `{ok, kind:"text", label, text, truncated, notice}` (the first 32 KiB of UTF-8 for ordinary text, potentially more for Markdown with a document reference) or `{ok, kind:"image", label, width, height, data, notice}`. Images pass only as PNG with valid chunk order and CRCs, IHDR dimensions equal to cockpit's, at most 8192 px a side, 8 Mpx and 4 MiB; `data` is its standard base64. The reader accepts indexed and animated PNGs. Animations allow up to 300 frames and 16 million pixels across all frames, counting the full canvas each time. Failures return `{ok:false, error}`. The reader passes through known codes such as `preview_not_found`, `preview_not_text` and `preview_text_too_large`. It maps unknown codes and `history_unavailable` to `preview_unavailable` and omits the original error text. Cockpit's `reference_expired` becomes 410, and its `record_too_large` (the record holding the reference exceeds 1 MiB) becomes `preview_too_large`. An upstream body whose length differs from its Content-Length is refused.
+
+Other preview responses depend on the format.
+
+- PDFs (including Word and PowerPoint conversions) and videos return `kind` set to `pdf` or `video` and a `media_ref` for fetching the bytes. Excel returns a `workbook` with `sheets`. STL and OBJ return a `mesh` with `format`, `mesh_version` and `data`. Workbooks and meshes also include `document_path`. Markdown with a document reference can exceed the ordinary 32 KiB text preview.
+- For HTML, add `html=1`. The relay calls `POST /telemetry/conversation/html-document` with the bound reference and returns `kind: "html"`, `text` (up to 8 MiB of source HTML) and `document_path`. For a related image, also pass `image` with the hex-encoded UTF-8 bytes of its relative name. Omit `thumbnail=1`.
+- If an older local cockpit lacks the HTML route but the existing viewer can read the file, the relay returns `html_update_required`. Open `GET /view/conversation/html` locally with the same `name` and `ref`. When an older peer rejects the HTML request with `400 invalid_preview_query` or `html_update_required`, the phone retries once on that peer without `html=1` to display the source.
+
+With History enabled, ordinary previews use `ref`. For paths, use `POST /view/conversation/path`. Given `{name,texts}` (up to 32 candidates, 2,000 characters each and 32,768 total), it returns the longest displayed prefix `shown` matched by `POST /telemetry/conversation/path-probe` and the absolute `path`. The `{name,path}` form applies desktop path checks. Markdown uses `POST /telemetry/conversation/path-image?mobile=1`, giving vault notes a conversation-bound document reference. Older versions return text. Unanswered stickers omit the document reference and `document_path`.
+
+`POST /view/conversation/image-region` verifies `name`, `image_version` and one of `ref`, `path` or `{document,target,wiki}`. Success returns `{"ok":true}`. Only requests with `box` include a cropped PNG, original and crop dimensions, and pixel coordinates in the response.
 
 Phone access exposes recorded step details to the authenticated owner when Terminal is enabled. Cockpit verifies the conversation reference, selects display fields for Shell, Edit, Read, MCP and Web, and applies masking and size limits. The relay verifies the owner, agent, reference, response shape and size, then forwards the prepared display content.
 

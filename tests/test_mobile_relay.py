@@ -304,6 +304,9 @@ def test_usage_projects_only_public_readings_through_the_owner_route():
                                      status='unavailable', reason=private)]
             providers = json.loads(request(port, '/view/quotas')[2])['providers']
             assert providers == [codex, dict(provider='codex:lab', status='unavailable', windows=[])]
+            upstream['providers'][1].update(reason='refresh_in_progress', account_name=private)
+            providers = json.loads(request(port, '/view/quotas')[2])['providers']
+            assert providers == [codex, dict(provider='codex:lab', status='unavailable', windows=[], updating=True)]
             upstream['providers'].append(dict(provider='codex:lab', status='ok'))
             assert request(port, '/view/quotas')[0] == 503
             upstream['providers'] = [upstream['providers'][0]]
@@ -568,6 +571,7 @@ def test_upstream_redirect_wrong_type_size_and_headers(monkeypatch):
         upstream=relay.Upstream(port)
         assert upstream('agents')=={'agents':[]}
         assert seen[0][0]=='/api/agents'
+        assert seen[0][1]['X-Orrery-Mobile-Roster']=='1'
         assert seen[0][1]['Host']==f'127.0.0.1:{port}'
         assert 'Origin' not in seen[0][1] and 'Tailscale-User-Login' not in seen[0][1]
         for case in ['redirect','mime','large']:

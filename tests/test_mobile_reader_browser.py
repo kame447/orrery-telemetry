@@ -8,6 +8,108 @@ import pytest
 from mobile_reader_browser import AREA, MAIL_MARKDOWN, assert_mail_markdown, fail_snapshot_fetch, phone  # noqa: F401
 
 
+def capture_reader_poll(js, wait):
+    # Run the real scheduled callback without sleeping through each 13s cycle.
+    js("""(() => {
+      const schedule=window.setTimeout;
+      window.setTimeout=(fn,ms,...args)=>{
+        // The conversation has its own 5s poll(). A follow-up at 0ms must still run.
+        if(fn.name==='poll'&&ms>0&&String(fn).includes('/view/snapshot?window=')){window.nextPoll=fn;window.pollDelay=ms;return 0;}
+        return schedule(fn,ms,...args);
+      };
+      document.dispatchEvent(new Event('visibilitychange'));
+    })()""")
+    wait("window.pollDelay===13000")
+
+
+def test_open_reader_collects_refresh_before_expiry_once(phone):
+    _, js, wait, state = phone
+    capture_reader_poll(js, wait)
+    data = state["snapshot"]
+    source = data["sources"]["agents"]
+    for age in (18, 13):
+        data["refreshing"] = True
+        source.update(age_seconds=age, observed_at=time.time()-age)
+        js("window.nextPoll()")
+        delay = js("window.pollDelay")
+        assert age + delay/1000 <= 30
+        assert delay == 2000
+        assert js("!OrreryMobileAgent.forName('SampleAgent').stale")
+        data["refreshing"] = False
+        source.update(age_seconds=2, observed_at=time.time()-2)
+        js("window.nextPoll()")
+        assert js("window.pollDelay") == 13000
+
+    # A slow refresh gets one extra read, never a two-second retry loop.
+    data["refreshing"] = True
+    for expected in (2000, 11000, 13000):
+        js("window.nextPoll()")
+        assert js("window.pollDelay") == expected
+    source.update(status="unavailable", age_seconds=None, observed_at=None)
+    js("window.nextPoll()")
+    assert js("window.pollDelay") == 13000
+    assert js("OrreryMobileAgent.forName('SampleAgent').stale")
+
+
+def test_open_reader_four_second_refresh_does_not_extend_the_poll_cycle(phone):
+    _, js, wait, state = phone
+    capture_reader_poll(js, wait)
+    # The relay refreshes for four seconds. Each snapshot takes one second
+    # to reach the reader, so the early read still gets the previous sample.
+    data = state["snapshot"]
+    data["refreshing"] = True
+    observed, started, now = 100, None, 114
+    for expected in (2, 11) * 3:
+        if started is not None and now >= started + 4:
+            observed, started = started, None
+        if started is None:
+            started = now
+        data["sources"]["agents"].update(age_seconds=now-observed, observed_at=observed)
+        js("window.nextPoll()")
+        delay = js("window.pollDelay") / 1000
+        now += delay + 1
+        assert now - observed <= 30
+        assert delay == expected
+
+
+def test_open_reader_does_not_offer_stop_after_graph_expires(phone):
+    _, js, wait, state = phone
+    # The relay returns the union, so a working row can come only from the graph.
+    state["snapshot"]["sources"]["graph"] = dict(status="available", observed_at=time.time()-26, age_seconds=26)
+    capture_reader_poll(js, wait)
+    js("document.querySelector('[aria-label=Terminal]').click()")
+    wait("document.querySelector('#terminal-stop')?.hidden===false")
+    wait("OrreryMobileAgent.forName('SampleAgent').stale", timeout=10)
+    wait("document.querySelector('#terminal-stop')?.hidden===true")
+    assert not any(op == "interrupt" for op, _ in state["calls"])
+
+
+@pytest.mark.parametrize("disconnect", [True, False], ids=["link-lost", "pending-past-expiry"])
+def test_open_reader_does_not_extend_activity_while_waiting_for_poll(phone, disconnect):
+    _, js, wait, _ = phone
+    capture_reader_poll(js, wait)
+    js("""(() => {
+      const request=window.fetch, now=performance.now.bind(performance);
+      window.elapsed=13000;
+      performance.now=()=>now()+window.elapsed;
+      window.fetch=(url,opts)=>{
+        if(!String(url).startsWith('/view/snapshot?'))return request(url,opts);
+        return new Promise((_,reject)=>{
+          window.disconnect=()=>reject(new TypeError('Network lost'));
+          opts.signal.addEventListener('abort',window.disconnect);
+        });
+      };
+      window.nextPoll();
+    })()""")
+    assert js("typeof window.disconnect==='function' && !OrreryMobileAgent.forName('SampleAgent').stale")
+    js("window.disconnect()" if disconnect else "window.elapsed=31000")
+    # A rejected fetch marks the display immediately. A hung one cannot
+    # suppress the normal five-second age check until the eight-second abort.
+    wait("document.querySelector('.reader-state').dataset.state==='unknown'", timeout=1 if disconnect else 6)
+    assert js("OrreryMobileAgent.forName('SampleAgent').stale")
+    assert js("document.querySelector('.conversation-activity')?.textContent") == "Activity observation unavailable"
+
+
 def test_mobile_lists_update_an_antigravity_context_meter(phone):
     _, js, wait, state = phone
     agent = state["snapshot"]["agents"][0]
@@ -1414,7 +1516,7 @@ def test_review_stays_on_its_tab_and_send_returns_to_conversation_tail(phone, in
     js("document.querySelector('#terminal-review').click()")
     wait("[...document.querySelectorAll('button')].some(b=>b.textContent==='Send once')")
     assert js("document.querySelector('.reader-review .terminal-preview')===null")
-    assert js("document.querySelector('.reader-bar [aria-label="+initial_tab+"]').getAttribute('aria-pressed')==='true'")
+    assert js("document.querySelector('.reader-bar [data-tab="+initial_tab.lower()+"]').getAttribute('aria-pressed')==='true'")
     assert js("!document.querySelector('.reader-input-target')&&!document.querySelector('.reader-review').innerText.includes('Window 0 · pane 0')")
     for expected in ['SampleAgent — send this input?', 'Not sent yet',
                      'A fixture reply', 'After this text', 'Enter', 'It may be a shell.', 'Edit', 'Send once']:
@@ -1424,7 +1526,7 @@ def test_review_stays_on_its_tab_and_send_returns_to_conversation_tail(phone, in
     assert not any(op == 'commit' for op, _ in state['calls'])
     js("[...document.querySelectorAll('button')].find(b=>b.textContent==='Send once').click()")
     wait("document.querySelector('#terminal-sheet').innerText.includes('Received by terminal')")
-    assert js("document.querySelector('.reader-bar [aria-label=Conversation]').getAttribute('aria-pressed')==='true'")
+    assert js("document.querySelector('.reader-bar [data-tab=conversation]').getAttribute('aria-pressed')==='true'")
     assert js("document.querySelector('.conversation-list')?.isConnected===true&&document.querySelector('#terminal-output')===null&&document.querySelector('.reader-input-bar')!==null")
     assert js("document.querySelector('.conversation-pending').innerText.includes('A fixture reply')")
     assert js("document.querySelector('.reader-compose-toggle')===null&&document.querySelector('#terminal-text').value===''")
@@ -1438,15 +1540,15 @@ def test_review_stays_on_its_tab_and_send_returns_to_conversation_tail(phone, in
 def test_bar_has_large_touch_targets_without_info_and_tabs_open_by_touch(phone):
     client, js, wait, _ = phone
     client.call('Emulation.setTouchEmulationEnabled', enabled=True, maxTouchPoints=1)
-    sizes = js("[...document.querySelectorAll('.reader-bar button')].map(b=>{const r=b.getBoundingClientRect();return {width:r.width,height:r.height}})")
+    sizes = js("[...document.querySelectorAll('.reader-bar>button')].map(b=>{const r=b.getBoundingClientRect();return {width:r.width,height:r.height}})")
     min_width = 40 if js("matchMedia('(width < 380px)').matches") else 44
     assert all(r['width'] >= min_width and r['height'] >= 44 for r in sizes), sizes
     assert js("document.querySelector('.reader-info-toggle')===null")
-    for tab in ('Terminal','Conversation'):
-        point = js("(()=>{const r=document.querySelector('.reader-bar [aria-label="+tab+"]').getBoundingClientRect();return {x:r.x+4,y:r.y+4}})()")
+    for tab in ('terminal','conversation'):
+        point = js("(()=>{const r=document.querySelector('.reader-bar [data-tab="+tab+"]').getBoundingClientRect();return {x:r.x+4,y:r.y+4}})()")
         client.call('Input.dispatchTouchEvent', type='touchStart', touchPoints=[dict(**point, radiusX=10, radiusY=10, force=1)])
         client.call('Input.dispatchTouchEvent', type='touchEnd', touchPoints=[])
-        wait("document.querySelector('.reader-bar [aria-label="+tab+"]').getAttribute('aria-pressed')==='true'")
+        wait("document.querySelector('.reader-bar [data-tab="+tab+"]').getAttribute('aria-pressed')==='true'")
 
 
 @pytest.mark.parametrize('phone', [(390, 844), (360, 800)], indirect=True)
@@ -1567,7 +1669,7 @@ def test_real_touch_swipes_switch_between_conversation_and_terminal(phone):
     touch_swipe(client,(285,y),(95,y+4))
     wait("document.querySelector('.reader-bar [aria-label=Terminal]').getAttribute('aria-pressed')==='true'")
     touch_swipe(client,(95,410),(285,414))
-    wait("document.querySelector('.reader-bar [aria-label=Conversation]').getAttribute('aria-pressed')==='true'")
+    wait("document.querySelector('.reader-bar [data-tab=conversation]').getAttribute('aria-pressed')==='true'")
 
 
 def test_real_touch_still_scrolls_wide_code_sideways(phone):
@@ -1577,7 +1679,7 @@ def test_real_touch_still_scrolls_wide_code_sideways(phone):
     touch_swipe(client,(300,y),(120,y+2))
     time.sleep(.3)
     assert js("document.querySelector('.conversation-code pre').scrollLeft")>100
-    assert js("document.querySelector('.reader-bar [aria-label=Conversation]').getAttribute('aria-pressed')")=='true'
+    assert js("document.querySelector('.reader-bar [data-tab=conversation]').getAttribute('aria-pressed')")=='true'
 
 
 @pytest.mark.parametrize('kind',['vertical','short','diagonal','left-edge','right-edge','selection','horizontal-code'])
@@ -1595,7 +1697,7 @@ def test_reader_swipe_ignores_other_gestures_and_scrollable_content(phone,kind):
         js("document.querySelector('.conversation-code pre').textContent='very_long_command_'+ 'x'.repeat(300)")
         assert js("document.querySelector('.conversation-code pre').scrollWidth>document.querySelector('.conversation-code pre').clientWidth")
     assert not any(synthetic_swipe(js,selector,start,end))
-    assert js("document.querySelector('.reader-bar [aria-label=Conversation]').getAttribute('aria-pressed')==='true'")
+    assert js("document.querySelector('.reader-bar [data-tab=conversation]').getAttribute('aria-pressed')==='true'")
 
 
 @pytest.mark.parametrize('panel',['composer','review','sending'])
@@ -1613,7 +1715,7 @@ def test_reader_swipe_is_blocked_while_editing_reviewing_or_sending(phone,panel)
             wait('window.__release!==null')
     calls=list(state['calls'])
     assert not any(synthetic_swipe(js,'.conversation-list'))
-    assert js("document.querySelector('.reader-bar [aria-label=Conversation]').getAttribute('aria-pressed')==='true'")
+    assert js("document.querySelector('.reader-bar [data-tab=conversation]').getAttribute('aria-pressed')==='true'")
     assert state['calls']==calls
     if panel=='sending':
         js('window.__release();void 0')
@@ -1627,12 +1729,12 @@ def test_native_vertical_scroll_and_horizontal_code_scroll_keep_their_gestures(p
     y=js("(()=>{const r=document.querySelector('.conversation-code pre').getBoundingClientRect();return (r.top+r.bottom)/2})()")
     touch_swipe(client,(285,y),(95,y+2))
     wait("document.querySelector('.conversation-code pre').scrollLeft>10")
-    assert js("document.querySelector('.reader-bar [aria-label=Conversation]').getAttribute('aria-pressed')==='true'")
+    assert js("document.querySelector('.reader-bar [data-tab=conversation]').getAttribute('aria-pressed')==='true'")
     js("(()=>{const list=document.querySelector('.conversation-list');for(let i=0;i<60;i++){const p=document.createElement('p');p.textContent='Synthetic scroll fixture '+i;list.append(p)}list.scrollTop=500})()")
     before=js("document.querySelector('.conversation-list').scrollTop")
     touch_swipe(client,(180,350),(183,520))
     wait('document.querySelector(".conversation-list").scrollTop<'+str(before-20))
-    assert js("document.querySelector('.reader-bar [aria-label=Conversation]').getAttribute('aria-pressed')==='true'")
+    assert js("document.querySelector('.reader-bar [data-tab=conversation]').getAttribute('aria-pressed')==='true'")
 
 
 def test_terminal_metadata_updates_when_the_first_legacy_preview_arrives(phone):
@@ -1873,7 +1975,7 @@ def test_input_bar_is_persistent_and_reviews_in_place_before_one_commit(phone,ta
     js("document.querySelector('#terminal-review').click()")
     wait("document.querySelector('.reader-input-bar .terminal-exact')!==null")
     assert js("document.querySelector('.terminal-exact').textContent==='Please review this result'")
-    assert js("document.querySelector('.reader-bar [aria-label="+tab+"]').getAttribute('aria-pressed')==='true'")
+    assert js("document.querySelector('.reader-bar [data-tab="+tab.lower()+"]').getAttribute('aria-pressed')==='true'")
     assert js("document.querySelector('.reader-input-bar').innerText.includes('Not sent yet')")
     assert sum(op=='prepare' for op,_ in state['calls'])==1
     assert not any(op=='commit' for op,_ in state['calls'])
@@ -1884,7 +1986,7 @@ def test_input_bar_is_persistent_and_reviews_in_place_before_one_commit(phone,ta
     js("const send=[...document.querySelectorAll('button')].find(b=>b.textContent==='Send once');send.click();send.click()")
     wait("document.querySelector('.reader-receipt.accepted')!==null")
     assert sum(op=='commit' for op,_ in state['calls'])==1
-    assert js("document.querySelector('#terminal-text').value===''&&document.querySelector('.reader-bar [aria-label=Conversation]').getAttribute('aria-pressed')==='true'")
+    assert js("document.querySelector('#terminal-text').value===''&&document.querySelector('.reader-bar [data-tab=conversation]').getAttribute('aria-pressed')==='true'")
 
 
 @pytest.mark.parametrize('change',['revision','pane'])
@@ -1998,8 +2100,8 @@ def test_refresh_panes_keeps_the_view_it_was_pressed_in(phone, view, panes):
     wait("!document.querySelector('#terminal-sheet').open&&history.state?.orreryConversation!==true")
     js("OrreryMobileTerminal.open('SampleAgent')")
     wait("document.querySelector('.reader-pane-recovery')!==null")
-    selected = f"document.querySelector('.reader-bar [aria-label={view}]').getAttribute('aria-pressed')==='true'"
-    js(f"document.querySelector('.reader-bar [aria-label={view}]').click()")
+    selected = f"document.querySelector('.reader-bar [data-tab={view.lower()}]').getAttribute('aria-pressed')==='true'"
+    js(f"document.querySelector('.reader-bar [data-tab={view.lower()}]').click()")
     assert js(selected)
     state['targets'] = two_pane_targets()[:panes]
     js("document.querySelector('.reader-pane-recovery').click()")
@@ -2034,7 +2136,7 @@ def test_refresh_panes_after_a_pane_change_keeps_the_reading_position(phone):
     top = js('__list.scrollTop')
     js("document.querySelector('.reader-pane-recovery').click()")
     wait("document.querySelector('#terminal-text')?.disabled===false")
-    assert js("document.querySelector('.reader-bar [aria-label=Conversation]').getAttribute('aria-pressed')==='true'")
+    assert js("document.querySelector('.reader-bar [data-tab=conversation]').getAttribute('aria-pressed')==='true'")
     assert js("__list===document.querySelector('.conversation-list')")
     assert abs(js('__list.scrollTop') - top) <= 1, (js('__list.scrollTop'), top)
 

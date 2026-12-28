@@ -25,6 +25,40 @@ RULE = "─" * 60
 SPINNER = "⣷  Running command... 4s"
 
 
+def test_codex_astra_startup_stars_are_not_a_draft():
+    hint = "\x1b[2m\x1b[38;2;218;218;218mAsk Codex to do anything\x1b[0m"
+    dot = "\x1b[38;2;103;103;103m⠁"
+
+    def frame(prompt, below=dot, column=2, status="  GPT-6-Astra default · ~/work"):
+        lines = ["  ⢀   ⠐", prompt, below, status, "  ← for agents · ? for shortcuts"]
+        return submission["frame"](f"/tmp/test.sock\t100\t%1\t200\t1\t0\t{column}\t1\tcodex", lines, "%1")
+
+    for prompt in (f"›{dot}{hint}  {dot}", f"› {hint}", f"» {hint} ⡀"):
+        assert frame(prompt).empty
+    prompt = f"› {hint} ⠁"
+    assert not frame(prompt, column=3).empty
+    assert not frame(prompt, below="  user draft").empty
+    assert not frame(prompt, status="  user draft").empty
+    assert frame(prompt, status="").empty
+    assert not frame(prompt.replace("\x1b[2m", "")).empty
+    assert not frame(prompt + " draft").empty
+    assert not frame("› ⠁").empty
+    assert not frame(prompt + " ✦").empty
+    assert not frame(prompt, below="  ⠿").empty
+    assert not frame("› Ask Codex to do anything ⠁").empty
+    assert not frame("› \x1b[38;2;218;218;218mAsk Codex to do anything ⠁").empty
+    assert not frame("› \x1b[2mAsk Codex to do\x1b[0m").empty
+    assert not frame("› short draft", below="  wrapped").empty
+
+
+@pytest.mark.parametrize("draft", ["Ask Codex to do", "\x1b[38;2;218;218;218mAsk Codex to do\x1b[0m"])
+def test_narrow_codex_draft_stays_blocked(draft):
+    rows = [" ⠁", f"› {draft}", "  ⠂", "  ? for shortcuts"]
+    meta = "/tmp/test.sock\t100\t%1\t200\t1\t0\t2\t1\tcodex\t0\t18\t4\t10:100:%1:200:1:2:18:4:0:0:0"
+    frame = submission["frame"](meta, rows, "%1")
+    assert not frame.empty
+
+
 @pytest.mark.parametrize("filename", ["pane_submission.py", "pane_submission_core.py"])
 def test_watcher_can_load_pane_helpers_on_python39(filename):
     # macOS launchd can select system python3. Its grammar accepts str | None
@@ -338,6 +372,29 @@ def test_hermes_status_excludes_busy_prompt(row, expected):
 ])
 def test_agy_running_matches_spinners_tool_rows_and_footer(above, tail, menu, expected):
     assert core.agy_running(above, tail, menu=menu) is expected
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 4, "wrapped"])
+def test_agy_timers_do_not_hide_a_running_tool(count):
+    if count == "wrapped":
+        timers = ["● [22:02:55] 11h 12m timer", "  running"]
+    else:
+        timers = ["● [12:00:00] 20m timer running", "● [12:01:00] 5s timer running",
+                  "● [22:02:55] 11h 12m timer running", "● [23:59:59] 1h 2m 3s timer running"][:count]
+
+    def running(rows):
+        rule = "─" * (28 if count == "wrapped" else 60)
+        pane = submission["frame"]("/unused/tmux.sock\t100\t%1\t200\t1\t0\t2\t1\tagy",
+                                   [rule, "> ", rule, *rows, rule, "plan"], "%1")
+        assert pane.editor == "agy" and pane.empty
+        return pane.running
+
+    assert not running(timers)
+    for index in range(len(timers) + 1):
+        if index == len(timers) or timers[index].startswith("●"):
+            assert running([*timers[:index], "● [12:00:00] shell running", *timers[index:]])
+    if count == 1:
+        assert running(["● [12:00:00] start timer running"])
 
 
 @pytest.mark.parametrize("row,line,expected", [
