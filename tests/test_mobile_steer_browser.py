@@ -34,10 +34,8 @@ def test_mobile_promotes_only_the_verified_native_queue_tail(webkit, support, ha
             for draft in ('First follow-up', 'Latest follow-up') if active else ('First follow-up',):
                 page.locator('#terminal-text').fill(draft)
                 page.locator('#terminal-review').tap()
-                page.get_by_role('heading', name='SampleAgent — send this input?').wait_for()
-                assert page.locator('.terminal-exact').inner_text() == draft
-                page.get_by_role('button', name='Send once').tap()
-                page.get_by_text('Received by terminal', exact=True).wait_for()
+                page.locator('.reader-receipt.accepted').wait_for()
+                assert page.locator('.conversation-pending').last.inner_text().find(draft) >= 0
                 if active:
                     promote.wait_for()
                     assert promote.count() == 1
@@ -71,8 +69,7 @@ def test_mobile_queue_refusal_explains_draft_and_keeps_text(phone, harness):
     fill(js, 'Queue once.')
     wait(READY)
     js("document.querySelector('#terminal-review').click()")
-    wait("document.querySelector('.terminal-confirm') !== null")
-    js("document.querySelector('.terminal-confirm').click()")
+    assert js("!document.querySelector('.terminal-confirm')")
     wait("document.querySelector('.reader-receipt.refused')?.textContent.includes('already contains a draft')")
     assert js("document.querySelector('#terminal-text').value") == 'Queue once.'
     assert [op for op, body in state['calls'] if op == 'commit' or
@@ -88,9 +85,7 @@ def test_mobile_queue_unknown_leaves_no_commit_to_retry(phone):
     wait(READY)
     # With no attachment menu the idle mic must remain accessible.
     assert js("!!document.querySelector('.reader-input-row .voice-mic button').offsetWidth")
-    js("document.querySelector('#terminal-review').click()")
-    wait("document.querySelector('.terminal-confirm') !== null")
-    js("const send = document.querySelector('.terminal-confirm'); send.click(); send.click()")
+    js("const send = document.querySelector('#terminal-review'); send.click(); send.click()")
     wait("document.querySelector('.reader-receipt.unknown') !== null")
     assert js("!document.querySelector('.reader-receipt button, .conversation-queue-promote')")
     assert [body['text'] for op, body in state['calls'] if op == 'queue' and body['action'] == 'queue'] == ['Queue once.']
@@ -118,8 +113,6 @@ def test_mobile_steer_queues_once_and_promotes(phone):
     fill(js, 'Check the second example too.')
     wait(READY)
     js(f"{TOGGLE}.click(); {CURRENT}.click()")
-    wait("document.querySelector('.terminal-confirm') !== null")
-    js("document.querySelector('.terminal-confirm').click()")
     wait("document.querySelector('.conversation-queue-promote:not([hidden])') !== null")
     assert js("document.querySelector('.reader-receipt').textContent.includes('Queued for after this turn')")
     js("document.querySelector('.conversation-queue-promote').click()")
@@ -139,8 +132,6 @@ def test_mobile_claude_queue_and_finished_hermes_turn(phone):
     fill(js, 'Send once.')
     wait(READY)
     js(f"{TOGGLE}.click(); {CURRENT}.click()")
-    wait("!!document.querySelector('.terminal-confirm')")
-    js("document.querySelector('.terminal-confirm').click()")
     wait("!!document.querySelector('.reader-receipt.accepted')")
     notice = js("document.querySelector('.reader-receipt').textContent")
     assert ("Couldn't interrupt · Queued" in notice) == (state['harness'] == 'claude')
@@ -162,8 +153,6 @@ def test_mobile_no_second_attempt_after_uncertain_input(phone):
     fill(js, 'Do not repeat.')
     wait(READY)
     js(f"{TOGGLE}.click(); {CURRENT}.click()")
-    wait("!!document.querySelector('.terminal-confirm')")
-    js("document.querySelector('.terminal-confirm').click()")
     wait("!!document.querySelector('.reader-receipt.refused,.reader-receipt.unknown')")
     attempts = [body for op, body in state['calls'] if op == 'queue' and body['action'] == 'queue']
     assert len(attempts) == int(state.get('native_queue_outcome') == 'unknown')
@@ -182,21 +171,19 @@ def test_mobile_antigravity_steer_trims_only_the_submitted_draft(phone, harness)
     wait(READY)
     js(f"{TOGGLE}.click()")
     assert js(f"!{MENU}.hidden && !{CURRENT}.disabled")
-    js(f"{CURRENT}.click()")
-    wait("document.querySelector('.reader-review .terminal-exact') !== null")
-    assert js("document.querySelector('.terminal-exact').textContent") == original.strip()
+    js(f"const send={CURRENT};send.click();send.click()")
+    wait("!!document.querySelector('.reader-receipt.refused')")
+    assert state['draft'] == original.strip()
     assert [(body.get('mode'), body['text']) for op, body in state['calls'] if op == 'prepare'] == [
         ('steer', original.strip()),
     ]
-    assert not any(op == 'commit' for op, _ in state['calls'])
-    js("""const send = document.querySelector('.terminal-confirm'); send.click(); send.click()""")
     wait("document.querySelector('.reader-receipt.refused') !== null")
     assert sum(op == 'commit' for op, _ in state['calls']) == 1
     assert js("document.querySelector('#terminal-text').value") == original
 
     js(f"{TOGGLE}.click(); {QUEUE}.click()")
-    wait("document.querySelector('.reader-review .terminal-exact') !== null")
-    assert js("document.querySelector('.terminal-exact').textContent") == original
+    wait("!!document.querySelector('.reader-receipt.refused')")
+    assert state['draft'] == original
     assert [(body.get('mode'), body['text']) for op, body in state['calls'] if op == 'prepare'][-1] == (
         None, original,
     )
@@ -241,12 +228,13 @@ def test_mobile_steer_explains_invalid_drafts_and_stale_observations(phone):
     wait(f"!{CURRENT}.disabled")
     assert not any(op in {'prepare', 'commit'} for op, _ in state['calls'])
 
+    js("const orig=fetch;window.fetch=async(...a)=>{const r=await orig(...a);if(a[0].endsWith('/prepare'))await new Promise(ok=>window.release=ok);return r}")
     js(f"{CURRENT}.click()")
-    wait("document.querySelector('.terminal-confirm') !== null")
+    wait("!!window.release")
     source['status'] = 'stale'
     js('OrreryMobileAgents.refresh()')
     wait("OrreryMobileAgent.forName('SampleAgent').stale")
-    js("document.querySelector('.terminal-confirm').click()")
+    js('release()')
     wait(READY)
     assert js("document.querySelector('#terminal-text').value") == 'Keep this draft.'
     assert not any(op == 'commit' for op, _ in state['calls'])
@@ -279,13 +267,13 @@ def test_mobile_steer_explains_attachments_and_reference_replies(phone):
     js(f"{TOGGLE}.click()")
     assert_steer_disabled(js, 'Remove the reference reply to send to the current turn.', queue_enabled=True)
     js(f"{QUEUE}.click()")
-    wait("document.querySelector('.reader-review .terminal-exact') !== null")
+    wait("!!document.querySelector('.reader-receipt.accepted')")
     assert [(body.get('mode'), body['text'].endswith('Reply: Use this context.'))
             for op, body in state['calls'] if op == 'prepare'] == [(None, True)]
 
 
 @pytest.mark.parametrize('theme', ['dark', 'light'])
-def test_mobile_steer_reviews_once_and_keeps_a_refused_draft(webkit, theme):
+def test_mobile_steer_sends_once_and_keeps_a_refused_draft(webkit, theme):
     draft = 'Check the timeout path before releasing the next build.'
     with serve_reader(dict(steer=True, commit_state='refused')) as (origin, state):
         state['snapshot']['agents'][0]['harness'] = 'codex'
@@ -335,17 +323,14 @@ def test_mobile_steer_reviews_once_and_keeps_a_refused_draft(webkit, theme):
             if directory := os.environ.get('ORRERY_STEER_SCREENSHOTS'):
                 page.screenshot(path=Path(directory) / f'mobile-send-options-{theme}.png')
             page.get_by_role('button', name='Current turn').tap()
-            page.get_by_role('heading', name='Send to current turn?').wait_for()
-            assert page.locator('.terminal-exact').inner_text() == draft
+            page.locator('.reader-receipt.refused').wait_for()
+            assert state['draft'] == draft
             assert [body['mode'] for op, body in state['calls'] if op == 'prepare'] == ['steer']
-            page.get_by_role('button', name='Send once').tap()
-            page.get_by_text('Input not sent', exact=True).wait_for()
             assert field.input_value() == draft
             assert sum(op == 'commit' for op, _ in state['calls']) == 1
             page.locator('#terminal-review').tap()
-            page.get_by_role('button', name='Send once').wait_for()
+            page.locator('.reader-receipt.refused').wait_for()
             assert [body.get('mode') for op, body in state['calls'] if op == 'prepare'] == ['steer', None]
-            page.get_by_role('button', name='Edit').tap()
             state['snapshot']['agents'][0]['act_state'] = 'idle'
             page.evaluate('OrreryMobileAgents.refresh()')
             toggle.wait_for(state='hidden')
@@ -380,8 +365,64 @@ def test_mobile_steer_menu_cannot_follow_a_pane_switch(phone):
     assert not any(op in {'prepare', 'commit'} for op, _ in state['calls'])
 
 
-@pytest.mark.parametrize('working', [True, False], ids=['working', 'idle'])
-def test_reader_voice_composer(working):
+def check_call_upload(page, origin, state, in_call):
+    """Break the first HTTP body at the real relay, then retry in the same call."""
+    import http.client
+    import json
+    import socket
+    from contextlib import closing
+    from urllib.request import urlopen
+
+    from dashboard import mobile_relay as relay
+    from test_mobile_relay import Store, serving
+
+    class Terminal:
+        def call(self, operation, payload):
+            with urlopen(origin+'/view/terminal/'+operation, json.dumps(payload).encode(), timeout=3) as response:
+                return json.load(response)
+
+    config = relay.Config('owner@example.test', 'https://reader.example.ts.net',
+                          input_enabled=True, phone_policy_reviewed=True)
+    server = relay.make_server(config, store=Store(), input_client=Terminal(), test_port=0)
+    statuses = []
+
+    def forward(route):
+        path = route.request.url.removeprefix('https://reader.test')
+        data = route.request.post_data_buffer
+        cut = not statuses
+        headers = {'Host': 'reader.example.ts.net', 'Origin': config.public_origin,
+                   'Tailscale-User-Login': 'owner@example.test', 'Content-Type': 'application/json',
+                   'Content-Length': str(len(data))}
+        with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=3)) as conn:
+            conn.request('POST', path, data[:len(data)//2] if cut else data, headers)
+            if cut:
+                conn.sock.shutdown(socket.SHUT_WR)
+            response = conn.getresponse()
+            statuses.append(response.status)
+            route.fulfill(status=response.status, content_type='application/json', body=response.read())
+
+    with serving(server) as port:
+        page.route('**/view/terminal/{image,prepare,commit}', forward)
+        page.locator('#terminal-text').fill('')
+        select_images(page.evaluate, 1)
+        page.locator('.upload-retry').wait_for()
+        assert statuses == [400] and page.evaluate(in_call) == 1
+        page.evaluate("window.callSocket.emit({generation:0,text:'Compare this'})")
+        wait_until(page, "document.querySelector('#terminal-text').value==='Compare this'")
+        assert page.locator('.upload-retry').is_visible()
+        assert not any(op == 'commit' for op, _ in state['calls'])
+        page.locator('.upload-retry').click()
+        page.locator('.reader-image-thumb').wait_for()
+        page.locator('#terminal-review').click()
+        page.locator('.reader-receipt.accepted').wait_for()
+        assert statuses == [400, 200, 200, 200]
+        assert state['draft'].startswith('Compare this [image:') and state['draft'].count('[image:') == 1
+        assert sum(op == 'commit' for op, _ in state['calls']) == 1
+        assert page.evaluate(in_call) == 1 and not page.evaluate('window.callEnded')
+
+
+@pytest.mark.parametrize('working,upload', [(True, False), (False, False), (False, True)], ids=['working', 'idle', 'upload'])
+def test_reader_voice_composer(working, upload):
     """Measure the real 390px layout over a simulated secure origin."""
     cdp = os.environ.get('ORRERY_CDP_URL')
     if not cdp:
@@ -411,10 +452,10 @@ def test_reader_voice_composer(working):
               };
               window.AudioWorkletNode=class{constructor(context){this.context=context} port={postMessage(){}};connect(){} disconnect(){}};
               window.WebSocket=class{
-                constructor(){setTimeout(()=>this.emit({ready:true}),0)}
+                constructor(){window.callSocket=this;setTimeout(()=>this.emit({ready:true}),0)}
                 emit(data){this.onmessage({data:JSON.stringify(data)})}
                 send(value){if(value==='tts:on')setTimeout(()=>this.emit({tts:'ready'}),0)}
-                close(){}
+                close(){window.callEnded=true}
               };
             """)
             page.goto('https://reader.test/')
@@ -470,6 +511,9 @@ def test_reader_voice_composer(working):
             assert not sources.is_visible()
             check(False, 'Call')
             check(True, 'Call')
+            if upload:
+                check_call_upload(page, origin, state, in_call)
+                return
             page.locator('.voice-dock').get_by_title('Dictation', exact=True).click()
             page.locator('.voice-mode', has_text='Dictation').wait_for()
             check(False, 'Dictation')
@@ -496,7 +540,7 @@ def test_reader_voice_composer(working):
                 # phone's place: a finger on its way to the phone must not stop that work.
                 field.fill('Check audio')
                 row.locator('#terminal-review').click()
-                page.locator('.terminal-confirm').click()
+                assert not page.locator('.terminal-confirm').count()
                 call.wait_for()  # Hidden, but not disabled, while the message is on its way.
                 playwright.expect(call).to_be_enabled()
                 # The receipt leaves after a while and the row is built again: same phone, no new wait.

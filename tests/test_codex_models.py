@@ -1029,6 +1029,19 @@ for line in sys.stdin:
     assert models._query_cli_models(str(binary)) == [{"model": "gpt-first"}, {"model": "gpt-last"}]
 
 
+def test_live_catalog_keeps_the_speed_choice_of_each_model(tmp_path):
+    path = tmp_path / "live.json"
+    row = {"hidden": False, "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}
+    assert models._save_live_catalog(path, (0, 177, 1), [
+        {**row, "model": "gpt-quick", "defaultServiceTier": "priority",
+         "serviceTiers": [{"id": "priority", "name": "Fast", "description": "unused"}]},
+        {**row, "model": "gpt-plain", "serviceTiers": []}])
+    snapshots = []
+    models._read_cache(path, models.time.time(), snapshot_out=snapshots)
+    assert snapshots[0].speed_defaults == {"gpt-quick": "fast"}
+    assert "Fast" not in path.read_text()
+
+
 def test_named_account_metadata_does_not_use_default_or_stale_catalog(tmp_path, monkeypatch):
     default_cache = cache([row('gpt-personal')])
     lab = tmp_path / 'lab'

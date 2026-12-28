@@ -7,6 +7,7 @@ Started by hand with flags, or by the launchd job that ``agentstack-mobile``
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 import gzip
 import hashlib
@@ -66,6 +67,7 @@ SPAWN_ROUTES = frozenset({'/view/spawn', '/view/spawn/dirs', '/view/spawn/dir-se
 PEER_SNAPSHOT_ROUTE = '/view/peer-snapshot'
 PEER_RELAY_PREFIX = '/view/peer-relay/'
 PEER_RELAY_TIMEOUT = 20.0
+ATTACHMENT_IDLE_TIMEOUT = 30.0
 # A launch runs the same readiness checks as the desktop form. Keep the
 # receipt path alive long enough for the answer; a dropped answer can still be
 # recovered by asking /view/spawn/status with the same receipt.
@@ -745,7 +747,7 @@ def static_assets(root=HERE):
     for font in ('fraunces-normal','fraunces-italic','ibm-plex-mono-400','ibm-plex-mono-500','ibm-plex-mono-600',
                  'ibm-plex-sans','ibm-plex-sans-jp-400'):
         fixed['/fonts/'+font+'.woff2']=(root/'mobile/fonts'/(font+'.woff2'),'font/woff2')
-    for logo in ('orbit.svg','orbit-light.svg','anthropic.svg','openai.svg','google.svg','dot.svg','muse.svg',
+    for logo in ('orbit.svg','orbit-light.svg','anthropic.svg','openai.svg','google.svg','dot.svg','muse.svg','chatgpt.svg',
                  'opencode-go-dark.svg','opencode-go-light.svg',*LOCAL_MAKER_ASSETS):
         fixed['/assets/'+logo]=(root/'assets'/logo,'image/svg+xml')
     # Byte-identical canonical icon, bundled for the manual mobile reader even
@@ -1019,7 +1021,7 @@ class Handler(BaseHTTPRequestHandler):
                 limit=(MAX_CHILD_HANDOFF_BYTES if self.path=='/view/spawn'
                        else 256*1024 if self.path=='/voice/pdf/split'
                        else 3200 if self.path in {'/voice/pdf/say','/voice/pdf/voices'}
-                       else 64*1024 if self.path=='/view/conversation/path'
+                       else 64*1024 if self.path in ('/view/conversation/path','/view/conversation/path?click=1')
                        else mobile_input.ATTACHMENT_JSON_LIMITS.get(operation,mobile_input.MAX_JSON_BYTES))
             if (len(lengths)!=1 or re.fullmatch(r'[0-9]{1,8}',lengths[0]) is None or not 0<int(lengths[0])<=limit
                     or self.headers.get_all('Content-Type',[])!=['application/json']
@@ -1062,11 +1064,11 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 self._send(503, {'error':'unavailable'});return
             self._send(200, data, 'text/javascript; charset=utf-8');return
-        if parts.path in {'/view/visual/conversation_video_region.js','/view/visual/conversation_mesh.js',
+        if parts.path in {'/view/visual/conversation_ink.js','/view/visual/conversation_video_region.js','/view/visual/conversation_mesh.js',
                           '/view/visual/conversation_mesh_worker.js'}:
             config = self.server.mobile_config
             if (self.command != 'GET' or parts.query or not config.history_enabled or
-                    (parts.path.endswith('video_region.js') and (not config.input_enabled or not self.server.mobile_can_send()))):
+                    (parts.path.endswith(('video_region.js','conversation_ink.js')) and (not config.input_enabled or not self.server.mobile_can_send()))):
                 self._send(404, {'error':'not_found'});return
             try:
                 data = Upstream(config.cockpit_port)._read('/'+parts.path.rsplit('/',1)[1],
@@ -1596,7 +1598,7 @@ class Handler(BaseHTTPRequestHandler):
             self._document_post();return
         if self.path=='/view/conversation/image-region' and self.server.mobile_config.history_enabled:
             self._image_region_post();return
-        if self.path=='/view/conversation/path' and self.server.mobile_config.history_enabled:
+        if self.path in ('/view/conversation/path','/view/conversation/path?click=1') and self.server.mobile_config.history_enabled:
             self._path_post();return
         if self.path in {'/view/conversation/find','/view/find'} and self.server.mobile_config.history_enabled:
             self._find_post();return
@@ -1633,7 +1635,7 @@ class Handler(BaseHTTPRequestHandler):
             instance_identity=self.headers.get_all(mobile_input.INSTANCE_IDENTITY_HEADER,[])
             if instance_identity and (instance_identity!=['1'] or operation not in mobile_input.INSTANCE_IDENTITY_OPERATIONS):
                 raise ValueError('input_header_invalid')
-            timeout={'file':60,'image':20}.get(operation,5)
+            timeout=None if operation in mobile_input.ATTACHMENT_JSON_LIMITS else 5
             payload=self._request_json(mobile_input.ATTACHMENT_JSON_LIMITS.get(operation,mobile_input.MAX_JSON_BYTES),timeout)
             if not mobile_input.request_fields(operation,payload,steer=bool(steer),instance_identity=bool(instance_identity)):raise ValueError('input_json_invalid')
         except (ValueError,OSError):
@@ -1734,10 +1736,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._admitted(write=True):
             self._send(403, {'ok': False, 'error': 'request_denied'})
             return
-        texts = value = None
+        texts = value = event = None
         try:
             payload = self._request_json(64 * 1024, 5)
             name = payload.pop('name')
+            if self.path.endswith('?click=1'):
+                event = payload.pop('event')
+                if not isinstance(event, str) or 'path' not in payload:
+                    raise ValueError('invalid_path')
             if not isinstance(name, str) or not NAME.fullmatch(name) or len(payload) != 1:
                 raise ValueError('invalid_path')
             if 'texts' in payload:
@@ -1754,7 +1760,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             client = self.server.mobile_history
-            result = client.probe_paths(name, texts) if texts is not None else client.path(name, value)
+            if event is not None:
+                result = client.path(name, value, event=event)
+            else:
+                result = client.probe_paths(name, texts) if texts is not None else client.path(name, value)
             self._send(200, mobile_history.encode(result))
         except LookupError:
             self._send(410, {'ok': False, 'error': 'preview_expired'})
@@ -1880,12 +1889,29 @@ class Handler(BaseHTTPRequestHandler):
                       else 400)
             self._send(status, {'ok': False, 'error': code})
 
-    def _request_json(self, limit, timeout, *, spawn=False):
+    @contextmanager
+    def _body_timeout(self, timeout):
+        if timeout is None:
+            # Attachment reads may take minutes. BufferedReader issues a new
+            # socket read as bytes arrive, so only a gap expires this timeout.
+            previous = self.connection.gettimeout()
+            self.connection.settimeout(ATTACHMENT_IDLE_TIMEOUT)
+            try:
+                yield
+            finally:
+                self.connection.settimeout(previous)
+            return
         def expire():
             try:self.connection.shutdown(socket.SHUT_RDWR)
             except OSError:pass
         timer=threading.Timer(timeout,expire);timer.daemon=True;timer.start()
         try:
+            yield
+        finally:
+            timer.cancel()
+
+    def _request_json(self, limit, timeout, *, spawn=False):
+        with self._body_timeout(timeout):
             size=int(self.headers['Content-Length']);data=self.rfile.read(size)
             if len(data)!=size:raise ValueError('input_json_invalid')
             value = mobile_input.decode_json(data,max_bytes=limit)
@@ -1903,7 +1929,6 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(value['launch'], dict) or not isinstance(parent, str) or not parent:
                 raise ValueError('invalid_launch')
             return value['launch'], parent, value['parent_id']
-        finally:timer.cancel()
 
     @staticmethod
     def _spawn_folder_query(parts):
@@ -2147,25 +2172,16 @@ class Handler(BaseHTTPRequestHandler):
         if size > PEER_RELAY_MAX_POST_BYTES:
             self._send(413, {'ok': False, 'error': 'payload_too_large'})
             return
-        timeout = {'/view/terminal/file': 60, '/view/terminal/image': 20}.get(relay_path, 5)
-        def expire():
-            try:
-                self.connection.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        timer = threading.Timer(timeout, expire)
-        timer.daemon = True
-        timer.start()
+        attachment = relay_path in {'/view/terminal/file', '/view/terminal/image'}
         try:
-            body_bytes = self.rfile.read(size)
+            with self._body_timeout(None if attachment else 5):
+                body_bytes = self.rfile.read(size)
             if len(body_bytes) != size:
                 self._send(400, {'ok': False, 'error': 'truncated_request_body'})
                 return
         except OSError:
             self._send(400, {'ok': False, 'error': 'invalid_request'})
             return
-        finally:
-            timer.cancel()
         self._peer_relay_forward('POST', machine, relay_path, target, body_bytes=body_bytes)
 
     def _no_method(self):
@@ -2405,6 +2421,7 @@ def make_server(config:Config, *, store=None, mail_store=None, input_client=None
                            mobile_history.HistoryClient(config.cockpit_port) if config.history_enabled else None)
     if server.mobile_history and server.mobile_stickers:
         server.mobile_history.sticker_file=lambda key:server.mobile_stickers('file',key=key).get('file')
+        server.mobile_history.sticker_proof=upstream.sticker_bridge.header
     push_root=Path(os.environ.get('AGENTSTACK_HOME') or Path.home()/'.agentstack')/'runtime/mobile-push'
     server.mobile_push=push_service if push_service is not None else mobile_push.PushService(
         push_root,config.owner_login,config.public_origin,

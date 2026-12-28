@@ -1261,7 +1261,7 @@ def test_input_profiles_keep_identity_selectors_separate_and_targets_exact(api,s
 
 
 @pytest.mark.parametrize('case',['legacy','unknown'])
-def test_real_terminal_javascript_pins_mail_ref_through_review_and_once_send(case):
+def test_real_terminal_javascript_pins_mail_ref_through_prepare_and_commit(case):
     from pathlib import Path
     import subprocess
     import shutil
@@ -1310,8 +1310,7 @@ const selected=calls.find(c=>c.operation==='targets').payload;
  assert.equal('mail_instance_id' in selected,false);
  {
   const field=q('#terminal-text');field.value='literal selected input';field.oninput();assert.equal(q('#terminal-review').disabled,false);
-  await q('#terminal-review').onclick();await settle();assert.ok(button('Send once'));
-  await button('Send once').onclick();await settle();
+  await q('#terminal-review').onclick();await settle();assert.ok(!button('Send once'));
   assert.equal(calls.filter(c=>c.operation==='commit').length,1);
   if(kind==='unknown'){assert.ok(button('Check receipt'));await button('Check receipt').onclick();await settle();assert.equal(calls.filter(c=>c.operation==='commit').length,1);assert.equal(calls.filter(c=>c.operation==='status').length,1);}
  }
@@ -4043,3 +4042,43 @@ def test_versioned_static_assets_use_immutable_and_reject_mismatched_versions(tm
         assert st_plain == 200 and h_plain['Cache-Control'] == 'no-cache' and b'update-marker' in body_plain
         st_new, h_new, body_new = get2(new_url)
         assert st_new == 200 and h_new['Cache-Control'] == relay.IMMUTABLE_CACHE_CONTROL and b'update-marker' in body_new
+
+
+@pytest.mark.parametrize('peer', [False, True])
+@pytest.mark.parametrize('operation', ['file', 'image'])
+def test_attachment_body_timeout_is_per_read(monkeypatch, peer, operation):
+    calls = []
+
+    class Sink:
+        def call(self, op, data):
+            calls.append(data)
+            return {'enabled': True}
+
+        def peer_relay(self, method, machine, target, **kwargs):
+            calls.append(json.loads(kwargs['body']))
+            return 200, 'application/json', b'{}', {}, None
+
+    config = relay.Config('owner@example.test', 'https://viewer.example.ts.net:9443',
+                          input_enabled=True, phone_policy_reviewed=True)
+    server = relay.make_server(config, store=Store(), input_client=Sink(), test_port=0)
+    server.mobile_upstream = Sink()
+    monkeypatch.setattr(relay, 'ATTACHMENT_IDLE_TIMEOUT', 0.5)
+    path = ('/view/peer-relay/node-b' if peer else '') + '/view/terminal/' + operation
+    data = dict(epoch='a'*32, choice='target', revision='r')
+    data[operation] = 'YQ==' if operation == 'image' else dict(format='txt', data='YQ==')
+    body = json.dumps(data).encode()
+    headers = {'Host': 'viewer.example.ts.net:9443', 'Tailscale-User-Login': 'owner@example.test',
+               'Origin': config.public_origin, 'Content-Type': 'application/json',
+               'Content-Length': str(len(body))}
+    with serving(server) as port:
+        for stall in (True, False):
+            with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=2)) as con:
+                con.request('POST', path, body=body[:1], headers=headers)
+                if not stall:
+                    for i in range(1, 5):
+                        time.sleep(0.17)
+                        con.send(body[i:i+1] if i < 4 else body[i:])
+                response = con.getresponse()
+                response.read()
+                assert response.status == (400 if stall else 200)
+                assert calls == ([] if stall else [data])

@@ -204,11 +204,13 @@ The shared instructions ask agents to call `acknowledge_message` once when start
   order. To read everything, start with `9007199254740991`, then pass the
   smallest ID you received until the result is empty. It can be combined with
   `since_id`.
-  A full page may have a next page. The server caps `limit` at 1000 and the bound proxy at 100.
-- `unread_only` returns only what you have not marked read. `unacked_only` returns only messages
-  that asked for an acknowledgement and have none yet; use `unread_only` for the others.
-- `read_ts` and `ack_ts` on each message are your own timestamps (`null` when unset). Fetching
-  marks nothing read or acknowledged.
+- Set `unread_only` to `true` to get only messages you have not marked read.
+  Set `unacked_only` to `true` to get only messages that request an acknowledgement
+  (ack) you have not sent, including messages you have already read.
+  When both flags are `true`, a message must meet both conditions.
+- Each `fetch_inbox` row includes the times you marked it read (`read_ts`) and
+  acknowledged it (`ack_ts`) in UTC, or `null` for each unset time.
+  Fetching messages does not mark them as read or acknowledged.
 - `fetch_inbox` clears only the notifications of the messages it returns.
   Checks made while `agentstack-await-reply` waits clear none.
 - By default no message is removed from the database. Pass
