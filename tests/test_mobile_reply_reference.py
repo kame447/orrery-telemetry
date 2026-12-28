@@ -155,7 +155,7 @@ def test_document_notes_show_in_pairs_with_the_rest_counted(phone):
     publish(phone, project_event(event('area', area, 'user')), saved_notes('notes', bundle),
             saved_notes('alone', first), project_event(event('lost', lost, 'user')),
             project_event(event('inline', bundle, 'user')), project_event(event('single', first, 'user')))
-    parts = """(id=>[...document.querySelector('[data-id='+id+']').children].map(node=>{
+    parts = """(id=>[...document.querySelector('[data-id='+id+']').children].filter(node=>!node.matches('.conversation-message-copy')).map(node=>{
       const box=node.getBoundingClientRect();return [node.className.split(' ')[0],node.textContent,Math.round(box.right),box.top,box.bottom];}))"""
     notes = js(parts + '("notes")')
     assert [part[:2] for part in notes] == [
