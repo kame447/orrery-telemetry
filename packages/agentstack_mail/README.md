@@ -108,7 +108,9 @@ maintenance.
 
 Daily archive maintenance logs allocated bytes for the archive and its Git
 directory. Deltas compare with the last successful sample, including one taken
-before a restart. Set `AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES` to a positive byte count to
+before a restart. If that sample is less than a day old, the next scan waits
+until 24 hours have passed since the sample. Set
+`AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES` to a positive byte count to
 flag samples strictly above that threshold. Normal samples are logged at
 `INFO`. Over-threshold and missing samples (including filesystems without
 allocation metadata) are logged at `WARNING`, separately from GC outcomes.
