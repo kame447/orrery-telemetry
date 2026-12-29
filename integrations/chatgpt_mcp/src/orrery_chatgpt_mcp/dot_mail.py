@@ -1040,7 +1040,7 @@ class DotMailStore:
             "daily": {
                 "limit": limits["daily_count"],
                 "used": day_used,
-                "remaining": max(0, limits["daily_count"] - day_used),
+                "remaining": None if limits["daily_count"] is None else max(0, limits["daily_count"] - day_used),
                 "timezone": "Asia/Tokyo",
             },
             "message_bytes": limits["message_bytes"],
@@ -1117,7 +1117,7 @@ class DotMailStore:
                     limits = payload["limits"]
                     if minute_used >= limits["per_minute"]:
                         raise ToolError("rate_limit_exceeded", "per-minute send limit reached")
-                    if day_used >= limits["daily_count"]:
+                    if limits["daily_count"] is not None and day_used >= limits["daily_count"]:
                         raise ToolError("rate_limit_exceeded", "daily send limit reached")
                     now = self._now()
                     db.execute(
