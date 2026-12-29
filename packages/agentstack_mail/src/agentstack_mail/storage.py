@@ -2918,6 +2918,16 @@ async def run_archive_gc_maintenance(
     )
     interval = _ARCHIVE_GC_INTERVAL_SECONDS if interval_seconds is None else interval_seconds
     previous_size: tuple[int, int] | None = None
+    marker = root / ".git" / _ARCHIVE_SIZE_MARKER_NAME
+    capacity_offset = 0.0
+    with contextlib.suppress(OSError, ValueError):
+        saved = await _to_thread(marker.read_text, encoding="utf-8")
+        saved_total, saved_git = map(int, saved.split())
+        if 0 <= saved_git <= saved_total:
+            previous_size = saved_total, saved_git
+            age = time.time() - marker.stat().st_mtime
+            if 0 <= age < interval:
+                capacity_offset = interval - age
     size_worker: threading.Thread | None = None
     warn_bytes = settings.storage.archive_warn_bytes
 
@@ -2928,12 +2938,6 @@ async def run_archive_gc_maintenance(
         except Exception as exc:
             _logger.warning("archive.capacity_missing reason=%s", type(exc).__name__)
             return
-        # Kept across restarts so the first sample afterwards has a delta.
-        marker = root / ".git" / _ARCHIVE_SIZE_MARKER_NAME
-        if previous_size is None:
-            with contextlib.suppress(OSError, ValueError):
-                saved_total, saved_git = map(int, marker.read_text(encoding="utf-8").split())
-                previous_size = saved_total, saved_git
         total_delta = total - previous_size[0] if previous_size is not None else None
         git_delta = git_bytes - previous_size[1] if previous_size is not None else None
         previous_size = total, git_bytes
@@ -2964,6 +2968,10 @@ async def run_archive_gc_maintenance(
         except Exception as exc:
             # Archive maintenance must never stop Mail from serving.
             _logger.warning("archive.gc_failed %s", _gc_diagnostic(root, exc))
+        # Split the daily wait at the previous sample's due time. Restarting
+        # Mail neither triggers another scan nor postpones GC or the next sample.
+        if capacity_offset:
+            await asyncio.sleep(capacity_offset)
         # The capacity scan uses a separate daemon and no archive lock. A slow
         # scan must not delay the next GC check or prevent shutdown.
         try:
@@ -2976,7 +2984,7 @@ async def run_archive_gc_maintenance(
                 size_worker.start()
         except Exception as exc:
             _logger.warning("archive.capacity_missing reason=%s", type(exc).__name__)
-        await asyncio.sleep(interval)
+        await asyncio.sleep(interval - capacity_offset)
 
 
 # ==================================================================================

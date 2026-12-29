@@ -390,7 +390,42 @@ def test_archive_capacity_delta_survives_a_restart(
         return next(m for m in caplog.messages if m.startswith("archive.capacity"))
 
     assert deltas in asyncio.run(first_sample_of_a_process())
+    os.utime(git_dir / storage._ARCHIVE_SIZE_MARKER_NAME, (0, 0))
     assert "delta_bytes=30 git_delta_bytes=10" in asyncio.run(first_sample_of_a_process())
+
+
+def test_archive_capacity_restart_waits_for_the_remaining_interval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    settings = _settings(monkeypatch, tmp_path)
+    marker = Path(settings.storage.root) / ".git" / storage._ARCHIVE_SIZE_MARKER_NAME
+    marker.parent.mkdir(parents=True)
+    marker.write_text("100 40\n")
+    now = int(time.time())
+    os.utime(marker, (now, now - 3600))
+    monkeypatch.setattr(storage.time, "time", lambda: now)
+    events = []
+    sampled = threading.Event()
+
+    def sample(_root):
+        events.append("scan")
+        sampled.set()
+        return 130, 50
+
+    async def advance(seconds):
+        if seconds == 23 * 3600:
+            events.append("23h")
+            return
+        assert await asyncio.to_thread(sampled.wait, 5)
+        events.append(seconds)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(storage, "_check_archive_gc", lambda _root: events.append("gc") or {})
+    monkeypatch.setattr(storage, "_archive_allocated_bytes", sample)
+    monkeypatch.setattr(storage.asyncio, "sleep", advance)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(storage.run_archive_gc_maintenance(settings))
+    assert events == ["gc", "23h", "scan", 3600]
 
 
 @pytest.mark.skipif(os.scandir not in os.supports_fd or not hasattr(os.stat_result, "st_blocks"),
