@@ -380,6 +380,93 @@ def test_agy_question_card_detects_wrapped_real_screens():
                               human_wait.Screen), width
 
 
+def test_agy_question_hints_of_a_dialog_with_several_questions():
+    """The hint depends on the question and on the focused row."""
+    single, multiple, editor = (
+        "↑/↓ Navigate · enter Select · esc Skip",
+        "↑/↓ Navigate · space Toggle · enter Submit · esc Skip",
+        "enter Submit · esc Back")
+    text = AGY_QUESTION_NARROW["80"]
+    boxes = text.replace(". A\n", ". [ ] A\n").replace(". B\n", ". [x] B\n")
+    typed = text.replace("> 1.", "  1.").replace("  3. Write-in...", "> 3. Write-in...\n\n  Your answer:\n  Both")
+    for place, screen, hint, kind in (
+        ("1/2", text, "↑/↓ Navigate · → Next · enter Select · esc Skip", single),
+        ("2/3", text, "↑/↓ Navigate · ← Back · → Next · enter Select · esc Skip", single),
+        ("2/2", text, "↑/↓ Navigate · ← Back · enter Submit All · esc Skip", single),
+        ("1/1", text, "↑/↓ Navigate · enter Select · esc Later", single),
+        ("1/1", text, "↑/↓ Navigate · enter Select · esc Skip · ctrl+r Review artifact", single),
+        # The same key clipped at the edge of an 80-column pane.
+        ("2/3", boxes, "↑/↓ Navigate · ← Back · → Next · space Toggle · enter Submit · esc Skip · ctrl", multiple),
+        ("1/2", boxes, "↑/↓ Navigate · → Next · space Toggle · enter Submit · esc Skip", multiple),
+        ("2/2", boxes, "↑/↓ Navigate · ← Back · space Toggle · enter Submit All · esc Skip", multiple),
+        ("1/2", boxes, "↑/↓ Navigate · → Ne", multiple),
+        ("2/2", typed, "enter Submit All · esc Back", editor),
+    ):
+        screen = screen.replace("Question 1/1", f"Question {place}").replace(single, hint)
+        assert server._parse_runtime(screen)["act_state"] == "question", hint
+        evidence = observed(screen, "agy")
+        assert evidence == human_wait.Screen("question", (kind,)), hint
+        # The parent reads the keys of this screen, without the words out of sight.
+        keys = {"↑/↓ Navigate · → Ne": "↑/↓ Navigate · → Next · space Toggle · enter Submit"}.get(
+            hint, hint.partition(" · ctrl")[0])
+        assert evidence.message("FixtureChild")[1].endswith(f"\n\n> {keys}"), hint
+    # The hint must agree with the boxes, the place of the question and the focused row.
+    for place, screen, hint in (
+        ("1/2", boxes, "↑/↓ Navigate · → Next · enter Select · esc Skip"),
+        ("1/2", text, "↑/↓ Navigate · ← Back · → Next · enter Select · esc Skip"),
+        ("2/2", text, "↑/↓ Navigate · → Next · enter Select · esc Skip"),
+        ("2/2", text, "↑/↓ Navigate · ← Back · enter Select · esc Skip"),
+        ("1/2", text, "↑/↓ Navigate · → Next · enter Write-in · esc Skip"),
+        ("1/1", text, "↑/↓ Navigate · enter Select · esc Skip · x Erase"),
+        ("1/2", typed, "enter Submit All · esc Back"),
+    ):
+        screen = screen.replace("Question 1/1", f"Question {place}").replace(single, hint)
+        assert server._parse_runtime(screen)["act_state"] != "question", (place, hint)
+        # It can still be reported as a menu that is not known.
+        assert getattr(observed(screen, "agy"), "kind", None) != "question", (place, hint)
+
+
+# While it waits for an answer, Antigravity 1.6.5 adds this count behind the model, or in a
+# narrow pane in its place. Copied from one real question at these widths.
+AGY_WAITING_STATUS = {
+    "100": "esc to cancel                        accept-edits · Gemini Neon · low · ⚑ 1 needs you · alt+[ agents",
+    "72": "esc to cancel                               ⚑ 1 needs you · alt+[ agents",
+    "60": "esc to cancel\t\t\t⚑ 1 needs you · alt+[ agents",
+    "40": "esc to can  ⚑ 1 needs you · alt+[ agents",
+    "36": "esc to  ⚑ 1 needs you · alt+[ agents",
+    "several": "accept-edits · Gemini 4 Neon (Low) · low · ⚑ 2 need you · alt+[ agents",
+}
+
+
+def _agy_menus_with(status):
+    """Every known menu, and the same menu above another bottom line."""
+    menus = [*AGY_QUESTION_NARROW.values(), *AGY_MCP_NARROW.values(), AGY_FILE_APPROVAL,
+             *(case["active"] for case in NATIVE_WAITS["cases"]
+               if case["id"] in {"agy-url-approval", "agy-mcp-approval"}),
+             next(case["active"] for case in APPROVALS if case["id"] == "agy-command")]
+    return [(text, text.rstrip("\n").rsplit("\n", 1)[0] + "\n" + status) for text in menus]
+
+
+@pytest.mark.parametrize("status", AGY_WAITING_STATUS.values(), ids=AGY_WAITING_STATUS)
+def test_agy_count_of_waiting_conversations_does_not_hide_the_menu(status):
+    for text, waiting in _agy_menus_with(status):
+        assert server._parse_runtime(waiting)["act_state"] == server._parse_runtime(text)["act_state"], text
+        screen = observed(waiting, "agy")
+        assert isinstance(screen, human_wait.Screen) and screen == observed(text, "agy"), text
+        assert not isinstance(observed(waiting + "\nnew output after the menu", "agy"), human_wait.Screen), text
+
+
+@pytest.mark.parametrize("row", [
+    "⚑ archived", "e ⚑ done", "esc ⚑ 1 needs you · alt+[ agents", "⚑ 1 needs you · alt+[ agents",
+    "esc to cancel   ⚑ 0 need you · alt+[ agents", "esc to cancel   ⚑ 1 needs you · alt+[ agents soon",
+    "esc to cancel   done · ⚑ 1 needs you · alt+[ agents"])
+def test_agy_other_text_with_a_flag_is_not_the_line_under_a_menu(row):
+    # A command approval already takes any words behind "esc to cancel".
+    for text, other in _agy_menus_with(row)[:-1]:
+        assert server._parse_runtime(other)["act_state"] not in {"ask", "question"}, text
+        assert not isinstance(observed(other, "agy"), human_wait.Screen), text
+
+
 def test_agy_question_with_a_wrapped_option_label_stays_a_question():
     for indent in ("", "     "):
         text = AGY_QUESTION_NARROW["36"].replace(
