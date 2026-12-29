@@ -5,13 +5,14 @@ from typing import NamedTuple, Optional
 import unicodedata
 
 if __package__:
-    from .question_screen import parse_agy_question, parse_codex_question
+    from .question_screen import agy_status, parse_agy_question, parse_codex_question
 else:
     from pathlib import Path
     from runpy import run_path
 
     # The watcher loads this module by path in both the checkout and bin/lib.
     questions = run_path(str(Path(__file__).resolve().with_name('question_screen.py')))
+    agy_status = questions['agy_status']
     parse_agy_question = questions['parse_agy_question']
     parse_codex_question = questions['parse_codex_question']
 
@@ -339,6 +340,9 @@ def _agy_status_current(status, *, command=False):
     """Recognize a complete or narrow-pane-clipped Antigravity status footer."""
     if not status:
         return False
+    # The count of waiting conversations stands only under a menu, whichever it is.
+    command = command or "⚑ " in status[-1]
+    status = [*status[:-1], agy_status(status[-1])]
     key = _agy_choice_key("".join(status))
     if command and key.startswith("esctocancel"):
         key = key[len("esctocancel"):]
