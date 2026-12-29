@@ -649,7 +649,8 @@ export function mountPdfViewer(container, options = {}) {
       entry.renderTask = null;
     }
     activeRenders++;
-    entry.rendering = true;
+    const drawing = {};
+    entry.rendering = drawing;
     entry.renderingWidth = targetWidth;
     try {
       const pageObj = entry.pageObj || await pdfDoc.getPage(entry.num);
@@ -720,11 +721,9 @@ export function mountPdfViewer(container, options = {}) {
     } catch {
       // Keep the rest of the PDF readable if a single page fails or is cancelled.
     } finally {
-      entry.rendering = false;
+      // A newer drawing of this page keeps its own state.
+      if (entry.rendering === drawing) entry.rendering = null;
       activeRenders--;
-      // A width change while rendering drops the old bitmap above. The
-      // resize callback skipped this busy page, so queue its new size now.
-      if (entry.cssWidth !== targetWidth) enqueuePage(entry);
       pumpQueue();
     }
   };
@@ -1099,7 +1098,7 @@ export function mountPdfViewer(container, options = {}) {
           renderedWidth: 0,
           renderedPixels: 0,
           renderTask: null,
-          rendering: false,
+          rendering: null,
           renderingWidth: 0,
         };
         applyEntrySize(entry);

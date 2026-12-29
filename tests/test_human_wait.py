@@ -426,47 +426,6 @@ def test_agy_question_hints_of_a_dialog_with_several_questions():
         assert getattr(observed(screen, "agy"), "kind", None) != "question", (place, hint)
 
 
-# While it waits for an answer, Antigravity 1.6.5 adds this count behind the model, or in a
-# narrow pane in its place. Copied from one real question at these widths.
-AGY_WAITING_STATUS = {
-    "100": "esc to cancel                        accept-edits · Gemini Neon · low · ⚑ 1 needs you · alt+[ agents",
-    "72": "esc to cancel                               ⚑ 1 needs you · alt+[ agents",
-    "60": "esc to cancel\t\t\t⚑ 1 needs you · alt+[ agents",
-    "40": "esc to can  ⚑ 1 needs you · alt+[ agents",
-    "36": "esc to  ⚑ 1 needs you · alt+[ agents",
-    "several": "accept-edits · Gemini 4 Neon (Low) · low · ⚑ 2 need you · alt+[ agents",
-}
-
-
-def _agy_menus_with(status):
-    """Every known menu, and the same menu above another bottom line."""
-    menus = [*AGY_QUESTION_NARROW.values(), *AGY_MCP_NARROW.values(), AGY_FILE_APPROVAL,
-             *(case["active"] for case in NATIVE_WAITS["cases"]
-               if case["id"] in {"agy-url-approval", "agy-mcp-approval"}),
-             next(case["active"] for case in APPROVALS if case["id"] == "agy-command")]
-    return [(text, text.rstrip("\n").rsplit("\n", 1)[0] + "\n" + status) for text in menus]
-
-
-@pytest.mark.parametrize("status", AGY_WAITING_STATUS.values(), ids=AGY_WAITING_STATUS)
-def test_agy_count_of_waiting_conversations_does_not_hide_the_menu(status):
-    for text, waiting in _agy_menus_with(status):
-        assert server._parse_runtime(waiting)["act_state"] == server._parse_runtime(text)["act_state"], text
-        screen = observed(waiting, "agy")
-        assert isinstance(screen, human_wait.Screen) and screen == observed(text, "agy"), text
-        assert not isinstance(observed(waiting + "\nnew output after the menu", "agy"), human_wait.Screen), text
-
-
-@pytest.mark.parametrize("row", [
-    "⚑ archived", "e ⚑ done", "esc ⚑ 1 needs you · alt+[ agents", "⚑ 1 needs you · alt+[ agents",
-    "esc to cancel   ⚑ 0 need you · alt+[ agents", "esc to cancel   ⚑ 1 needs you · alt+[ agents soon",
-    "esc to cancel   done · ⚑ 1 needs you · alt+[ agents"])
-def test_agy_other_text_with_a_flag_is_not_the_line_under_a_menu(row):
-    # A command approval already takes any words behind "esc to cancel".
-    for text, other in _agy_menus_with(row)[:-1]:
-        assert server._parse_runtime(other)["act_state"] not in {"ask", "question"}, text
-        assert not isinstance(observed(other, "agy"), human_wait.Screen), text
-
-
 def test_agy_question_with_a_wrapped_option_label_stays_a_question():
     for indent in ("", "     "):
         text = AGY_QUESTION_NARROW["36"].replace(
@@ -1123,6 +1082,47 @@ def test_agy_file_approval_detects_wide_and_wrapped_without_quoting_path():
         AGY_FILE_APPROVAL.replace("  ↑/↓ Navigate\n", ""),
     ):
         assert not isinstance(observed(broken, "agy"), human_wait.Screen)
+
+
+# While it waits for an answer, Antigravity 1.6.5 adds this count behind the model, or in a
+# narrow pane in its place. Copied from one real question at these widths.
+AGY_WAITING_STATUS = {
+    "100": "esc to cancel                        accept-edits · Gemini Neon · low · ⚑ 1 needs you · alt+[ agents",
+    "72": "esc to cancel                               ⚑ 1 needs you · alt+[ agents",
+    "60": "esc to cancel\t\t\t⚑ 1 needs you · alt+[ agents",
+    "40": "esc to can  ⚑ 1 needs you · alt+[ agents",
+    "36": "esc to  ⚑ 1 needs you · alt+[ agents",
+    "several": "accept-edits · Gemini 4 Neon (Low) · low · ⚑ 2 need you · alt+[ agents",
+}
+
+
+def _agy_menus_with(status):
+    """Every known menu, and the same menu above another bottom line."""
+    menus = [*AGY_QUESTION_NARROW.values(), *AGY_MCP_NARROW.values(), AGY_FILE_APPROVAL,
+             *(case["active"] for case in NATIVE_WAITS["cases"]
+               if case["id"] in {"agy-url-approval", "agy-mcp-approval"}),
+             next(case["active"] for case in APPROVALS if case["id"] == "agy-command")]
+    return [(text, text.rstrip("\n").rsplit("\n", 1)[0] + "\n" + status) for text in menus]
+
+
+@pytest.mark.parametrize("status", AGY_WAITING_STATUS.values(), ids=AGY_WAITING_STATUS)
+def test_agy_count_of_waiting_conversations_does_not_hide_the_menu(status):
+    for text, waiting in _agy_menus_with(status):
+        assert server._parse_runtime(waiting)["act_state"] == server._parse_runtime(text)["act_state"], text
+        screen = observed(waiting, "agy")
+        assert isinstance(screen, human_wait.Screen) and screen == observed(text, "agy"), text
+        assert not isinstance(observed(waiting + "\nnew output after the menu", "agy"), human_wait.Screen), text
+
+
+@pytest.mark.parametrize("row", [
+    "⚑ archived", "e ⚑ done", "esc ⚑ 1 needs you · alt+[ agents", "⚑ 1 needs you · alt+[ agents",
+    "esc to cancel   ⚑ 0 need you · alt+[ agents", "esc to cancel   ⚑ 1 needs you · alt+[ agents soon",
+    "esc to cancel   done · ⚑ 1 needs you · alt+[ agents"])
+def test_agy_other_text_with_a_flag_is_not_the_line_under_a_menu(row):
+    # A command approval already takes any words behind "esc to cancel".
+    for text, other in _agy_menus_with(row)[:-1]:
+        assert server._parse_runtime(other)["act_state"] not in {"ask", "question"}, text
+        assert not isinstance(observed(other, "agy"), human_wait.Screen), text
 
 
 def test_agy_status_tool_confirmation_pending_reaches_roster_and_parent_once(tmp_path, monkeypatch):
