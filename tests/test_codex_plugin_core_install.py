@@ -381,6 +381,21 @@ def test_a_failed_marketplace_build_leaves_the_previous_one(fixture, monkeypatch
     assert tree() == before
 
 
+def test_a_linked_marketplace_listing_is_left_unchanged(fixture):
+    run, _, _, _, integration, _ = fixture
+    marketplace = integration / "marketplace"
+    assert run().returncode == 0
+    listing = marketplace / ".agents/plugins/marketplace.json"
+    listing.unlink()
+    listing.symlink_to(integration / "moved-away.json")
+    builder = runpy.run_path(str(ROOT / "scripts/build-codex-app-marketplace.py"))
+
+    with pytest.raises(builder["SymlinkPathError"]):
+        builder["build"](integration, marketplace, "agentstack-local")
+
+    assert listing.is_symlink()
+
+
 def test_plugin_only_does_not_reenable_or_refresh_a_disabled_plugin(fixture):
     run, read_state, write_state, calls, _, _ = fixture
     assert run().returncode == 0

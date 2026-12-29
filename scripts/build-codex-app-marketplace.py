@@ -171,7 +171,7 @@ def build(
 
     plugin_destination = destination / "plugins" / PLUGIN_NAME
     marketplace = destination / ".agents" / "plugins" / "marketplace.json"
-    for path in (plugin_destination.parent, destination / ".agents", marketplace.parent):
+    for path in (plugin_destination.parent, destination / ".agents", marketplace.parent, marketplace):
         if path.is_symlink():
             raise SymlinkPathError(str(path))
     entry = {
