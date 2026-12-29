@@ -340,9 +340,12 @@ def _agy_status_current(status, *, command=False):
     """Recognize a complete or narrow-pane-clipped Antigravity status footer."""
     if not status:
         return False
-    # The count of waiting conversations stands only under a menu, whichever it is.
-    command = command or "⚑ " in status[-1]
-    status = [*status[:-1], agy_status(status[-1])]
+    row = agy_status(status[-1])
+    if row != status[-1]:
+        # With the count, "esc to cancel" stands under every menu, with or without the mode and model.
+        status = [*status[:-1], row.removeprefix("esc to cancel").lstrip()]
+        if status == [""]:
+            return True
     key = _agy_choice_key("".join(status))
     if command and key.startswith("esctocancel"):
         key = key[len("esctocancel"):]

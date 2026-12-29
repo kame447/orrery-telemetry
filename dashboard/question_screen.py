@@ -330,17 +330,20 @@ def parse_dsh_question(text):
                 selected=selected, position=position - 1, count=count, multiple=multiple,
                 draft=raw, control=DSH_OTHER[0] if mode == 'other' else DSH_CHOICE[0])
 
+AGY_WAITING = re.compile(r'(\S.*?)[ \t·]*⚑ [1-9][0-9]* needs? you · alt\+\[ agents')
+
+
 def agy_status(row):
     """The bottom line without the count Antigravity 1.6 adds while it waits for an answer.
 
     "esc to cancel   accept-edits · Gemini Neon · low · ⚑ 1 needs you · alt+[ agents". A narrow
     pane drops the mode and model before the count, then cuts the first words.
     """
-    left, count, _ = row.partition('⚑ ')
-    if not count:
+    waiting = AGY_WAITING.fullmatch(row)
+    if not waiting:
         return row
-    left = left.rstrip(' \t·')
-    return 'esc to cancel' if 'esc to cancel'.startswith(left) else left
+    left = waiting[1]
+    return 'esc to cancel' if left.startswith('esc to') and 'esc to cancel'.startswith(left) else left
 
 
 def parse_agy_question(text):
