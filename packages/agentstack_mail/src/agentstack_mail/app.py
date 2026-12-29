@@ -3971,13 +3971,14 @@ async def _create_file_reservation(
     ttl_seconds: int,
     *,
     literal_absolute: bool = False,
+    batch: AsyncSession | None = None,
 ) -> FileReservation:
     if project.id is None or agent.id is None:
         raise ValueError("Project and agent must have ids before creating file_reservations.")
     path = instance_path_key(path) if literal_absolute else unicodedata.normalize("NFC", path)
     expires = _aware_utc() + timedelta(seconds=ttl_seconds)
     await ensure_schema()
-    async with get_session() as session:
+    async with (get_session() if batch is None else contextlib.nullcontext(batch)) as session:
         file_reservation = FileReservation(
             project_id=project.id,
             agent_id=agent.id,
@@ -3987,7 +3988,11 @@ async def _create_file_reservation(
             expires_ts=expires,
         )
         session.add(file_reservation)
-        await session.commit()
+        if batch is None:
+            await session.commit()
+        else:
+            # Later paths in this request may reuse this exact ID.
+            await session.flush()
         await session.refresh(file_reservation)
     return file_reservation
 
@@ -4014,12 +4019,14 @@ def _same_agent_exact_file_reservation(
 async def _ensure_file_reservation_min_ttl(
     reservation: FileReservation,
     ttl_seconds: int,
+    *,
+    batch: AsyncSession | None = None,
 ) -> FileReservation:
     if reservation.id is None:
         raise ValueError("Reservation must have an id before extending TTL.")
     await ensure_schema()
     target_expiry = _aware_utc() + timedelta(seconds=ttl_seconds)
-    async with get_session() as session:
+    async with (get_session() if batch is None else contextlib.nullcontext(batch)) as session:
         db_reservation = await session.get(FileReservation, reservation.id)
         if db_reservation is None:
             raise ValueError(f"Reservation {reservation.id} no longer exists.")
@@ -4027,7 +4034,10 @@ async def _ensure_file_reservation_min_ttl(
         if current_expiry < target_expiry:
             db_reservation.expires_ts = target_expiry
             session.add(db_reservation)
-            await session.commit()
+            if batch is None:
+                await session.commit()
+            else:
+                await session.flush()
             await session.refresh(db_reservation)
         return db_reservation
 
@@ -9063,7 +9073,10 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
         granted: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
         archive = await ensure_archive(settings, project.slug)
-        async with _archive_write_lock(archive):
+        # Keep the single-path commit point. Multiple paths share one writer,
+        # including TTL extensions for duplicates, until all grants are ready.
+        writer = get_session() if len(paths) > 1 else contextlib.nullcontext(None)
+        async with _archive_write_lock(archive), writer as batch:
             async with get_session() as session:
                 existing_rows = await session.execute(
                     select(FileReservation, Agent.name)
@@ -9102,6 +9115,7 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
                         reused_reservation = await _ensure_file_reservation_min_ttl(
                             file_reservation_record,
                             ttl_seconds,
+                            batch=batch,
                         )
                         file_reservation_record.expires_ts = reused_reservation.expires_ts
                         break
@@ -9144,6 +9158,7 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
                 file_reservation = await _create_file_reservation(
                     project, agent, path, exclusive, reason, ttl_seconds,
                     literal_absolute=instance and _uses_instance_path(path),
+                    batch=batch,
                 )
                 file_reservation_payload = _file_reservation_payload(
                     project,
@@ -9164,6 +9179,8 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
                 )
                 existing_reservations.append((file_reservation, agent.name))
             if payloads:
+                if batch is not None:
+                    await batch.commit()
                 await write_file_reservation_records(archive, payloads)
         await ctx.info(f"Issued {len(granted)} file_reservations for '{agent.name}'. Conflicts: {len(conflicts)}")
         return {"granted": granted, "conflicts": conflicts}

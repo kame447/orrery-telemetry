@@ -16,6 +16,9 @@ from agentstack_mail import app
 from agentstack_mail.db import get_session
 from agentstack_mail.models import Agent, FileReservation
 from fastmcp import Client
+from git import Repo
+from sqlalchemy import event, select, text
+from sqlalchemy.orm import Session
 
 from test_reservation_liveness import (
     AGENT_NAME,
@@ -38,6 +41,92 @@ async def _add_agent(project_id: int, name: str, *patterns: str) -> None:
             session.add(FileReservation(project_id=project_id, agent_id=agent.id,
                                         path_pattern=pattern, expires_ts=now + timedelta(hours=1)))
         await session.commit()
+
+
+def test_multi_path_grants_keep_order_ids_and_conflicts_in_one_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_runtime: None,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("AGENTSTACK_MAIL_ARCHIVE_COMMIT_ASYNC", "false")
+
+    async def exercise() -> None:
+        project_id, _ = await _seed(workspace, "held.md", idle_for=timedelta())
+        await _add_agent(project_id, OTHER_AGENT_NAME, "old.md")
+        async with get_session() as session:
+            old = (await session.execute(select(FileReservation).where(
+                FileReservation.path_pattern == "old.md"))).scalar_one()
+        writes = []
+
+        def before_flush(session, *_):
+            if any(isinstance(row, FileReservation) for row in session.new):
+                writes.append(session.get_transaction())
+
+        async with Client(app.build_mcp_server()) as client:
+            event.listen(Session, "before_flush", before_flush)
+            try:
+                result = await client.call_tool("file_reservation_paths", {
+                    "project_key": str(workspace), "agent_name": OTHER_AGENT_NAME,
+                    "paths": ["first.md", "held.md", "old.md", "last.md", "first.md"],
+                    "ttl_seconds": 7200,
+                })
+            finally:
+                event.remove(Session, "before_flush", before_flush)
+        grants = result.data["granted"]
+        assert [g["path_pattern"] for g in grants] == ["first.md", "old.md", "last.md", "first.md"]
+        assert grants[0]["id"] == grants[3]["id"]
+        assert grants[1]["id"] == old.id
+        assert grants[0]["id"] < grants[2]["id"]
+        assert grants[3]["expires_ts"] >= grants[0]["expires_ts"]
+        assert [c["path"] for c in result.data["conflicts"]] == ["held.md"]
+        assert result.data["conflicts"][0]["holders"][0]["agent"] == AGENT_NAME
+        async with get_session() as session:
+            rows = (await session.execute(select(FileReservation).order_by(FileReservation.id))).scalars().all()
+        assert [r.path_pattern for r in rows] == ["held.md", "old.md", "first.md", "last.md"]
+        assert rows[1].expires_ts > old.expires_ts
+        with Repo(tmp_path / "archive") as repo:
+            lines = [line for line in repo.head.commit.message.splitlines() if line.startswith("- ")]
+        assert lines == [f"- {OTHER_AGENT_NAME} {g['path_pattern']}" for g in grants]
+        assert len(set(writes)) == 1
+
+    asyncio.run(exercise())
+
+
+def test_failed_insert_rolls_back_all_new_reservations_and_allows_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_runtime: None,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("AGENTSTACK_MAIL_ARCHIVE_COMMIT_ASYNC", "false")
+
+    async def exercise() -> None:
+        project_id, _ = await _seed(workspace, "held.md", idle_for=timedelta())
+        await _add_agent(project_id, OTHER_AGENT_NAME)
+        args = {"project_key": str(workspace), "agent_name": OTHER_AGENT_NAME,
+                "paths": ["first.md", "fail.md", "last.md"], "ttl_seconds": 600}
+        async with get_session() as session:
+            await session.execute(text(
+                "CREATE TRIGGER fail_second BEFORE INSERT ON file_reservations "
+                "WHEN NEW.path_pattern = 'fail.md' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END"
+            ))
+            await session.commit()
+        async with Client(app.build_mcp_server()) as client:
+            failed = await client.call_tool("file_reservation_paths", args, raise_on_error=False)
+            assert failed.is_error
+            async with get_session() as session:
+                rows = (await session.execute(select(FileReservation))).scalars().all()
+                assert [row.path_pattern for row in rows] == ["held.md"]
+                await session.execute(text("DROP TRIGGER fail_second"))
+                await session.commit()
+            assert not list((tmp_path / "archive").glob("projects/*/file_reservations/*.json"))
+            assert not list((tmp_path / "signals").rglob("*.signal"))
+            with Repo(tmp_path / "archive") as repo:
+                assert "file_reservations/" not in repo.git.ls_tree("-r", "--name-only", "HEAD")
+            retry = await client.call_tool("file_reservation_paths", args)
+            assert [g["path_pattern"] for g in retry.data["granted"]] == args["paths"]
+            assert retry.data["conflicts"] == []
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize(("held", "requested"), [
