@@ -3218,6 +3218,7 @@ def _transcript_active_at(program: str, binding: dict, now: float) -> int:
 _HISTORY_BINDING_PATH = re.compile(r"/api/agents/[^/]*/history-binding")
 HISTORY_BINDING_FIELDS = (
     "name", "program", "category", "running", "created",
+    "mail_instance_id", "mail_agent_id",
     "history_binding", "transcript_path", "history_binding_reason",
     "history_binding_reason_code", "history_session_id", "history_receipt_ts", "history_workspace",
 )
@@ -3251,6 +3252,11 @@ def _history_binding_row(name: str) -> dict | None:
     else:
         binding = _history_binding_fields(found, now=now, session_state=session)
     found.update(binding)
+    # Preview grants must identify the same owner on the roster fallback.
+    if _INSTANCE_SCOPE is not None:
+        found["mail_instance_id"] = _INSTANCE_SCOPE.mail_instance_id
+    else:
+        found.pop("mail_agent_id", None)  # Unscoped roster rows have no Mail identity.
     past = past_conversations(name)
     return {**{key: found.get(key) for key in HISTORY_BINDING_FIELDS}, **({"past_conversations": past} if past else {})}
 
@@ -4525,7 +4531,7 @@ _MOBILE_FIELDS = (
     "project_key", "created",  # Legacy push identity and pane generation.
 )
 _MOBILE_RUNNING_FIELDS = (
-    "act_state", "stall_reason_code", "ctx_used", "work_disp", "effort_live", "effort_unavailable",
+    "act_state", "act_disp", "stall_reason_code", "ctx_used", "work_disp", "effort_live", "effort_unavailable",
     "computer_use", "browser_use", "browser_mode", "computer_use_source", "browser_use_source",
     "permission_source", "computer_use_reason", "browser_use_reason", "reader_phase", "reader_phase_elapsed",
     "decode_tps", "decode_at", "decode_avg_tps", "decode_active", "decode_estimated",
@@ -5279,6 +5285,9 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             _stable_live(row.get("live") or ""),
         )
         row["observed_active"] = _observe_activity(row["name"], signature, observed_now)
+        name = row["name"]
+        row["act_disp"] = _shown_state(row.get("act_state"), runtime_by_name.get(name, {}), panes.get(name),
+                                       row.get("program"), process_tree)
 
     deferred_ids = set()
     rotation_gone = []
@@ -6386,6 +6395,7 @@ def graph_payload(days: float, show_all: bool, reader: bool = False) -> dict:
             "sig": round(sig, 3) if running else 0.0,
             "ctx_used": context.get("ctx_used", rt.get("ctx_used")),
             "act_state": rt.get("act_state"),
+            "act_disp": _shown_state(rt.get("act_state"), rt, s, program, process_tree),
             "background_shells": (rt.get("background_shells")
                                   if human_wait.PROGRAMS.get(program) == "claude" else None),
             "provider_stall": _provider_stall_view(name, s) if running else None,
@@ -6432,7 +6442,8 @@ def graph_payload(days: float, show_all: bool, reader: bool = False) -> dict:
         checkpoint()
         if row.get("node_kind") == external_mcp.NODE_KIND:
             continue
-        if row.get("act_state") == "wait" and row["name"] in waits:
+        shown = row.setdefault("act_disp", row.get("act_state"))
+        if shown == "wait" and row["name"] in waits:
             row["declared_wait"] = waits[row["name"]]
         row.update(harness_runtime.metadata(RUNTIME_DIR, row["name"], row.get("program")))
         category = (
@@ -12221,10 +12232,12 @@ def _notify_stuck_mail(name, *, subject, body, now):
 
 
 def _deliver_stuck_notice(name, row, now):
-    status = _send_stuck_mail_notice(name, subject=row["subject"], body=row["body"], request=row["request"])
+    status = _send_stuck_mail_notice(name, subject=row["subject"], body=row["body"], request=row["request"],
+                                     previous=row.get("status", ""))
     if status != row.get("status"):
         logging.warning("Stuck Mail notification for %s: %s", name, status)
-    mail, _, sticker = status.partition("/desktop_unavailable/")
+    mail, _, detail = status.partition("/")
+    sticker = detail.partition("/")[2]
     # A repeated sticker request is safe. Mail is repeated only if it was refused.
     retry = sticker and sticker != "shown" and mail in ("failed", "parent_unverified")
     with _stuck_notices() as rows:
@@ -12271,8 +12284,8 @@ def _review_stuck_notices(signals, state, now, drafts=None):
             rows.pop(name, None)
 
 
-def _send_stuck_mail_notice(name, *, subject, body, request):
-    """Tell the parent, else the desktop, else a sticker."""
+def _send_stuck_mail_notice(name, *, subject, body, request, previous=""):
+    """Keep a sticker for a parentless agent even if a desktop alert was sent."""
     session = tmux_state().get(name)
     if not _valid(name) or not session or session.get("mail_disabled") == "1":
         return "no_session"
@@ -12284,9 +12297,11 @@ def _send_stuck_mail_notice(name, *, subject, body, request):
         row = dict(name=name, parent=parent, generation=generation, **registration)
         status = _child_observation_mail(row, subject, body, human=True)
     if status != "sent":
-        status = f"{status}/{_notify_stuck_mail_operator(name)}"
-        if status.endswith("/desktop_unavailable"):
-            # WSL has no desktop notifier. Without this, nobody would be told.
+        desktop = previous.partition("/")[2].partition("/")[0]
+        if desktop not in ("desktop", "desktop_unknown"):
+            desktop = _notify_stuck_mail_operator(name)
+        status = f"{status}/{desktop}"
+        if not parent or desktop == "desktop_unavailable":
             sticker, _stored = _sticker_rpc(_project_key(), name, request, 10,
                                             question=subject[:120], detail=body[:240], color="coral")
             status = f"{status}/{sticker}"
@@ -12804,6 +12819,7 @@ def _parse_runtime(text: str, *, current_activity=None) -> dict:
     card_model, card_effort = codex_model_effort(text)
     pane_model = card_model.replace(" ", "-") if card_model else _pane_model_from(model_rows)
     act, work_block = current_activity or _runtime_activity(text)
+    unread = act is None
     act = act or "wait"
     work_secs = work_disp = last_disp = None
     if act == "work":
@@ -12830,6 +12846,8 @@ def _parse_runtime(text: str, *, current_activity=None) -> dict:
     phase = reader_compaction(text, ("claude", "codex", "antigravity"))
     if phase:
         result["_reader_compaction"] = phase
+    if unread:
+        result["_activity_unread"] = True
     if card_model:
         result.update(codex_card_model=card_model, codex_card_effort=card_effort)
     return result
@@ -12940,6 +12958,22 @@ def _roster_runtime(name, session, program, screens):
             and not idle_composer and _agy_confirmation_pending(name, session)):
         return {**runtime, "act_state": "ask"}
     return runtime
+
+
+# Codex puts one of these frames before its terminal title while a turn runs.
+_CODEX_TITLE_FRAMES = frozenset("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+
+
+def _shown_state(act_state, runtime, session, program, process_tree):
+    """The state the lists show. Sends, notices and exits keep reading act_state.
+
+    A Codex screen that gives no answer counts as waiting. The title frame of a
+    live Codex process then shows that its turn is running."""
+    if (act_state == "wait" and runtime.get("_activity_unread") and program in _CODEX_PROGRAMS
+            and session["title"].strip()[:1] in _CODEX_TITLE_FRAMES
+            and _agent_process_alive(session.get("pane_pid"), process_tree, program)):
+        return "work"
+    return act_state
 
 
 def _capture_pane(args, *, timeout):
@@ -19731,6 +19765,8 @@ def _format_peer_snapshot_agent(raw: dict, machine: dict, *, is_local: bool, dir
     raw_running = bool(raw.get("running"))
     running = False if is_stale else raw_running
     act_state = "unknown" if is_stale else (str(raw.get("act_state") or "").strip() or ("wait" if raw_running else "unknown"))
+    # An older version sends no act_disp.
+    act_disp = act_state if is_stale else (str(raw.get("act_disp") or "").strip() or act_state)
     presence_observed = True if is_local else (False if is_stale else bool(raw.get("presence_observed", False)))
     last_seen_ts = conn.get("last_seen_ts", conn.get("directory_synced_at"))
     offline_since = conn.get("offline_since") if not is_local else None
@@ -19751,7 +19787,7 @@ def _format_peer_snapshot_agent(raw: dict, machine: dict, *, is_local: bool, dir
         "machine_emoji": machine.get("emoji"), "machine_color": machine.get("color"),
         "machine_tone_token": machine.get("tone_token"),
         "machine_pattern_id": machine["pattern_id"], "isLocal": is_local, "shareable": True,
-        "running": running, "act_state": act_state,
+        "running": running, "act_state": act_state, "act_disp": act_disp,
         "presence_observed": presence_observed,
         "program": program, "provider": str(raw.get("provider") or "").strip(),
         "model": str(raw.get("model") or "").strip(), "role": role,
@@ -20651,7 +20687,7 @@ def _peer_snapshot_payload() -> dict:
                 seen_remote.add(formatted["name"].lower())
                 agents.append(formatted)
                 if counts is not None and row.get("running"):
-                    counts["working" if row.get("act_state") == "work" else "waiting"] += 1
+                    counts["working" if (row.get("act_disp") or row.get("act_state")) == "work" else "waiting"] += 1
                     if row.get("act_state") in ("ask", "question"):
                         counts["need"] += 1
         for edge in remote_edges:

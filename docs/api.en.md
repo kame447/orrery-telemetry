@@ -391,6 +391,8 @@ The mobile relay sends `X-Orrery-Mobile-Roster: 1` on loopback requests without 
 
 `background_shells` on a running row is the number of background shells shown under the current Claude Code input box. It is `0` when that footer shows none, and `null` when the footer cannot be read or the harness is not Claude Code. `act_state` is unchanged. The ChatGPT MCP agent list returns the same number only, never command text. `/api/graph` nodes carry the same value. Only when it is 1 or more, the Dashboard's detail panel Exit shows the count and needs a second press, and a bulk exit lists the agents concerned.
 
+`act_disp` is the state to show in a list. It normally equals `act_state`. When a Codex screen gives no answer, `act_state` falls back to `wait`; `act_disp` is then `work` if the terminal title starts with Codex's working mark (such as `⠋`) and the Codex process is alive. Keep using `act_state` to decide whether to send, interrupt or exit. `GET /api/graph` nodes and rows from other computers carry it too. Phone snapshots include it only when it differs from `act_state`. Older versions omit it, so show `act_state` then.
+
 `?name=<name>` builds and returns the row of that one agent. The row is the same as that agent's row in the full response with the same `days`. The top level repeats the requested name as `name`. If `name` is present and `agents` is empty, the roster has no agent with that name. Only an exact match is returned, and `scope` is ignored when `name` is given. An empty name, or more than one `name`, returns 400 `QUERY_INVALID`. An older Dashboard ignores `name` and returns everyone, without `name` in the response, so always select the row by its name.
 
 <a id="agent-runtime-details-legacy-api-41"></a>
