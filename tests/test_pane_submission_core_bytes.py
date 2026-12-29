@@ -4,8 +4,8 @@ from pathlib import Path
 import runpy
 
 CORE = Path(__file__).resolve().parents[1] / "bin/lib/pane_submission_core.py"
-# Cockpit d0c042fd pins this version, including the Antigravity mode line beside the queue hint.
-SHA256 = "9da81af0e2bc5fe1e6c272b93e7407a1d1018e152d63d1d444d0798b02ac5610"
+# Cockpit 7a18fa60 pins this version, including Claude's suggestions in the light theme.
+SHA256 = "f45e8914d8297c6d077f8dedc1be089de8e455a2269a7b1856cd854a22e87a6b"
 
 
 def test_core_is_the_vendored_version_and_loads_on_its_own():

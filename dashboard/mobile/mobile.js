@@ -260,7 +260,7 @@ window.OrreryMobileAgent={forName(name){
  const localStale=!snapshot||snapshot.sources.agents.status!=='available'||snapshot.sources.agents.age_seconds===null||
   snapshot.sources.agents.age_seconds+(performance.now()-receivedAt)/1000>30;
  const remoteStale=!network?.peerSnap||entry.machine?.state==='offline'||a.directory_stale===true||a.presence_observed===false;
- return {state:a.act_state,running:a.running,harness:a.harness,workDisplay:typeof a.work_disp==='string'?a.work_disp:'',
+ return {state:a.act_state,displayState:a.act_disp,running:a.running,harness:a.harness,workDisplay:typeof a.work_disp==='string'?a.work_disp:'',
   readerPhase:a.reader_phase,readerPhaseElapsed:a.reader_phase_elapsed,
   stale:entry.isRemote?remoteStale:localStale};
 }};
@@ -1004,16 +1004,16 @@ function renderGraphCounts(data,observed,fresh){
  const counts=core?.summarizeAgentCounts
   ?core.summarizeAgentCounts(observed?data.agents:[],network?.peerSnap||null)
   :(()=>{
-   const running=observed?data.agents.filter(a=>a.running):[];
-   const working=running.filter(a=>a.act_state==='work');
-   const waiting=running.filter(a=>a.act_state!=='work');
+   const running=observed?data.agents.filter(a=>a.running):[], works=a=>(a.act_disp??a.act_state)==='work';
+   const working=running.filter(works);
+   const waiting=running.filter(a=>!works(a));
    return {
     multiMachine:false,
     totalWorking:working.length,
     totalWaiting:waiting.length,
     groups:[{machineId:'local',machineName:'local',slug:'local',glyph:'',emoji:null,color:'#f2b65a',tone_token:'local',isLocal:true,
      working:working.length,waiting:waiting.length,
-     agents:running.map(a=>({...a,displayName:a.name,isRemote:false,working:a.act_state==='work',waiting:a.act_state!=='work'}))}],
+     agents:running.map(a=>({...a,displayName:a.name,isRemote:false,working:works(a),waiting:!works(a)}))}],
    };
   })();
  const allLive=counts.groups.flatMap(mg=>mg.agents);
@@ -2073,6 +2073,12 @@ async function sendVoice(value,current,wire,steer,followUp,ready){
  return {retry:true};
 }
 window.readerVoiceBusy=()=>!!voice?.active();
+window.readerAudioBusy=()=>{
+ const owner=window.OrreryMobilePane?.parent||window;
+ // The playback bar stays open for replay even after the player is released.
+ return owner.readerVoiceBusy?.()||owner.OrreryReading&&!owner.OrreryReading.state?.paused||
+  [...owner.document.querySelectorAll('.workspace-reader-frame')].some(f=>f.contentWindow?.readerVoiceBusy?.());
+};
 const voice=window.OrreryReaderVoice?.create({target:voiceTarget,
  commenting:()=>!!commentDictation,
  ready:()=>commentDictation?.taskOpen?.()??voiceIdle(),
@@ -2135,6 +2141,9 @@ async function cropRegion({prefix,body,documentPath},note,signal,current){
 }
 async function sendDocNotes(notes,{agent,path,storageKey,unchanged,isCurrent,imageRegionTarget,pngBytes,onError,pins}){
  if(!Array.isArray(notes)||(!notes.length&&!pins))return false;
+ if(pane?.sticker&&pinKey()!==pane.sticker){
+  onError?.('Sender unavailable. Draft kept.');return false;
+ }
  if(!pins&&replyReference){onError?.('Remove the existing reference in your draft first.');return false;}
  if(pins&&(preview?.question||preview?.approval||modelSwitch?.holds())){
   onError('Finish the current prompt or model switch first.');return false;
@@ -2180,7 +2189,15 @@ async function sendDocNotes(notes,{agent,path,storageKey,unchanged,isCurrent,ima
     }else if(!region?.body){onError?.('Reopen the annotated file.');return false;}
     else if(note.ink.media){
      const viewer=await import('/pdf_viewer.js');
-     const url=(region.prefix||'')+'/view/conversation/document-media?name='+encodeURIComponent(region.body.name)+'&ref='+encodeURIComponent(note.ink.media);
+     const base=(region.prefix||'')+'/view/conversation/',query='?name='+encodeURIComponent(region.body.name)+'&ref=';
+     const ref=note.source?.expand&&note.source.ref;
+     if(ref&&pdfCache.ref!==ref){
+      const response=await fetch(base+'preview'+query+encodeURIComponent(ref),{cache:'no-store',signal:controller.signal});
+      const file=await response.json();
+      if(!file.ok||file.kind!=='pdf'||file.document_path!==note.path||!file.media_ref)throw Error('preview_expired');
+      pdfCache.ref=ref;pdfCache.media=file.media_ref;
+     }
+     const url=base+'document-media'+query+encodeURIComponent(ref?pdfCache.media:note.ink.media);
      const page=await viewer.inkPage(url,note.ink,controller.signal,pdfCache);
      if(!page){onError?.('PDF changed. Check the notes before sending.');return false;}
      cropped=await window.OrreryInk.compose(note.ink,page);
@@ -4340,7 +4357,7 @@ function readerBar(){
  if(!pane){const add=window.OrreryMobileWorkspace?.readerEntry(name,selector);if(add)tools.append(add);}
  if(!tools.showPopover){
   for(const tool of Array.from(tools.children))bar.insertBefore(tool,bar.lastElementChild);
- }else if(tools.childElementCount){
+ }else if(tools.childElementCount||tab==='conversation'){
   const more=action('•••','reader-icon reader-more',null);
   more.title='More actions';more.setAttribute('aria-label',more.title);
   tools.id='reader-tools';tools.setAttribute('popover','auto');
@@ -4350,7 +4367,17 @@ function readerBar(){
    tool.append(make('span','',label));
    if(!tool.title)tool.title=label;
   }
-  tools.ontoggle=()=>window.OrreryMobileBack?.sync();
+  const sound=make('input');
+  if(tab==='conversation'){
+   const label=make('label','reader-icon');
+   sound.type='checkbox';sound.id='penWheelSound';
+   sound.onchange=()=>{try{localStorage.setItem('orrery.pen.sound',sound.checked?'1':'0');}catch{sound.checked=false;}};
+   label.append(sound,make('span','','Pen wheel sound'));tools.append(label);
+  }
+  tools.ontoggle=()=>{
+   try{sound.checked=localStorage.getItem('orrery.pen.sound')!=='0';}catch{}
+   window.OrreryMobileBack?.sync();
+  };
   tools.addEventListener('click',e=>{if(e.target.closest('button')&&tools.matches(':popover-open'))tools.hidePopover();},true);
   bar.insertBefore(more,bar.lastElementChild);bar.append(tools);
  }
@@ -4360,6 +4387,11 @@ function readerBar(){
  window.OrreryMobileProfile?.paintRuntime?.(runtime);
  queueMicrotask(()=>{conversation()?.refreshActivity?.();refreshOutput();});
 }
+window.addEventListener('storage',e=>{
+ if(e.key&&e.key!=='orrery.pen.sound')return;
+ const sound=document.getElementById('penWheelSound');
+ if(sound)sound.checked=e.newValue!=='0';
+});
 function fitInput(field,animate=false){
  if(readerMotion){readerMotion.fit(field,animate);return;}
  field.style.height='44px';field.style.height=Math.min(120,Math.max(44,field.scrollHeight))+'px';
@@ -4697,6 +4729,10 @@ function render({restoreFocus=true}={}){
  if(!kept)sheet.append(scroll);
  if(reading){
   const view=active||conversation()?.mount(name,{baseName,relayPrefix,machine:remoteMachine});if(view){if(!kept)scroll.append(view);queueMicrotask(()=>{conversation()?.restore();if(focus?.isConnected&&hadFocus)focus.focus({preventScroll:true});});}
+  if(pane?.sticker&&pane.ready){
+   const ready=pane.ready;pane.ready=null;
+   queueMicrotask(()=>ready(conversation(),baseName,relayPrefix));
+  }
   const warning=make('p','terminal-message',message);warning.setAttribute('role','status');sheet.append(warning);
   if(phase==='history-only')return;
  }
@@ -4860,6 +4896,16 @@ window.OrreryMobileTerminal={bindView,restoringPeer:()=>!document.hidden&&restor
  computerState:()=>['preparing','sending'].includes(phase)||modelSwitch?.pending?.()?'sending':
   voice?.active()||window.OrreryReading?.state?'voice':hasDraft()||attachmentController||pendingAttachmentSelection||phase==='unknown'?'draft':'clear',
  finishTaskDictation:()=>{if(commentDictation?.taskOpen)voice.finishDictation();},
+ keepStickerDraft(){
+  const state=this.computerState();
+  if(this.canLeave()&&state!=='draft'&&state!=='sending')return false;
+  if(!pendingAttachmentSelection?.comment&&q('.conversation-preview-close'))conversation().closePreview(false);
+  else if(!pendingAttachmentSelection?.batch.explain()){
+   settingsWarning(state==='sending'?'Sending…':state==='draft'?'Send or clear your draft before closing.':'Please wait before closing.');
+   readerToast._hide=setTimeout(()=>readerToast.classList.remove('on'),3500);
+  }
+  return true;
+ },
  attachmentBusy:()=>!!(attachmentController||pendingAttachmentSelection),
  finishCommentDictation(){
   if(!commentDictation||commentDictation.taskOpen)return false;

@@ -232,7 +232,7 @@ function placeCrops(box,tiles){
  });
 }
 // End sent notes.
-const MAX_BYTES=768*1024,MAX_KEPT=200,POLL=5000;
+const MAX_BYTES=768*1024,MAX_KEPT=200,PAGE_EVENTS=40,POLL=5000;
 const MAX_PREVIEW_BYTES=6*1024*1024,MAX_SIDE=8192,MAX_PIXELS=8000000,REF=/^[a-f0-9]{32}$/;
 // Repeating a capture group per quartet can exhaust the regexp stack on large PNGs.
 const BASE64=/^[A-Za-z0-9+/]+={0,2}$/;
@@ -371,7 +371,7 @@ let stepView=null,provider='';
 function stepContext(a=window.OrreryMobileAgent?.forName(name)){
  const running=a?.running===true&&!a.stale;
  const compacting=running&&a.readerPhase==='compacting';
- return {running,act_state:a?.state,work_disp:a?.workDisplay,
+ return {running,act_state:a?.displayState??a?.state,work_disp:a?.workDisplay,
   reader_phase:compacting?'compacting':'',reader_phase_elapsed:compacting?a.readerPhaseElapsed:''};
 }
 function stepsVisible(){return !!root?.isConnected&&!document.hidden;}
@@ -462,7 +462,7 @@ async function request(token,slot){
   }
   if(!v||typeof v!=='object')throw Error('unavailable');
   if(v.ok===true&&v.agent!==from.key)return {ok:false,error:'invalid_agent'};
-  if(v.ok===true&&(!Array.isArray(v.events)||v.events.length>40))throw Error('unavailable');
+  if(v.ok===true&&(!Array.isArray(v.events)||v.events.length>PAGE_EVENTS))throw Error('unavailable');
   // Search can open another agent's record, so each page answers for its own messages.
   if(v.ok===true)for(const e of v.events)e.oneSend=['claude','codex','dsh','hermes'].includes(v.provider);
   return v;
@@ -1447,7 +1447,7 @@ function openDocCommentSession({agent,path,source,storagePath=path,host,head,get
   if(!host?.isConnected)return null;
   if(!docCommentSession){
    docCommentSession=api.createSession({
-    agent,source:source&&{label:source.label,path:source.path,ref:source.ref,note:source.note,format:source.format},incarnation:window.OrreryMobileTerminal?.currentIncarnation?.()||'',path,storagePath,
+    agent,source:source&&{label:source.label,path:source.path,ref:source.ref,expand:source.expand,note:source.note,format:source.format},incarnation:window.OrreryMobileTerminal?.currentIncarnation?.()||'',path,storagePath,
     host,head,getScrollHost,getDocEl,getMarksHost,getPageMarksHost,getPageDocEl,
     terminal:window.OrreryMobileTerminal,onQuote,onJump,onChange,visible,meshVersion,
     onSend:(notes,meta)=>window.OrreryMobileTerminal?.sendDocNotes?.(notes,{agent,path,storageKey:meta?.storageKey,unchanged:meta?.unchanged,isCurrent,imageRegionTarget,pngBytes:pngBytesFn,onError:meta?.onError||onError}),
@@ -1518,7 +1518,7 @@ function refreshPins(reveal=false){
      let value=note.ink?.shot?null:source.ref?await fetch(relayPrefix+'/view/conversation/preview?name='+encodeURIComponent(baseName)+'&ref='+encodeURIComponent(source.ref)+'&thumbnail=1',
       {credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer'}).then(r=>r.json()):
       source.path?await pathRequest({path:source.path}):null;
-     if(source?.ref&&value?.error==='preview_expired'&&button.isConnected)value=await pathRequest({path:note.path});
+     if(!source?.expand&&source?.ref&&value?.error==='preview_expired'&&button.isConnected)value=await pathRequest({path:note.path});
      if(!note.ink?.shot&&!pngSource(value))return;
      const img=make('img');img.alt='';
      if(note.ink){
@@ -1542,7 +1542,7 @@ function refreshPins(reveal=false){
     const notes=batch.notes.map(n=>{
      const x=n.source||{},body=x.ref?{name:baseName,ref:x.ref}:x.note?
       {name:baseName,document:x.note.reference,target:x.note.target,wiki:x.note.wiki!==false}:{name:baseName,path:x.path||n.path};
-     return {...n,region:{prefix:relayPrefix,body,documentPath:n.path.startsWith('/')?n.path:null}};
+     return {...n,region:{prefix:relayPrefix,body,documentPath:!x.expand&&n.path.startsWith('/')?n.path:null}};
     });
     return terminal.sendDocNotes(notes,{agent:name,storageKey:key,pins:batch,isCurrent,pngBytes,onError});
    }});
@@ -1565,18 +1565,20 @@ function closePreview(restoreFocus=false){
  panel?.stopFollowing?.();
  if(panel)stopReading();
  const edited=!!docCommentSession;pinJump=null;
- controllers.preview?.abort();controllers.preview=null;documentReading?.abort();documentReading=null;dropSave();
+ controllers.preview?.abort();controllers.preview=null;controllers.reissue?.abort();documentReading?.abort();documentReading=null;dropSave();
  documentQuoting?.abort();documentQuoting=null;
  docCommentSession?.destroy?.();docCommentSession=null;
  if(previewPdfAbort){previewPdfAbort.abort();previewPdfAbort=null;}
  previewRequest=null;previewRetry=false;
  if(panel){stopPreviewMedia(panel);panel.replaceChildren();panel.remove();window.OrreryStickers?.mount?.();window.OrreryMobileBack?.sync();}
  panel=null;
+ if(restoreFocus&&window.OrreryMobilePane?.sticker)window.OrreryMobilePane.close();
  if(edited&&root?.isConnected)refreshPins(true);
  if(restoreFocus&&previewFocus?.isConnected)previewFocus.focus?.({preventScroll:true});previewFocus=null;
 }
 function dismissPreview(){
  if(!panel)return false;
+ if(window.OrreryMobilePane?.sticker&&window.OrreryMobileTerminal?.attachmentBusy()){window.OrreryMobilePane.close();return true;}
  if(docCommentSession?.dismissLayer?.())return true;
  const pdf=panel.querySelector('.conversation-pdf-viewer');
  if(pdf){pdf.close();return true;}
@@ -2075,7 +2077,8 @@ async function openPreview(x,options={},renewed=null){
  const html=x.format==='html',key=JSON.stringify([source().prefix,source().key,x.ref,x.path,x.note,html?null:options.pinPath]);
  previewFocus=focus;
  const g=gen,box=make('div','conversation-preview');panel=box;box.setAttribute('role','dialog');box.setAttribute('aria-label','Preview of '+x.label);
- const head=make('div','conversation-preview-head'),close=previewButton('conversation-preview-close','close','Close');close.onclick=()=>closePreview(true);
+ const head=make('div','conversation-preview-head'),close=previewButton('conversation-preview-close','close','Close');
+ close.onclick=()=>window.OrreryMobilePane?.sticker?window.OrreryMobilePane.close():closePreview(true);
  const title=make('strong','',x.label);
  if(trail.length){
   const back=previewButton('conversation-preview-back','chevron','Back');
@@ -2116,10 +2119,10 @@ async function openPreview(x,options={},renewed=null){
     return value;
    };
    const lookup=async (ref,signal=c.signal)=>{
-    let value=await once(ref,html,signal);
+    let value=await once(ref,html&&!x.expand,signal);
     while(value.error==='office_pending'&&!signal.aborted){
      await new Promise(resolve=>setTimeout(resolve,400));
-     value=await once(ref,html,signal);
+     value=await once(ref,html&&!x.expand,signal);
     }
     return value;
    };
@@ -2129,10 +2132,19 @@ async function openPreview(x,options={},renewed=null){
      // Relay restart: only the same recorded delivery may replace this phone token.
      const old=events.find(e=>e.shown&&e.files?.includes(x));
      if(old){
-      const page=await request(null,'reissue');
-      const event=page?.ok&&page.events.find(e=>e.shown&&e.id===old.id&&e.ts===old.ts&&
-       e.role===old.role&&e.kind===old.kind&&e.step?.id===old.step?.id);
-      const file=event?.files?.[old.files.indexOf(x)];
+      // A visible delivery can be older than the latest 40 events. Never
+      // append these pages or change the Reader's own scroll cursor.
+      let cursor=null,event;
+      for(let i=0;i<MAX_KEPT/PAGE_EVENTS&&!signal.aborted&&panel===box;i++){
+       if(source().key!==target.key||source().prefix!==target.prefix)break;
+       const page=await request(cursor,'reissue');
+       if(!page?.ok)break;
+       event=page.events.find(e=>e.id===old.id);
+       if(event||!REF.test(page.older)||page.older===cursor)break;
+       cursor=page.older;
+      }
+      const file=event?.shown&&event.ts===old.ts&&event.role===old.role&&event.kind===old.kind&&
+       event.step?.id===old.step?.id&&event.files?.[old.files.indexOf(x)];
       if(!signal.aborted&&panel===box&&file&&file.label===x.label&&file.kind===x.kind&&
          event.files.length===old.files.length&&event.files.filter(f=>f.label===x.label).length===1&&
          REF.test(file.ref)&&file.ref!==x.ref){
@@ -2147,7 +2159,7 @@ async function openPreview(x,options={},renewed=null){
     const found=renewed??await card(c.signal);
     v=found.data;
     if(v?.ok&&!c.signal.aborted&&panel===box)x.ref=found.ref;
-    if(options.pinPath&&v?.error==='preview_expired'){
+    if(!x.expand&&options.pinPath&&v?.error==='preview_expired'){
      expiredRef=x.ref;
      x={label:x.label,path:options.pinPath};v=null;
     }
@@ -2213,7 +2225,7 @@ async function openPreview(x,options={},renewed=null){
    const edit=!record&&window.OrreryMobileTerminal?.inputAvailable?.()?previewButton('conversation-preview-frame','pencil','Add notes'):null;
    const session=edit&&openDocCommentSession({agent:held,source:x,path:v.document_path,host:box,head,pngBytesFn:pngBytes,getScrollHost:()=>view,
     isCurrent:()=>root===owner&&name===held&&recordConfirmed&&recordVersion===version,onError:reason=>{state.textContent=reason;}});
-   box.stopFollowing=viewer.mount({view,head,close,state,edit,session,data:v,ref:x.ref,target:source(),scene:options.scene,live,fetch});
+   box.stopFollowing=viewer.mount({view,head,close,state,edit,session,data:v,ref:x.ref,target:x.expand?null:source(),scene:options.scene,live,fetch});
   }catch{state.textContent='Could not load HTML preview.';}
  }else if(v?.ok===true&&v.kind==='workbook'&&x.ref){
   const held=name,owner=root,version=recordVersion,current=()=>root===owner&&name===held&&recordConfirmed&&recordVersion===version;
@@ -2285,7 +2297,7 @@ async function openPreview(x,options={},renewed=null){
    const regionBody=x.ref&&REF.test(x.ref)?{name:baseName,ref:x.ref}:
     x.note?.reference&&x.note?.target?{name:baseName,document:x.note.reference,target:x.note.target,wiki:x.note.wiki!==false}:
     x.path?{name:baseName,path:x.path}:null;
-   const imageRegionTarget=regionBody?{prefix:relayPrefix,body:regionBody,documentPath:v.document_path}:null;
+   const imageRegionTarget=regionBody?{prefix:relayPrefix,body:regionBody,documentPath:x.expand?null:v.document_path}:null;
    let imgFraming=false,regionBound=false;
    const marksLayer=make('div','doc-comment-marks'),regionLayer=make('div','doc-region-layer');
    stageWrap.append(marksLayer,regionLayer);
@@ -2482,7 +2494,7 @@ const loadWatch=window.OrreryModelLoad?.watch({
 function activity(){
  if(list&&events.length&&stepView?.needsSync(stepContext()))regroupTools();
  if(!list)return;
- const a=window.OrreryMobileAgent?.forName(name),context=stepContext(a);
+ const a=window.OrreryMobileAgent?.forName(name),context=stepContext(a),shown=context.act_state;
  if(panel?.look){
   if(panel.working&&a&&a.state!=='work')panel.look();
   else panel.resumeCheck();
@@ -2501,13 +2513,13 @@ function activity(){
  }else if(compacting){
   const elapsed=context.reader_phase_elapsed;
   box.textContent='Compacting context…'+(elapsed?' · '+elapsed:'');
- }else if(context.running&&a.state==='work'&&!stepActivity)box.textContent='Working'+(a.workDisplay?' · '+a.workDisplay:'');
- else{if(context.running&&['ask','question'].includes(a.state)&&!stepActivity){box.className+=' reply-needed';box.textContent=a.state==='ask'?'Reply needed · approval':'Reply needed · question';}else if(a?.stale)box.textContent='Activity observation unavailable';}
+ }else if(context.running&&shown==='work'&&!stepActivity)box.textContent='Working'+(a.workDisplay?' · '+a.workDisplay:'');
+ else{if(context.running&&['ask','question'].includes(shown)&&!stepActivity){box.className+=' reply-needed';box.textContent=shown==='ask'?'Reply needed · approval':'Reply needed · question';}else if(a?.stale)box.textContent='Activity observation unavailable';}
  if(box.textContent)list.append(box);
  const dot=document.querySelector?.('.reader-state');
  if(dot&&root?.isConnected){
-  const state=a?.stale?'unknown':a?.state||'unknown';
-  const label=a?.stale?'Activity observation unavailable':a?.state==='work'?'Working':a?.state==='ask'?'Approval needed':a?.state==='question'?'Reply needed':'Waiting';
+  const state=a?.stale?'unknown':shown||'unknown';
+  const label=a?.stale?'Activity observation unavailable':shown==='work'?'Working':shown==='ask'?'Approval needed':shown==='question'?'Reply needed':'Waiting';
   if(dot.dataset.state!==state)dot.dataset.state=state;
   if(dot.title!==label)dot.title=label;
   if(dot.getAttribute('aria-label')!==label)dot.setAttribute('aria-label',label);
@@ -2879,6 +2891,7 @@ async function poll(){
  const g=gen,serial=++pollSerial,current=()=>g===gen&&serial===pollSerial;
  clearTimeout(timer);timer=0;
  if(!root||document.hidden)return;
+ if(window.OrreryStickers?.previewing?.()){timer=setTimeout(poll,POLL);return;}
  const started=Date.now();
  try{
   if(window.OrreryMobileTerminal?.switchingModel?.(name))leftAt=started;
@@ -3224,5 +3237,10 @@ document.addEventListener('visibilitychange',()=>{
   restore();poll();
  }
 });window.addEventListener('pagehide',unmount);
-window.OrreryMobileConversation={find:()=>finder?.show(),reading:()=>Boolean(record),follow:asked=>finder?.follow(asked),findBox:()=>finder?.box,refreshPins,syncPinOwner,pngSource,pngBytes,nativeDocumentMedia,zoomImage:enableDocumentZoom,previewError:code=>previewMessages[code]||messages[code]||'Preview unavailable right now.',enabled,mount,element,unmount,addPending,beginPending,finishPending,voiceRecord,voiceReply,voiceTyped,voiceHistoryAt:()=>lastRecordPoll,setVoicePlayback,restore,showLatest,dismissPreview,closePreview,refreshActivity:activity,refreshProfiles,dismissReferenceSelection,refresh:()=>{if(timer)void poll();}};
+function stickerPreview(x,data){
+ if(!root?.isConnected||!window.OrreryMobilePane?.sticker)return false;
+ void openPreview(x,{saved:{data}});
+ return true;
+}
+window.OrreryMobileConversation={stickerPreview,find:()=>finder?.show(),reading:()=>Boolean(record),follow:asked=>finder?.follow(asked),findBox:()=>finder?.box,refreshPins,syncPinOwner,pngSource,pngBytes,nativeDocumentMedia,zoomImage:enableDocumentZoom,previewError:code=>previewMessages[code]||messages[code]||'Preview unavailable right now.',enabled,mount,element,unmount,addPending,beginPending,finishPending,voiceRecord,voiceReply,voiceTyped,voiceHistoryAt:()=>lastRecordPoll,setVoicePlayback,restore,showLatest,dismissPreview,closePreview,refreshActivity:activity,refreshProfiles,dismissReferenceSelection,refresh:()=>{if(timer)void poll();}};
 })();

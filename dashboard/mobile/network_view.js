@@ -186,7 +186,7 @@ class NetworkView{
   const layoutKey=JSON.stringify([this.mode,this.mode==='focus'?this.selected:'',scopeRoster.map(a=>a.name),
    scopeRoster.map(a=>a.machineId||''),scopeMail.map(([key])=>key),scopeSpawn.map(spawnKey)]);
   const renderKey=JSON.stringify(scopeRoster.map(a=>[a.name,a.displayName||'',a.machineId||'',a.machineName||'',a.machineSlug||'',a.machineGlyph||'',a.machineGlyphId||'',a.machineEmoji||'',a.machineColor||'',a.machineTone||'',a.isRemote?1:0,
-   a.role,a.provider,a.model,a.program||'',a.locality,a.running,a.retired,a.state,a.act_state,
+   a.role,a.provider,a.model,a.program||'',a.locality,a.running,a.retired,a.state,a.act_disp??a.act_state,
    typeof a.ctx_used==='number'?Math.round(a.ctx_used):null,
    Number.isFinite(a.decode_tps)?a.decode_tps:null,ringAgentKey(a),a.node_kind,this.mailChoiceKey(a.name)]));
   const countKey=JSON.stringify(scopeMail.map(([,edge])=>edge.count));
@@ -219,7 +219,7 @@ class NetworkView{
  }
   metadata(a){
    return {provider:a.provider,model:a.model,model_raw:a.model_raw||'',program:a.program||'',locality:a.locality,running:a.running===true,retired:a.retired,
-    state:a.state,present:a.retired!==true&&!['gone','unknown','finished','retired'].includes(a.state),actState:a.act_state,ctxUsed:a.ctx_used,roleLabel:a.role||'',
+    state:a.state,present:a.retired!==true&&!['gone','unknown','finished','retired'].includes(a.state),actState:a.act_disp??a.act_state,ctxUsed:a.ctx_used,roleLabel:a.role||'',
     displayName:a.displayName||'',machineId:a.machineId||'',machineName:a.machineName||'',machineSlug:a.machineSlug||'',machineGlyph:a.machineGlyph||'',machineGlyphId:a.machineGlyphId||'',machineEmoji:a.machineEmoji||null,machineColor:a.machineColor||'',machineTone:a.machineTone||'',isRemote:a.isRemote===true,
     decodeTps:Number.isFinite(a.decode_tps)?a.decode_tps:null,ringAgentKey:ringAgentKey(a),
     nodeKind:a.node_kind,mailInstanceId:a.mail_instance_id,mailAgentId:a.mail_agent_id,
