@@ -720,11 +720,9 @@ export function mountPdfViewer(container, options = {}) {
     } catch {
       // Keep the rest of the PDF readable if a single page fails or is cancelled.
     } finally {
-      entry.rendering = false;
+      // A newer drawing of this page, for another width, keeps its own state.
+      if (entry.renderingWidth === targetWidth) entry.rendering = false;
       activeRenders--;
-      // A width change while rendering drops the old bitmap above. The
-      // resize callback skipped this busy page, so queue its new size now.
-      if (entry.cssWidth !== targetWidth) enqueuePage(entry);
       pumpQueue();
     }
   };

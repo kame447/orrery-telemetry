@@ -1001,6 +1001,12 @@ def test_pdf_turned_while_a_page_is_being_drawn(pdf_browser):
               window.heldDrawing = () => held.length;
               window.goOnDrawing = () => { const all = held; held = null; all.forEach(draw => frame(draw)); };
               holdDrawing();
+              const context = HTMLCanvasElement.prototype.getContext;
+              window.drawings = new Set();
+              HTMLCanvasElement.prototype.getContext = function (kind, options) {
+                if (options?.alpha === false) drawings.add(this);
+                return context.call(this, kind, options);
+              };
             }""")
             page.evaluate(f"""() => {{
               const holder = window.OrreryMobileConversation.nativeDocumentMedia(
@@ -1012,7 +1018,9 @@ def test_pdf_turned_while_a_page_is_being_drawn(pdf_browser):
             }}""")
             wait_until(page, "document.querySelector('.pdf-viewer')?.dataset.state==='ready' && heldDrawing() > 0")
             page.set_viewport_size({'width': PORTRAIT[0], 'height': PORTRAIT[1]})
-            wait_until(page, "document.querySelector('.pdf-page').offsetWidth < 390")
+            wait_until(page, "document.querySelector('.pdf-page').offsetWidth < 390 && drawings.size > 1")
+            page.wait_for_timeout(200)
+            assert page.evaluate('drawings.size') == 2  # the one before the turn and one after it
             page.evaluate('goOnDrawing()')
             wait_until_page_1_is_drawn_for(page, PORTRAIT)
             assert_link_on_drawn_box(page)
