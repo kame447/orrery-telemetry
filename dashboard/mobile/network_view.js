@@ -171,7 +171,10 @@ class NetworkView{
   }
   // Maintain the roster for the Reader while the Graph tab is hidden, but
   // defer its layout and SVG work until the user opens it.
-  if(document.getElementById('graph-panel').hidden){this.comets.update(snapshot);return;}
+  if(document.getElementById('graph-panel').hidden){
+   if(!this.covered)this.comets.update(snapshot);
+   return;
+  }
   const roster=[...this.graphAgents].sort((a,b)=>compare(a.name,b.name));
   const searchRows=[...this.agents].sort((a,b)=>compare(a.name,b.name)||compare(ringAgentKey(a),ringAgentKey(b)));
   const searchKey=JSON.stringify(searchRows.map(a=>[a.name,a.role,a.node_kind,a.mail_instance_id,a.mail_agent_id]));

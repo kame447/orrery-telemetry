@@ -1651,20 +1651,55 @@ def test_batched_saved_values_match_the_one_at_a_time_reader(tmp_path):
     names = " ".join(f"AGENTSTACK_{name}" for name in lines)
     script = (
         f". {shlex.quote(str(CONTEXT))}\n"
-        f'eval "$(agentstack_installed_env_batch "$1" {names})"\n'
-        f"for name in {names}; do\n"
-        '  batched="_ags_saved_$name"\n'
-        '  printf \'%s|%s|%s\\n\' "$name" "${!batched}" "$(agentstack_installed_env_value "$name" "$1")"\n'
-        "done\n"
+        f'agentstack_installed_env_batch "$1" {names}\n'
+        "echo ---\n"
+        f'for name in {names}; do echo "$(agentstack_installed_env_value "$name" "$1")"; done\n'
     )
     result = subprocess.run([BASH, "-c", script, "fixture", str(env_file)], cwd=tmp_path,
                             env=_scrubbed_env(tmp_path), capture_output=True, text=True, check=True)
-    rows = [line.split("|") for line in result.stdout.splitlines()]
-    assert len(rows) == len(lines)
-    for name, batched, single in rows:
-        assert batched == single, name
+    batched, one_at_a_time = result.stdout.split("---\n")
+    assert batched.splitlines() == one_at_a_time.splitlines()
+    assert len(batched.splitlines()) == len(lines)
+    assert "O'Brien" in batched.splitlines()
     assert not (tmp_path / "ran").exists()
-    assert dict((name, batched) for name, batched, _ in rows)["AGENTSTACK_QUOTE"] == "O'Brien"
+
+
+def test_reinstall_reads_the_ordinary_settings_in_one_process(tmp_path):
+    home, _ = _previous_install(tmp_path)
+    alone = tmp_path / "read-alone"
+    reader = tmp_path / "python"
+    reader.write_text(
+        "#!/bin/sh\n"
+        f'case "$#:$1:$2" in [34]:-:*/env.sh) echo "$3" >> {shlex.quote(str(alone))} ;; esac\n'
+        f'exec {shlex.quote(sys.executable)} "$@"\n'
+    )
+    reader.chmod(0o755)
+    result = _dry_run(home, AGENTSTACK_PYTHON=str(reader))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "dashboard port: 19876" in result.stdout
+    names = alone.read_text().split()
+    assert "AGENTSTACK_CHOSEN_SETTINGS" in names  # the log sees single reads
+    assert not {"AGENTSTACK_PORT", "AGENTSTACK_LABEL_PREFIX", "AGENTSTACK_MCP_URL"} & set(names)
+
+
+@pytest.mark.parametrize("batch", [
+    # One line too many, and a value that reads like the end mark.
+    f'(echo notice; {shlex.quote(sys.executable)} "$@") | sed "\\$s/.*/end/"; exit',
+    # The output looks complete, but the reader failed.
+    f'{shlex.quote(sys.executable)} "$@" | sed "s/.*/19999/"; echo end; exit 3',
+])
+def test_an_incomplete_batch_is_not_used(tmp_path, batch):
+    home, _ = _previous_install(tmp_path)
+    reader = tmp_path / "python"
+    reader.write_text(
+        "#!/bin/sh\n"
+        f'case "$#:$1:$2" in [1-9][0-9]:-:*/env.sh) {batch} ;; esac\n'
+        f'exec {shlex.quote(sys.executable)} "$@"\n'
+    )
+    reader.chmod(0o755)
+    result = _dry_run(home, AGENTSTACK_PYTHON=str(reader))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "dashboard port: 19876" in result.stdout
 
 
 def test_an_ambient_batch_variable_is_not_a_saved_setting(tmp_path):

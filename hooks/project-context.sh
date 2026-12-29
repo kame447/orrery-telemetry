@@ -100,9 +100,9 @@ for line in raw.splitlines():
 PY
 }
 
-# NAME...: the same literal lookup for many ordinary settings in one reader
-# process. Prints assignments of _ags_saved_NAME for the caller to eval; the
-# values match what agentstack_installed_env_value returns one at a time.
+# FILE NAME...: the same literal lookup for many ordinary settings in one
+# reader process. Prints the value that agentstack_installed_env_value returns
+# for each name, one line per name, in the given order.
 agentstack_installed_env_batch() {
     local env_file="$1"; shift
     local reader="${AGENTSTACK_PYTHON:-python3}"
@@ -118,8 +118,6 @@ try:
 except (OSError, UnicodeError):
     lines = []
 for name in sys.argv[2:]:
-    if not re.fullmatch(r"[A-Z0-9_]+", name):
-        continue
     pattern = re.compile(r"^\s*export\s+" + re.escape(name) + r"=(.*)$")
     value = ""
     for line in lines:
@@ -131,9 +129,9 @@ for name in sys.argv[2:]:
         except ValueError:
             values = []
         if len(values) == 1:
-            value = values[0].rstrip("\n")
+            value = values[0]
         break
-    print("_ags_saved_" + name + "=" + shlex.quote(value))
+    print(value)
 PY
 }
 

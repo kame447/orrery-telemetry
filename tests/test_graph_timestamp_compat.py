@@ -484,10 +484,10 @@ def test_lineage_only_omits_communication_query_and_keeps_inference(monkeypatch,
     assert not any("endpoint_pairs" in q or "WITH pair AS" in q or "normalized_messages" in q
                    for q in statements)
     inbound = [q for q in statements if "WITH inbound" in q]
-    assert len(inbound) == 1 and "ra.name IN ('Child')" in inbound[0]
+    assert len(inbound) == 1 and "ra.id IN (2,4)" in inbound[0]  # both registrations of Child only
 
 
-def test_lineage_only_needs_no_inbound_query_when_all_parents_known(monkeypatch, tmp_path):
+def test_lineage_only_reads_no_inbox_when_all_parents_are_known(monkeypatch, tmp_path):
     db = _make_db(tmp_path / "known.sqlite3", "mixed", retired_at=True)
     monkeypatch.setattr(graph_data, "PROJECT_HUMAN_KEY", PROJECT)
     monkeypatch.setattr(graph_data, "_live_parents", lambda *_: {})
@@ -497,4 +497,6 @@ def test_lineage_only_needs_no_inbound_query_when_all_parents_known(monkeypatch,
         con.set_trace_callback(statements.append)
         lineage = graph_data.build_graph(connection=con, lineage_only=True)
     assert lineage["spawn"] == [{"source": "Parent", "target": "Child", "type": "spawn"}]
-    assert not any("WITH inbound" in q or "endpoint_pairs" in q for q in statements)
+    inbound = [q for q in statements if "WITH inbound" in q]
+    assert len(inbound) == 1 and "ra.id IN ()" in inbound[0]
+    assert not any("endpoint_pairs" in q for q in statements)
