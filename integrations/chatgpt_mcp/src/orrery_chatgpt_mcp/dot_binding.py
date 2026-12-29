@@ -150,6 +150,8 @@ def validate_binding_profile(value: object) -> dict:
         if not isinstance(limits, dict) or set(limits) - set(DEFAULT_LIMITS):
             raise DotBindingError("binding_invalid", "invalid send limits")
         for key, item in limits.items():
+            if key == "daily_count" and item is None:
+                continue  # No daily limit. The one per minute always stays.
             if type(item) is not int or item <= 0 or item > CEILING_LIMITS[key]:
                 raise DotBindingError("binding_invalid", f"{key} exceeds the allowed ceiling")
     if "program" in value:

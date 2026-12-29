@@ -365,6 +365,66 @@ def test_send_limits_persist_restart_and_survive_clock_rollback(tmp_path):
     assert restarted.send_message(_send_args("k4"))["status"] == "accepted"
 
 
+def test_the_daily_limit_can_be_taken_off_but_not_the_one_per_minute(tmp_path):
+    root, profile_path, profile, connection = _profile_files(tmp_path, limits={"daily_count": None})
+    runtime = StubRuntime(profile, connection)
+    runtime.whois_rows["AmberLake"] = {
+        "id": 7, "name": "AmberLake", "project_id": 1, "program": "fixture", "retired_at": None}
+    now = [1_800_000_000.0]
+    store = _store(tmp_path, profile, connection, runtime, clock=lambda: now[0])
+    for number in range(205):  # More than any daily limit allows, on one day.
+        assert store.send_message(_send_args(f"k{number}"))["status"] == "accepted"
+        if number % 5 == 4:
+            with pytest.raises(ToolError, match="per-minute"):
+                store.send_message(_send_args("early"))
+            now[0] += 60
+    assert store.send_budget()["daily"] == {
+        "limit": None, "used": 205, "remaining": None, "timezone": "Asia/Tokyo"}
+
+
+def test_taking_the_daily_limit_off_keeps_the_ledger_and_the_other_checks(tmp_path):
+    root, profile_path, profile, connection = _profile_files(tmp_path, limits={"daily_count": 3})
+    runtime = StubRuntime(profile, connection)
+    runtime.whois_rows["AmberLake"] = {
+        "id": 7, "name": "AmberLake", "project_id": 1, "program": "fixture", "retired_at": None}
+    now = [1_800_000_000.0]
+
+    def reopened(limit):
+        value = {**profile, "send_limits": {"daily_count": limit}}
+        return _store(tmp_path, value, connection, runtime, clock=lambda: now[0])
+
+    store = reopened(3)
+    first = store.send_message(_send_args("k0"))
+    for key in ("k1", "k2"):
+        store.send_message(_send_args(key))
+    with pytest.raises(ToolError, match="daily"):
+        store.send_message(_send_args("k3"))
+
+    store = reopened(None)
+    assert store.send_budget()["daily"]["used"] == 3
+    assert store.send_message(_send_args("k3"))["status"] == "accepted"
+    assert store.send_message(_send_args("k0"))["message_id"] == first["message_id"]  # Not sent again.
+    assert len(runtime.sent) == 4
+    with pytest.raises(ToolError) as exc:
+        store.send_message(_send_args("k0", body="another text"))
+    assert exc.value.code == "idempotency_conflict"
+    store.send_message(_send_args("k4"))
+    with pytest.raises(ToolError, match="per-minute"):
+        store.send_message(_send_args("k5"))
+
+    now[0] += 60
+    with pytest.raises(ToolError, match="daily"):  # The limit counts what was sent without it.
+        reopened(3).send_message(_send_args("k5"))
+
+
+@pytest.mark.parametrize("limits", [
+    {"daily_count": 0}, {"daily_count": 201}, {"daily_count": False}, {"per_minute": None}, {"message_bytes": None}])
+def test_other_limits_outside_the_ceiling_are_refused(tmp_path, limits):
+    with pytest.raises(ToolError) as exc:
+        _profile_files(tmp_path, limits=limits)
+    assert exc.value.code == "binding_invalid"
+
+
 def test_unconfirmed_and_broken_send_are_unknown_and_never_resent(tmp_path):
     root, profile_path, profile, connection = _profile_files(tmp_path)
     runtime = StubRuntime(profile, connection)
