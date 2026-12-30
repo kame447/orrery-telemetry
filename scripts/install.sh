@@ -3806,7 +3806,7 @@ ensure_native_mail_candidate() {
     plan "reuse immutable ORRERY Mail candidate venv $NATIVE_MAIL_VENV"
     return
   fi
-  if [[ -e "$NATIVE_MAIL_VENV" ]]; then
+  if [[ -e "$NATIVE_MAIL_VENV" || -L "$NATIVE_MAIL_VENV" ]]; then
     die "ORRERY Mail candidate venv exists but is incomplete: $NATIVE_MAIL_VENV"
   fi
   if [[ -n "$NATIVE_MAIL_VENV_EXPLICIT" ]]; then
@@ -3828,7 +3828,21 @@ ensure_native_mail_candidate() {
   find_uv || die "uv is required to install ORRERY Mail"
   uv_bin="$UV_BIN"
   mkdir -p "$(dirname "$NATIVE_MAIL_VENV")"
-  if ! "$uv_bin" venv --python "$PYTHON_BIN" "$NATIVE_MAIL_VENV"; then
+  build_native_mail_candidate "$uv_bin" "$NATIVE_MAIL_VENV" || die "failed to build ORRERY Mail candidate: $NATIVE_MAIL_VENV"
+}
+
+# Scope cleanup and the temporary venv path to this build. Entry points must
+# still find their interpreter after the directory is renamed.
+build_native_mail_candidate() (
+  # Bash 3.2 can unwind function locals before EXIT. Keep the cleanup
+  # path in this subshell and never derive it from the final venv path at exit.
+  uv_bin="$1"
+  destination="$2"
+  staging_venv="$(mktemp -d "$destination.tmp.XXXXXXXX")" || exit 1
+  trap '[[ -z "$staging_venv" ]] || rm -rf -- "$staging_venv"' EXIT
+  NATIVE_MAIL_VENV="$staging_venv"
+  trap 'exit 1' HUP INT TERM
+  if ! "$uv_bin" venv --relocatable --python "$PYTHON_BIN" "$NATIVE_MAIL_VENV"; then
     die "failed to create ORRERY Mail candidate venv: $NATIVE_MAIL_VENV"
   fi
   if ! "$uv_bin" pip install --python "$NATIVE_MAIL_VENV/bin/python" \
@@ -3842,7 +3856,7 @@ ensure_native_mail_candidate() {
     # the venv with different arguments; the venv's own provenance, not the
     # current CLI flags, decides whether it is a managed checkout build.
     "$PYTHON_BIN" - "$NATIVE_MAIL_VENV/.orrery-venv-origin.json" \
-      "$NATIVE_MAIL_SOURCE_ID" "$NATIVE_MAIL_PACKAGE_SOURCE" <<'PY'
+      "$NATIVE_MAIL_SOURCE_ID" "$NATIVE_MAIL_PACKAGE_SOURCE" <<'PY' || exit 1
 import json
 import pathlib
 import sys
@@ -3863,7 +3877,18 @@ temporary.chmod(0o600)
 temporary.replace(target)
 PY
   fi
-}
+  "$PYTHON_BIN" - "$NATIVE_MAIL_VENV" "$destination" <<'PY' || exit 1
+import os
+import sys
+
+source, destination = sys.argv[1:]
+if os.path.lexists(destination):
+    raise SystemExit(f"candidate already exists: {destination}")
+os.rename(source, destination)
+PY
+  staging_venv=""
+  trap - EXIT
+)
 
 write_native_mail_env() {
   local parts host port path mail_env_dir
@@ -4326,8 +4351,14 @@ import time
 import urllib.request
 
 
+def scratch_connection(path):
+    # Candidate startup can restore WAL. Allow SQLite to create its sidecars
+    # on this private copy, but never create a missing database.
+    return sqlite3.connect(pathlib.Path(path).resolve().as_uri() + "?mode=rw", uri=True)
+
+
 def schema(path):
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    connection = scratch_connection(path)
     try:
         tables = [row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
@@ -4362,6 +4393,9 @@ def backup(source, target):
     dst = sqlite3.connect(target)
     try:
         src.backup(dst)
+        # A backup inherits the WAL header but has no live WAL sidecars.
+        if dst.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+            raise sqlite3.OperationalError("could not disable WAL on backup copy")
     finally:
         dst.close()
         src.close()
@@ -4411,8 +4445,15 @@ elif command == "port-free":
     raise SystemExit(1)
 elif command == "snapshot":
     live, target, schema_file = args
-    backup(live, target)
-    pathlib.Path(schema_file).write_text(json.dumps(schema(target)), encoding="utf-8")
+    try:
+        backup(live, target)
+    except (OSError, sqlite3.Error) as exc:
+        raise SystemExit(f"backup of {live} failed: {exc}") from exc
+    try:
+        snapshot_schema = schema(target)
+    except (OSError, sqlite3.Error) as exc:
+        raise SystemExit(f"reading scratch snapshot schema failed: {exc}") from exc
+    pathlib.Path(schema_file).write_text(json.dumps(snapshot_schema), encoding="utf-8")
 elif command == "wait-health":
     # wait-health <server pid> <timeout> <expected db> <url>...
     pid, timeout, expected, *urls = args
@@ -4477,7 +4518,7 @@ elif command == "schema-kept":
     if changed:
         print("the candidate redefined schema the running build uses: " + ", ".join(changed), file=sys.stderr)
         raise SystemExit(1)
-    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    connection = scratch_connection(database)
     try:
         check = connection.execute("PRAGMA quick_check").fetchone()[0]
     finally:
@@ -4582,7 +4623,7 @@ verify_native_mail_candidate_offline() {
     # health answer would be read as the candidate's.
     MAIL_UPDATE_REASON="the scratch port $port is in use; nothing was started on it"
   elif ! mail_update_helper snapshot "$MAIL_DB" "$scratch/state/storage.sqlite3" "$scratch/schema.json" 2> "$scratch/snapshot.err"; then
-    MAIL_UPDATE_REASON="could not snapshot $MAIL_DB: $(tail -n 1 "$scratch/snapshot.err")"
+    MAIL_UPDATE_REASON="snapshot failed: $(tail -n 1 "$scratch/snapshot.err")"
   elif ! emit_native_mail_env "$scratch/service.env" 127.0.0.1 "$port" "$path" "$scratch/state" "$scratch/mgmt.sock"; then
     MAIL_UPDATE_REASON="could not render the scratch service env"
   else
