@@ -200,7 +200,7 @@
      langGroup.append(b);
     }
     langRow.append(element('span','voice-note','Language'),langGroup);
-    const rows=[langRow,element('div','voice-note',s.aec?'Echo cancellation on':'Tap the square to interrupt playback.'),options];
+    const rows=[langRow,element('div','voice-note',s.aec?'Echo cancellation on':'Tap the face to interrupt playback.'),options];
     if(s.aec){
      const sensRow=element('div','voice-row'),sensGroup=element('div','voice-languages');
      sensGroup.setAttribute('role','group');

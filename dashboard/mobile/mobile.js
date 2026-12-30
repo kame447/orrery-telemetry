@@ -2101,7 +2101,7 @@ const voice=window.OrreryReaderVoice?.create({target:voiceTarget,
  ready:()=>commentDictation?.taskOpen?.()??voiceIdle(),
  // The same agent after the page was hidden, which starts a new generation.
  identity:()=>JSON.stringify([relayPrefix,name,target?.mail_instance_id,target?.mail_agent_id]),
- recipient:()=>name,
+ recipient:()=>name,face:()=>window.OrreryMobileProfile?.face(name),
  moving:switching,asking:()=>!commentDictation?.taskOpen&&answeringInTerminal(),draft:dictate,send:sendVoice,choosing:()=>choosing,keep:(value,always)=>always||attachments.length||inputHeld()?keepSpeech(value):null,working:agentWorking,canSteer:canSteerVoice,
  historyAt:()=>conversation()?.voiceHistoryAt?.(),reply:(item,expired)=>conversation()?.voiceRecord()?conversation().voiceReply(item,expired):null,
  playback:factory=>conversation()?.setVoicePlayback(factory),onDictationStatus:(state,note)=>commentDictation?.onStatus?.(state,note),
