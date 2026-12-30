@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from test_setting_precedence import BASH, INSTALLER, _fake_bin, _previous_install, _scrubbed_env
+from test_setting_precedence import BASH, INSTALLER, _dry_run, _fake_bin, _previous_install, _scrubbed_env
 
 
 KEY = "AGENTSTACK_MAIL_TOOLS_LOG_ENABLED"
@@ -57,8 +57,16 @@ def test_value_an_older_install_wrote_without_a_choice_stays(tmp_path):
         assert reinstall(home) == ["true"]
 
 
+@pytest.mark.parametrize("value", ["0", "1", "False", "TRUE", "f", "T", "no", "yes", "N", "y", "  No  "])
+def test_logging_values_recognized_by_mail_survive_reinstall(tmp_path, value):
+    home, _ = _previous_install(tmp_path)
+    assert reinstall(home, **{KEY: value}) == [shlex.quote(value)]
+    result = _dry_run(home)
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("dry_run", [False, True])
-@pytest.mark.parametrize("value", ["0", "False", "false\ntrue", 'false";__import__("sys").exit(0);#'])
+@pytest.mark.parametrize("value", ["flase", "off", "false\ntrue", 'false";__import__("sys").exit(0);#'])
 def test_invalid_logging_value_stops_before_installed_files_change(tmp_path, dry_run, value):
     home, _ = _previous_install(tmp_path)
     env_file = home / ".agentstack/env.sh"
@@ -70,7 +78,7 @@ def test_invalid_logging_value_stops_before_installed_files_change(tmp_path, dry
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode != 0
-    assert KEY + " must be true or false" in result.stderr
+    assert KEY + " must be a boolean" in result.stderr
     assert env_file.read_bytes() == before
     assert "[plan] write " not in result.stdout
     assert not (home / ".agentstack/install-state.json").exists()
@@ -82,10 +90,7 @@ def test_invalid_saved_logging_value_is_not_silently_reset(tmp_path):
     with env_file.open("a") as stream:
         stream.write(f"export {KEY}=invalid\n")
     before = env_file.read_bytes()
-    result = subprocess.run(
-        [BASH, str(INSTALLER), "--dashboard-only", "--dry-run"],
-        cwd=tmp_path, env=_scrubbed_env(home), capture_output=True, text=True, timeout=30,
-    )
+    result = _dry_run(home)
     assert result.returncode != 0
-    assert KEY + " must be true or false" in result.stderr
+    assert KEY + " must be a boolean" in result.stderr
     assert env_file.read_bytes() == before

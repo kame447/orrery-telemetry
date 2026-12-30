@@ -1164,8 +1164,6 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
         #     （親は必ず子より先に存在する）
         #   - 子の状態ファイル → 単独起動のエージェントに親を誤認しない
         message_epoch = _sql_epoch("m.created_ts")
-        # Keep the scan on the covering (project, sender, created_ts) index.
-        # Read importance from the message row only for each child's first delivery.
         child_epoch = _sql_epoch("ra.inception_ts")
         parent_epoch = _sql_epoch("sa.inception_ts")
         local_spawn_filter = f"{_local_agent_filter(con, 'sa')} AND {_local_agent_filter(con, 'ra')}"
@@ -1188,68 +1186,47 @@ def build_graph(*, connection: sqlite3.Connection | None = None, lineage_only: b
             seen.add(child)
             if parent in node_names and child != parent:
                 spawn.append({"source": parent, "target": child, "type": "spawn"})
-        # Explicit launch records also resolve confirmed standalone agents. Only
-        # unresolved names need mail inference; an already resolved child's
-        # history is never read. The bounded parameter count supports older
-        # SQLite builds; a large roster falls back to streaming, not N+1.
-        remaining = node_names - seen
-        if remaining:
-            candidate_params = (
-                tuple(sorted(remaining))
-                if len(remaining) <= 900 and all(isinstance(name, str) for name in remaining)
-                else ()
+        child_state_dir = os.path.join(_env_path("AGENTSTACK_RUNTIME_DIR") or RUNTIME_DIR, "child-agents")
+        # Start from what these agents received. No one else can get a parent here.
+        children = ",".join(str(n["_mail_agent_id"]) for n in nodes
+                            if n["name"] not in seen and os.path.basename(n["name"]) == n["name"]
+                            and os.path.isfile(os.path.join(child_state_dir, f"{n['name']}.json")))
+        cur.execute(
+            f"""
+            WITH inbound AS (
+            SELECT ra.name AS child, ra.id AS child_id,
+                   {message_epoch} AS ts, m.id AS message_id
+            FROM agents ra
+            CROSS JOIN message_recipients mr ON mr.agent_id = ra.id
+            CROSS JOIN messages m ON m.id = mr.message_id
+            CROSS JOIN agents sa ON sa.id = m.sender_id
+            WHERE ra.id IN ({children}) AND m.project_id = ?
+              AND sa.id <> mr.agent_id
+              AND {local_spawn_filter}
+            ), ranked AS (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY child ORDER BY ts, message_id) AS pos
+                FROM inbound WHERE ts IS NOT NULL
             )
-            candidate_filter = (
-                "AND ra.name IN (" + ",".join("?" for _ in candidate_params) + ")"
-                if candidate_params else ""
-            )
-            cur.execute(
-                f"""
-                WITH inbound AS (
-                SELECT ra.name AS child, ra.id AS child_id,
-                       {message_epoch} AS ts, m.id AS message_id
-                FROM agents sa
-                CROSS JOIN messages m ON m.sender_id = sa.id
-                CROSS JOIN message_recipients mr ON mr.message_id = m.id
-                CROSS JOIN agents ra ON ra.id = mr.agent_id
-                WHERE m.project_id = ?
-                  AND sa.id <> mr.agent_id
-                  AND m.created_ts IS NOT NULL
-                  AND {local_spawn_filter}
-                  {candidate_filter}
-                ), ranked AS (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY child ORDER BY ts, message_id) AS pos
-                    FROM inbound WHERE ts IS NOT NULL
+            SELECT child, sa.name AS parent, m.importance AS imp,
+                   {child_epoch} AS c_inc, {parent_epoch} AS p_inc
+            FROM ranked CROSS JOIN messages m ON m.id = message_id
+            CROSS JOIN agents sa ON sa.id = m.sender_id
+            CROSS JOIN agents ra ON ra.id = child_id
+            WHERE pos = 1
+            ORDER BY ts, message_id
+            """,
+            (PROJECT_ID,),
+        )
+        for r in cur:
+            if (
+                (r["imp"] or "").lower() in ("high", "urgent")
+                and r["p_inc"] and r["c_inc"]
+                and r["p_inc"] < r["c_inc"]
+            ):
+                spawn.append(
+                    {"source": r["parent"], "target": r["child"],
+                     "type": "spawn"}
                 )
-                SELECT child, sa.name AS parent, m.importance AS imp,
-                       {child_epoch} AS c_inc, {parent_epoch} AS p_inc
-                FROM ranked CROSS JOIN messages m ON m.id = message_id
-                CROSS JOIN agents sa ON sa.id = m.sender_id
-                CROSS JOIN agents ra ON ra.id = child_id
-                WHERE pos = 1
-                ORDER BY ts, message_id
-                """,
-                (PROJECT_ID, *candidate_params),
-            )
-            child_state_dir = os.path.join(_env_path("AGENTSTACK_RUNTIME_DIR") or RUNTIME_DIR, "child-agents")
-            for r in cur:
-                child = r["child"]
-                if child not in remaining:
-                    continue
-                remaining.remove(child)  # the first valid-time inbound, delegation or not
-                if (
-                    (r["imp"] or "").lower() in ("high", "urgent")
-                    and r["p_inc"] and r["c_inc"]
-                    and r["p_inc"] < r["c_inc"]
-                    and os.path.basename(child) == child
-                    and os.path.isfile(os.path.join(child_state_dir, f"{child}.json"))
-                ):
-                    spawn.append(
-                        {"source": r["parent"], "target": child,
-                         "type": "spawn"}
-                    )
-                if not remaining:
-                    break
 
         diagnostic_payload = diagnostics.payload()
         return {

@@ -800,19 +800,22 @@ resolve_setting() {
 # --- end setting resolution ---
 
 # Read the saved values once: one reader process instead of one per setting.
-# Protected roots keep their strict reader. On failure, resolve_setting falls
-# back to reading each name itself.
+# Protected roots keep their strict reader. Unless the reader succeeded with
+# exactly one line per name, resolve_setting reads the settings one at a time.
 BATCHED_SETTINGS=""
 if [[ -f "$SETTINGS_ENV_FILE" ]]; then
   batch_names=()
   for name in $AGENTSTACK_INHERITED_SETTINGS; do
     case "$name" in *PROTECTED_ROOTS) ;; *) batch_names+=("$name") ;; esac
   done
-  if batch="$(agentstack_installed_env_batch "$SETTINGS_ENV_FILE" "${batch_names[@]}")"; then
-    eval "$batch"
-    BATCHED_SETTINGS="${batch_names[*]}"
-  fi
-  unset batch batch_names name
+  batch="$(agentstack_installed_env_batch "$SETTINGS_ENV_FILE" "${batch_names[@]}" && echo end)" || batch=""
+  {
+    for name in "${batch_names[@]}"; do IFS= read -r "_ags_saved_$name" || break; done
+    if IFS= read -r line && [[ "$line" == end ]] && ! IFS= read -r line; then
+      BATCHED_SETTINGS="${batch_names[*]}"
+    fi
+  } <<<"$batch"
+  unset batch_names batch name line
 fi
 
 resolve_setting PORT AGENTSTACK_PORT 8770
@@ -1032,11 +1035,6 @@ for mail_setting in $MAIL_ENV_OVERRIDE_KEYS; do
     unset "$mail_setting"
   fi
 done
-# Mail reads an unknown value as true and would log message bodies.
-case "${AGENTSTACK_MAIL_TOOLS_LOG_ENABLED:-false}" in
-  true|false) ;;
-  *) echo "error: AGENTSTACK_MAIL_TOOLS_LOG_ENABLED must be true or false" >&2; exit 2 ;;
-esac
 LABEL="$LABEL_PREFIX.agentdashboard"
 URL="http://127.0.0.1:$PORT/"
 ACTIVE_SERVICE_KIND=""
@@ -6792,8 +6790,12 @@ main() {
   # Validate before copying assets, writing settings or changing services.
   # Pass the new setting as data, never interpolate it into Python source.
   "$PYTHON_BIN" - "$REPO_ROOT/dashboard/legacy_http_admission.py" "$DASHBOARD_ALLOWED_ORIGINS_SETTING" <<'PY'
-import runpy, sys
+import os, runpy, sys
 runpy.run_path(sys.argv[1])["configured_origins"](sys.argv[2])
+# Match agentstack_mail.config._bool. Unknown values enable logging of message bodies.
+key = "AGENTSTACK_MAIL_TOOLS_LOG_ENABLED"
+if os.environ.get(key, "false").strip().lower() not in {"1", "true", "t", "yes", "y", "0", "false", "f", "no", "n"}:
+    sys.exit(f"{key} must be a boolean (true/false, 1/0, yes/no, t/f or y/n)")
 PY
   say "additional dashboard origins: ${DASHBOARD_ALLOWED_ORIGINS_SETTING:-(none; loopback only)}"
   validate_codex_child_overlay
