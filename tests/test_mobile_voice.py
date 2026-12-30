@@ -637,8 +637,8 @@ def test_unread_replies_are_logged_outside_playback(capsys):
 
 @pytest.mark.parametrize('case', ['single', 'together', 'apart', 'scrolled', 'burst', 'notice', 'offline', 'noise', 'echo', 'question',
                                   'talking', 'recognition', 'interrupt', 'reread', 'whole',
-                                  'hidden', 'flicking', 'waiting', 'network', 'unsent', 'blocked', 'stays_closed', 'long',
-                                  'unclear', 'hearing', 'joined', 'by_hand',
+                                  'hidden', 'flicking', 'waiting', 'network', 'unsent', 'blocked', 'voices', 'stays_closed', 'long',
+                                  'language', 'hearing', 'joined', 'by_hand',
                                   'steer_before_reply', 'steer_two_waiting', 'steer_three_in_a_row',
                                   'steer_merged_prompt', 'steer_merged_then_third', 'steer_cut_first_no_repeat',
                                   'steer_second_missing_times_out', 'steer_heard_first_keeps_second',
