@@ -1095,6 +1095,22 @@ function stickerReply(shown,wire,withFiles){
  const sent=shown===wire?null:read(wire);
  return sent&&(sent.answer.trim()||withFiles)?{question:sent.question,answer:''}:null;
 }
+function paintSticker(row,{question,answer}){
+ row.classList.add('conversation-sticker-reply');
+ const ask=make('button','conversation-sticker-question'),ns='http://www.w3.org/2000/svg';
+ const svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
+ svg.setAttribute('viewBox','0 0 16 16');svg.setAttribute('aria-hidden','true');
+ path.setAttribute('d','M2.5 2.5h11v7.5L10 13.5H2.5zM9.5 13.5V9.5h4');
+ svg.append(path);ask.append(svg,make('span','',question));
+ ask.type='button';ask.title='Sticker question';ask.setAttribute('aria-label','Sticker question: '+question);
+ ask.setAttribute('aria-expanded','false');
+ ask.onclick=()=>ask.setAttribute('aria-expanded',String(ask.getAttribute('aria-expanded')!=='true'));
+ row.append(ask);
+ if(!answer.trim())return;
+ const text=body(answer);
+ if(answer.length>40||answer.includes('\n'))text.classList.add('conversation-sticker-long');
+ row.append(text);
+}
 function markVoice(row,content,at){
  row.dataset.demoCopyMasked='';
  content.classList.add('conversation-voice');
@@ -1274,14 +1290,15 @@ function row(e){
   // Older relays send the reply as display text and keep the pairs separately.
   const noteText=projectedNotes?e.text:presentation.body;
   let noteWords;
-  const sent=(human&&!e.truncated&&!reference&&sentNotes(
+  const sent=(human&&!e.truncated&&!reference&&!sticker&&sentNotes(
    e.shown?noteText.replace(/^(?:\[Image #\d+\]\s*)+/,'').replace(/\n\[image attachment\]$/,''):noteText,
    e.text,expandedNotes,[source().prefix,source().key,e.id,e.ts],undefined,parts=>{noteWords=parts;}
   ));
   const notes=!sent&&projectedNotes;
-  const text=sent||body(presentation.body,e.role==='assistant',e.markdown_images,human);
+  const text=sticker?null:sent||body(presentation.body,e.role==='assistant',e.markdown_images,human);
   let wash=r;
-  if(reference||notes){
+  if(sticker)paintSticker(r,sticker);
+  else if(reference||notes){
    r.classList.add('conversation-has-reference');
    wash=make('div','conversation-reference-body');wash.append(text);
    r.append(...notes?noteRows(notes,e.more_notes):[referenceCard(reference)]);
@@ -2608,7 +2625,9 @@ function renderPending(){
    label.setAttribute('role','status');dismiss.type='button';
    dismiss.onclick=()=>{list.focus({preventScroll:true});keepPending(x=>x!==p);renderPending();activity();};
    const {body:visibleText,voice}=stripVoiceTag(reference?.reply??p.displayText,Boolean(reference));
-   if(visibleText)wash.append((!reference&&sentNotes(visibleText,p.text))||body(visibleText,false,null,true));
+   const sticker=!reference&&stickerReply(p.displayText,p.text,p.attachments.length>0);
+   if(sticker)paintSticker(row,sticker);
+   else if(visibleText)wash.append((!reference&&sentNotes(visibleText,p.text))||body(visibleText,false,null,true));
    if(voice)markVoice(row,wash,p.at);
    const images=make('div','conversation-shown-files'),files=make('div','conversation-files'),urls=[];
    images.dataset.role='user';
