@@ -3562,6 +3562,13 @@ _VERIFIED_LAUNCHES = _VersionedDisplayCache(512)
 def _card_session_env(name, session, key, candidate):
     if not candidate or not _valid(name):
         return ""
+    if key == "AGENTSTACK_PANE_LAUNCH_ID":
+        # Never reuse an earlier positive result for a replacement session.
+        target = session.get("session_id")
+        if not isinstance(target, str) or not re.fullmatch(r"\$[0-9]+", target):
+            return ""
+        value = _tmux(["show-environment", "-t", target, key]).rstrip("\n")
+        return candidate if value == f"{key}={candidate}" else ""
     observed = session.get("_display_environment", {})
     if key in observed:
         return candidate if observed[key] == f"{key}={candidate}" else ""
@@ -3595,11 +3602,44 @@ def _instance_pane_binding(row: dict, session: dict, mail_agent_id: int | None, 
     binding = _history_binding_fields(row, now=now, claude_index=claude_index,
                                       session_state=session, include_activity=row["running"],
                                       include_decode=include_decode and row["running"], cache_files=cache_files)
-    # A Codex launch marker identifies the pane even before a transcript is
-    # recorded. Other harnesses require their verified receipt for this pane.
     if codex or (binding.get("history_binding") == "bound" and binding.get("history_receipt_ts")):
         return binding
+    # Launch ownership allows live interaction only. Leave the history gate
+    # closed until the harness emits its own conversation receipt.
+    if (row["running"] and session.get("mail_disabled") in (None, "", "0")
+            and (binding.get("history_binding") == "unbound"
+                 or binding.get("history_binding_reason_code") == "receipt_predates_session")
+            and _pending_pane_matches(name, session, registration)):
+        return binding
     return None
+
+
+def _pending_pane_matches(name, session, registration):
+    if registration["program"] not in {"claude-code", "claude", "antigravity", "dsh", "hermes"} or not _valid(name):
+        return False
+    directory = Path(RUNTIME_DIR) / "child-agents"
+    try:
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            return False
+        info = (directory / f"{name}.json").lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+            return False
+    except OSError:
+        return False
+    state = _card_child_state(directory, name, registration)
+    launch = state.get("pane_launch")
+    if (state.get("schema_version") != 1 or state.get("program") != registration["program"]
+            or (state.get("retired_at") and not state.get("resume_in_progress_at"))
+            or state.get("binding_conflicted") or not isinstance(launch, dict)
+            or type(launch.get("schema_version")) is not int or launch["schema_version"] != 1
+            or launch.get("binding_conflicted") is not False or launch.get("agent_name") != name
+            or type(launch.get("agent_id")) is not int
+            or any(launch.get(k) != registration[k] for k in ("agent_id", "program", "project_key"))):
+        return False
+    marker = launch.get("launch_id")
+    return bool(isinstance(marker, str) and re.fullmatch(r"[a-f0-9]{32}", marker)
+                and _card_session_env(name, session, "AGENTSTACK_PANE_LAUNCH_ID", marker))
 
 
 def _codex_pane_launch_matches(name: str, session: dict, registration: dict) -> bool:
@@ -3801,7 +3841,11 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
             used = status.get("ctx_used")
             used = used if size is not None and type(used) is int and 0 <= used <= 100 else None
             levels = _live_effort_levels("antigravity", plan.get("model") or status.get("model_id"))
+            full = (row.get("running") and not reason and plan.get("standalone") is True
+                    and session.get("mail_disabled") != "1" and row.get("resume_mode") != "conversation_only"
+                    and _verified_full_access(state, row.get("history_session_id")))
             return {"cwd": agent_card.absolute_cwd(plan.get("cwd")),
+                    **({"access_mode": "full"} if full else {}),
                     "model_id": agent_card.native_model_id(status.get("model_id")) or plan.get("model"),
                     "effort": status.get("effort") or plan.get("effort"),
                     "efforts": levels,
@@ -4001,6 +4045,13 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
     if (permission_reason == _PERMISSION_SETTINGS_MISSING and computer is None and browser is None
             and row.get("running") is True and session.get("mail_disabled") != "1"):
         observed = _card_process_permissions(session, process_tree, program, kind)
+
+    if (state and row.get("running") and transcript and not parent and session.get("mail_disabled") != "1"
+            and row.get("resume_mode") != "conversation_only"
+            and (kind != "codex" or provenance.get("launch_origin") == "child")
+            and _verified_full_access(state, row.get("history_session_id"),
+                                      native=launch if kind in harness_runtime.HARNESSES else None)):
+        observed["access_mode"] = "full"
 
     if state.get("spawn_tools") and session.get("mail_disabled") != "1":
         launch = agent_card.launch_tool_permissions(state["spawn_tools"])
@@ -7861,8 +7912,11 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
     child_state = None
     legacy_generation = None
     resume_started = False
+    pane_marker = None
     try:
         registration, token, child_state = _claude_resume_material(session)
+        if _verified_full_access(child_state, sid, transcript=path):
+            inner += " --dangerously-skip-permissions"
         if launch_model:
             registration = {**registration, "model": launch_model[1]}
         legacy = child_state is not None and "_legacy_sha256" in child_state
@@ -7872,13 +7926,14 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
             # Authenticate an existing owned row before any migration writes.
             mail_was_retired = _register_claude_resume(session, registration, token, legacy=True)
             legacy_generation = secrets.token_hex(16)
+            pane_marker = legacy_generation
             child_state = module.begin_legacy_claude_migration(
                 pathlib.Path(RUNTIME_DIR), session, registration=registration, legacy=child_state,
                 generation=legacy_generation, retention_days=_legacy_claude_retention_days(),
             )
             resume_started = True
         elif child_state is not None:
-            module.begin_resume(
+            pane_marker = module.begin_resume(
                 pathlib.Path(RUNTIME_DIR), session, agent_id=registration["agent_id"],
                 project_key=registration["project_key"], program=registration["program"],
             )
@@ -7939,6 +7994,7 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
         return result
     resume_environment = {
         "AGENT_NAME": session, "AGENTSTACK_RESERVED_IDENTITY": "1", "CLAUDECODE": "1",
+        "AGENTSTACK_PANE_LAUNCH_ID": pane_marker or "",
         "AGENTSTACK_MAIL_DISABLED": "0", "AGENTSTACK_MAIL_DISABLED_REASON": "",
         "AGENTSTACK_HOME": os.environ.get("AGENTSTACK_HOME") or os.path.dirname(HERE),
         "AGENTSTACK_RUNTIME_DIR": RUNTIME_DIR, "AGENTSTACK_HOOKS_DIR": HOOKS_DIR,
@@ -8194,16 +8250,36 @@ def _child_sandbox_mode() -> str:
     ) or "off"
 
 
+def _verified_full_access(state, sid, *, transcript=None, native=None):
+    """Only validated retained state and the original conversation can restore the override."""
+    if not state or not state.get("full_access") or state.get("permission_adoption"):
+        return False
+    try:
+        verify = getattr(_child_resume_module(), "full_access_bound", None)
+        if not verify or not verify(Path(RUNTIME_DIR), state, sid, native=native):
+            return False
+        if transcript is None:
+            return True  # Caller has already checked the live or native binding.
+        binding = (_codex_history_binding if state["program"] in _CODEX_PROGRAMS
+                   else _claude_history_binding)(state["agent_name"])
+        return (binding.get("history_binding") == "bound" and binding.get("history_session_id") == sid
+                and os.path.samefile(binding["transcript_path"], transcript))
+    except (OSError, KeyError, ValueError, TypeError, _ResumeCapabilityError):
+        return False
+
+
 def _codex_child_launch_flags(extra_dirs: list[str] | None = None, *,
                               standalone: bool = False, child: bool = True,
-                              cwd: str | None = None) -> str:
+                              cwd: str | None = None, full_access: bool = False) -> str:
     """Sandbox, approval, network and writable roots for Codex resume.
 
     Parented starts use the common child sandbox setting and the configured child
     approval policy. Other starts retain the standalone sandbox behavior."""
     approval = os.environ.get("AGENTSTACK_CODEX_CHILD_APPROVAL", "").strip() or "never"
     network = os.environ.get("AGENTSTACK_CODEX_NETWORK", "").strip().lower() or "on"
-    if child and not standalone:
+    if child and standalone and full_access:
+        sandbox, approval = "danger-full-access", "never"
+    elif child and not standalone:
         sandbox = "workspace-write" if _child_sandbox_mode() == "on" else "danger-full-access"
     else:
         legacy_value = codex_models.read_launcher_setting(
@@ -9389,7 +9465,9 @@ def _native_prepare_options(launcher, state, document, tools, *, child_sandbox, 
         check = getattr(launcher, 'check_ego_resume', None)
         if not options or check is None:
             raise ValueError('Update the installed hooks to resume a WSL2 ego lite launch.')
-        check({**document, 'parent_agent': state.get('parent_agent')}, tools, **options)
+        full = _verified_full_access(state, document.get('resume_session_id'), native=document)
+        check({**document, 'parent_agent': state.get('parent_agent')}, tools, **options,
+              **({'full_access': True} if full else {}))
     return options
 
 
@@ -9414,8 +9492,9 @@ def _do_resume_native(session, program, *, open_terminal=None, replace_husk=Fals
                 launcher, state, document, tools, child_sandbox=child_sandbox, ego_resume=ego_resume)
         except (OSError, ValueError) as exc:
             raise _ResumeCapabilityError('config_unrestorable', str(exc)) from None
-        module.begin_resume(Path(RUNTIME_DIR), session, agent_id=registration['agent_id'],
-                            project_key=registration['project_key'], program=program)
+        pane_marker = module.begin_resume(
+            Path(RUNTIME_DIR), session, agent_id=registration['agent_id'],
+            project_key=registration['project_key'], program=program)
         started = True
         launcher.prepare_resume(Path(RUNTIME_DIR), session, **prepare_options)
         # Reuse existing-owner authentication; never create a replacement identity.
@@ -9431,6 +9510,7 @@ def _do_resume_native(session, program, *, open_terminal=None, replace_husk=Fals
             'AGENTSTACK_MAIL_ENV': MAIL_ENV_PATH, 'AGENTSTACK_MAIL_HTTP_BEARER_MODE': MAIL_HTTP_BEARER_MODE,
             'AGENT_NAME': session, 'AGENTSTACK_RESERVED_IDENTITY': '1',
             'AGENTSTACK_CHILD_SANDBOX': child_sandbox,
+            'AGENTSTACK_PANE_LAUNCH_ID': pane_marker or '',
         }
         if agent_card.parent_name(state.get('parent_agent'), session):
             environment['PARENT_AGENT'] = state['parent_agent']
@@ -9589,6 +9669,7 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
             raise _ResumeCapabilityError("identity_mismatch", _PERMISSION_HISTORY_UNVERIFIED)
         plan = state["gemini_launch"]
         standalone = plan.get("standalone") is True
+        full = standalone and _verified_full_access(state, sid)
         tools = _child_tools_module()
         spec = None
         if _is_wsl() and tools.ego_on_wsl():
@@ -9597,7 +9678,7 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
             spec = changed["selection"] if changed else interactive["_tool_selection"](plan)
             if spec["tools"].get("browser_mode") == "ego":
                 install_home = str(Path(HOOKS_DIR).parent) if standalone else None
-                sandbox = _ego_launch_sandboxes(standalone=standalone, install_home=install_home)["antigravity"]
+                sandbox = _ego_launch_sandboxes(standalone=standalone, install_home=install_home, full_access=full)["antigravity"]
                 try:
                     tools.check_ego_launch(spec, provider="antigravity", sandbox=sandbox,
                                            standalone=standalone, managed_resume=True)
@@ -9605,8 +9686,8 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
                     raise _ResumeCapabilityError("config_unrestorable", str(exc)) from None
         owner_id = registration["agent_id"]
         project = registration["project_key"]
-        module.begin_resume(runtime, session, agent_id=owner_id, project_key=project,
-                            program="antigravity")
+        pane_marker = module.begin_resume(
+            runtime, session, agent_id=owner_id, project_key=project, program="antigravity")
         started = True
         auth = _mcp_call("register_agent", {
             "existing_agent_id": owner_id, "project_key": project, "name": session,
@@ -9642,8 +9723,11 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
             environment["AGENTSTACK_GEMINI_STANDALONE_SANDBOX"] = codex_models.read_launcher_setting(
                 "AGENTSTACK_GEMINI_STANDALONE_SANDBOX", install_home=install_home
             )
+            if full:
+                environment.update(AGENTSTACK_CHILD_SANDBOX="off", AGENTSTACK_GEMINI_STANDALONE_SANDBOX="off")
         else:
             environment["AGENTSTACK_CHILD_SANDBOX"] = _child_sandbox_mode()
+        environment["AGENTSTACK_PANE_LAUNCH_ID"] = pane_marker or ""
         generation = module.tools_change_generation()
         if generation:
             environment["AGENTSTACK_TOOLS_CHANGE_GENERATION"] = generation
@@ -10171,7 +10255,8 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
                 named = (child_state["named_codex_home"], child_state["named_codex_id"], account.command)
                 codex_bin, codex_cmd = "", shlex.quote(named[2])
             launch_flags = _codex_child_launch_flags(
-                [child_home], standalone=codex_standalone, cwd=cwd
+                [child_home], standalone=codex_standalone, cwd=cwd,
+                full_access=not adopting and _verified_full_access(child_state, sid, transcript=path)
             )
             selection = _resume_child_tools()
             read_record = getattr(selection, "read_codex_record", None)
@@ -15393,7 +15478,10 @@ def _check_managed_personal_browser(browser, *, match_preferences=True):
     return status
 
 
-def _ego_launch_sandboxes(*, standalone, dsh_approval_mode=None, install_home=None):
+def _ego_launch_sandboxes(*, standalone, dsh_approval_mode=None, install_home=None, full_access=False):
+    if standalone and full_access:
+        return {"claude-code": "off", "codex": "danger-full-access", "antigravity": "off",
+                "dsh": "danger-full-access", "hermes": "local"}
     child_sandbox = (codex_models.read_launcher_setting("AGENTSTACK_CHILD_SANDBOX", install_home=install_home) or "off"
                      if install_home else _child_sandbox_mode())
     configured_approval = codex_models.read_launcher_setting(
@@ -16385,7 +16473,7 @@ def _spawn_fields(payload: dict) -> set[str]:
         "worktree_base", "name", "dir", "provider", "model", "effort",
         "claude_chrome", "claude_chrome_device", "async", "dry_run", "headless", "emoji",
         "base", "tools", "harness", "helper_model", "url_index", "url_key", "web_search",
-        "require_spawn_root", "dsh_approval_mode", "hermes_permission",
+        "require_spawn_root", "dsh_approval_mode", "hermes_permission", "access_mode",
     }
     if isinstance(payload.get("switch"), _Switch):  # Only do_switch can make one; a request from outside cannot.
         allowed.add("switch")
@@ -16447,6 +16535,12 @@ def _speed_error(code: str) -> dict:
 
 def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
     """Validate the provider-independent NEW AGENT fields of a payload."""
+    if "access_mode" in payload and (
+            payload["access_mode"] != "full" or payload.get("standalone") is not True
+            or payload.get("parent") is not None
+            or {"parent_registration_id", "switch", "hermes_permission", "dsh_approval_mode"} & payload.keys()):
+        return None, {"ok": False, "error": "Full access requires a new standalone launch without other approval settings",
+                      "error_code": "invalid_access_mode"}
     allowed = _spawn_fields(payload)
     unknown = sorted(set(payload) - allowed)
     if unknown:
@@ -16487,6 +16581,7 @@ def _spawn_request(payload: dict) -> tuple[dict | None, dict | None]:
         "mail_create_only": create_only,
         "dry_run": payload.get("dry_run", False),
         "standalone": standalone,
+        "full_access": payload.get("access_mode") == "full",
         "parent": "" if standalone else parent.strip(),
         "task": (payload.get("task") or "").strip(),
         "role": (payload.get("role") or "").strip()[:40],
@@ -16879,7 +16974,7 @@ def _spawn_tools_args(payload: dict, provider: str, chrome: bool,
                    "agy": "antigravity"}.get(provider, provider)
             sandbox = _ego_launch_sandboxes(
                 standalone=standalone, dsh_approval_mode=payload.get("dsh_approval_mode"),
-                install_home=install_home).get(key)
+                install_home=install_home, full_access=payload.get("access_mode") == "full").get(key)
             reason = tools_module.ego_harness_reason(provider, legacy_new_spawn=True,
                                                      sandbox=sandbox, standalone=standalone)
             if reason:
@@ -17099,6 +17194,11 @@ def do_spawn(payload: dict, *, model_only: bool = False) -> dict:
                         return {"ok": False, "error": "Named Codex account delegation is not yet supported"}
                 except (OSError, ValueError):
                     return {"ok": False, "error": "Parent account could not be verified"}
+    if _request.get("full_access", False):
+        if harness == "dsh":
+            dsh_approval_mode = "danger-full-access"
+        elif harness == "hermes":
+            hermes_permission = "danger-full-access"
     if is_native and connection.get('workspace_restricted'):
         directory = _request.get('work_dir') or _request['dir']
         if not _spawn_workspace_allowed(provider, directory):
@@ -17346,6 +17446,8 @@ def _spawn_argv(request: dict, spec: SpawnLaunchSpec,
     args = [spec.script, "--pre-registered", child_name, "--child-token-file", token_file]
     if request["standalone"]:
         args.append("--standalone")
+        if request.get("full_access"):
+            args.append("--full-access")
     if task_file is not None:
         args.extend(([] if request["standalone"] else ["--embed-task"]) + ["--task-file", task_file])
     args.extend(spec.provider_args)
@@ -22219,6 +22321,9 @@ class Handler(BaseHTTPRequestHandler):
                 status, result = 500, {"ok": False, "error": "browser_prefs_write_failed"}
             self._send(status, json.dumps(result).encode(),
                        "application/json; charset=utf-8")
+            return
+        if path in ("/api/switch", "/api/jump") and "access_mode" in body:
+            self._send(400, b'{"ok":false,"error":"access_mode requires New agent"}', "application/json")
             return
         if path == "/api/switch":
             result = do_switch(body)
