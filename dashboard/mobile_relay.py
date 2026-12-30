@@ -587,7 +587,7 @@ class Upstream:
             timer.start()
             types=(mime,) if isinstance(mime,str) else mime
             headers={'Host':f'127.0.0.1:{self.port}','Accept':', '.join(types),'Connection':'close'}
-            if path.partition('?')[0] in ('/api/worktrees','/api/worktrees/detail','/api/worktrees/title'):
+            if path.partition('?')[0] in ('/api/worktrees','/api/worktrees/detail','/api/worktrees/title','/api/worktrees/history','/api/worktrees/peers','/api/worktrees/peers/revision','/api/worktrees/revision','/api/worktrees/inventory'):
                 headers['X-Orrery-Worktrees']='1'
             # Keep the signed path and response schema. Older dashboards
             # ignore this hint and return the ordinary roster.
@@ -1059,16 +1059,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403,{'ok':False,'error':'request_denied'})
             return
         parts=urlsplit(self.path)
-        if parts.path in ('/view/worktrees','/view/worktrees/detail'):
+        if parts.path in ('/view/worktrees','/view/worktrees/detail','/view/worktrees/history','/view/worktrees/peers','/view/worktrees/peers/revision','/view/worktrees/revision','/view/worktrees/inventory'):
             config=self.server.mobile_config
             if not config.history_enabled:
                 self._send(403,{});return
-            if not re.fullmatch(r'/view/worktrees(?:/detail\?id=[0-9a-f]{32})?',self.path):
+            history=self.path=='/view/worktrees/peers' or re.fullmatch(
+                r'/view/worktrees/(?:history|peers)\?repo=[0-9a-f]{32}(?:&(?:before|page|entry)=[0-9a-f]{32})?',self.path)
+            if not history and not re.fullmatch(r'/view/worktrees(?:/inventory|/revision|/peers/revision|/detail\?id=[0-9a-f]{32})?',self.path):
                 self._send(400,{});return
             try:
+                if history:
+                    code,data=Upstream(config.upstream_port)._read('/api'+self.path[5:],'application/json',
+                        512*1024,timeout=6,statuses=(200,400,403,404,409,503),include_status=True)
+                    self._send(code,data if code==200 else {});return
                 data=Upstream(config.upstream_port)._read('/api'+self.path[5:],'application/json',
                                                         MAX_UPSTREAM_BYTES,timeout=6)
-                if self.path=='/view/worktrees':
+                if self.path in ('/view/worktrees','/view/worktrees/inventory'):
                     data=json.loads(data)
                     data['can_edit']=bool(data.get('can_edit') and self.server.mobile_can_send())
             except (OSError,ValueError):
@@ -1949,8 +1955,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             self._send(200, mobile_history.encode(self.server.mobile_history.image_region(name, payload)))
-        except LookupError:
-            self._send(410, {'ok': False, 'error': 'reference_expired'})
+        except mobile_history.ReferenceExpired as exc:
+            self._send(exc.status, {'ok': False, 'error': 'reference_expired', 'code': 'reference_expired'})
         except mobile_history.HistoryUnavailable as exc:
             code = exc.code
             status = (503 if code in {'history_slow', 'history_unavailable'}
@@ -2491,6 +2497,7 @@ def make_server(config:Config, *, store=None, mail_store=None, input_client=None
     if server.mobile_history and server.mobile_stickers:
         server.mobile_history.sticker_file=lambda key:server.mobile_stickers('file',key=key).get('file')
         server.mobile_history.sticker_sender=lambda key:server.mobile_stickers('expand',key=key)
+        server.mobile_history.sticker_image_check=lambda key:server.mobile_stickers('image-check',key=key)
         server.mobile_history.sticker_proof=upstream.sticker_bridge.header
     push_root=Path(os.environ.get('AGENTSTACK_HOME') or Path.home()/'.agentstack')/'runtime/mobile-push'
     server.mobile_push=push_service if push_service is not None else mobile_push.PushService(
