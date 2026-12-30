@@ -228,6 +228,7 @@ let gWin='1',gWinLabel='1d',graphStateAt=0,clock=0;
 Date.now=()=>++clock;
 let gedges=[],gspawn=[],netSignalLost=false,netSuspended=false,netRenderKey='';
 let fitPending=false,viewUserAdjusted=false,drag=false,pan=false,simHot=0;
+const SIM=0,SIM_SHOW=false,SIM_MIN=.1,netWork=null;
 let lastLocalGraphNodes,lastPeerSnap,crew,legend,peerControls,panelUpdates=0;
 const LWMUL=1;
 const netTicker={settled:false,running:false,stage:'',
