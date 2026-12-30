@@ -17,6 +17,8 @@
 .voice-note,.voice-mode {font-size:12px;color:var(--ink-dim)}
 .voice-dock .voice-answer {font-size:14px;font-weight:600;color:var(--voice-accent)}
 .voice-mode {font-variant-numeric:tabular-nums;white-space:nowrap}
+.voice-sounds {display:flex;align-items:center;gap:5px;color:var(--amber)}
+.mobile .voice-sounds+.voice-lang,.mobile .voice-dock [title="Call"] {color:var(--amber);background:color-mix(in srgb,var(--amber) 16%,transparent)}
 .voice-dock:is([data-state="Paused"],[data-state="Ended"]) {--voice-accent:var(--ink-dim)}
 .voice-dock[data-state="Ended"] .voice-status {color:var(--ink)}
 .voice-dock[data-state="Ended"] .voice-summary {flex:1 1 0}
@@ -26,14 +28,13 @@
 .voice-face .badge {display:none}
 .voice-dock:is([data-state="Paused"],[data-state="Ended"]) .voice-face .face {opacity:.55}
 .voice-face>svg {position:absolute;z-index:1;right:-1px;bottom:-1px;width:18px;height:18px;padding:4px;box-sizing:border-box;border-radius:50%;fill:var(--bg);background:var(--voice-accent);box-shadow:0 0 0 2px var(--bg)}
-/* No portrait here: only the button that stops a reply, or goes on after a long pause. */
-.voice-face:empty {display:none}
-.voice-face>svg:only-child {position:static;width:34px;height:34px;padding:9px}
 .voice-face+.voice-summary {flex:1 0 auto;padding-inline-end:0}
 .voice-face~.voice-meter {flex:0 1 auto;margin-inline-start:4px;min-width:0;overflow:hidden}
 .voice-mic {gap:5px}
 .voice-mic[hidden] {display:none}
 .mobile .voice-button.voice-end {color:var(--alert);background:color-mix(in srgb,var(--alert) 16%,transparent)}
+
+.voice-sounds svg {display:block;width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round}
 .voice-caption {padding:5px var(--voice-inset);overflow-wrap:anywhere;max-height:4.35em;overflow:auto}
 .voice-meter {gap:3px;color:var(--voice-accent);margin-inline-end:var(--voice-inset)}
 .voice-meter i {width:3px;border-radius:3px;background:currentColor}

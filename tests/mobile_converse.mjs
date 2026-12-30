@@ -8,9 +8,9 @@ const source=name=>readFileSync(new URL('../dashboard/mobile/'+name,import.meta.
 const voice=source('reader_voice.js'),conversation=source('conversation.js');
 const START=Date.parse('2030-01-01T10:00:00Z');
 
-export function phone({page=40,poll=5000,steps=false,marks=false,provider='',agent:userAgent='',sinks=''}={}){
+export function phone({page=40,poll=5000,steps=false,scientists,voices,name='Atlas',remote=false,demo=false,marks=false,language,provider='',agent:userAgent='',sinks=''}={}){
  let now=START,serial=0;
- const timers=new Map(),log=[],heard=[],started=[],sent=[],record=[],commands=[];
+ const timers=new Map(),log=[],heard=[],started=[],spoke=[],sent=[],record=[],commands=[];
  const setTimeout=(f,ms=0)=>{timers.set(++serial,{at:now+Math.max(0,ms),f});return serial};
  const clearTimeout=id=>timers.delete(id);
  const settle=async()=>{for(let i=0;i<25;i++)await null};
@@ -94,11 +94,11 @@ export function phone({page=40,poll=5000,steps=false,marks=false,provider='',age
   send(data){
    if(typeof data!=='string'||!online)return;
    if(data.startsWith('diag:'))log.push([Math.round((now-START)/1000),data.slice(5)]);
-   else if(data==='tts:on')event({tts:'ready',...marks&&{marks}});
+   else if(data==='tts:on')event({tts:'ready',...scientists&&{scientists},...marks&&{marks}});
    else if(/^(language|mark):/.test(data))commands.push(data);
    else if(['playback','barge_in','playback_end'].includes(data)){generation++;clips=[]}
    else if(data.startsWith('tts:say:')){
-    text=data.split(':').slice(3).join(':');started.push(text);
+    text=data.split(':').slice(3).join(':');started.push(text);spoke.push(data.split(':')[2]);
     clips=text.match(/[^.]+\.?/g).map(x=>x.trim()).filter(Boolean);clip();
    }else if(data==='tts:next'){if(!clips.length)heard.push(text);clip()}
   }
@@ -117,7 +117,7 @@ export function phone({page=40,poll=5000,steps=false,marks=false,provider='',age
  const listeners={},on=(name,f)=>(listeners[name]??=[]).push(f);
  const dispatchEvent=event=>{for(const f of listeners[event.type]||[])f(event);return !event.defaultPrevented};
  const fire=name=>dispatchEvent(new Event(name));
- const saved=new Map();
+ const saved=new Map(language?[['orrery.mobile.voice-language',language]]:[]);
  const page_={localStorage:{getItem:key=>saved.get(key)??null,setItem:(key,value)=>saved.set(key,value)},
   Event,document:{hidden:false,createElement:()=>new Element(),addEventListener:on,dispatchEvent},
   navigator:{userAgent,vibrate(){buzzes++},mediaDevices:{getUserMedia:async()=>open(),addEventListener:on,
@@ -125,7 +125,8 @@ export function phone({page=40,poll=5000,steps=false,marks=false,provider='',age
    removeEventListener(name,f){listeners[name]=listeners[name]?.filter(x=>x!==f)}},
    wakeLock:{request:async()=>{locks++;return {release:async()=>{locks--}}}},languages:['ja']},location:{host:'reader',protocol:'https:'},
   isSecureContext:true,addEventListener:on,crypto:globalThis.crypto,setTimeout,clearTimeout,Date:Clock,WebSocket,
-  ArrayBuffer,DataView,Uint8Array,console,
+  ArrayBuffer,DataView,Uint8Array,console,OrreryDemo:{on:!!demo,mask:text=>demo&&text===demo?'hidden':text},
+  fetch:async path=>{assert.equal(path,'/view/voice/voices');if(!voices)throw Error('offline');return {ok:true,json:async()=>voices}},
   AudioContext:class{
    get state(){return blocked||this.silent&&sinks==='stuck'?'suspended':'running'}audioWorklet={addModule:async()=>{}};constructor(options){this.silent=options?.sinkId?.type==='none';if(this.silent){if(sinks==='refused')throw Error('refused');silent++;return}context=this;order.push('output');openOutput()}
    get currentTime(){return (now-START)/1000+(this.silent?500:0)}get outputLatency(){return .1}
@@ -151,7 +152,7 @@ export function phone({page=40,poll=5000,steps=false,marks=false,provider='',age
  page_.window=page_;vm.createContext(page_);vm.runInContext(voice,page_);
  let play=null,recipient='here',visits=0,ready=true;
  const ui=page_.OrreryReaderVoice.create({
-  target:()=>page_.document.hidden||!recipient?'':recipient+visits,identity:()=>recipient,ready:()=>ready,asking:()=>asking,recipient:()=>'Atlas',draft:()=>true,working:()=>working,canSteer:()=>steer,
+  speaker:()=>({name,remote}),target:()=>page_.document.hidden||!recipient?'':recipient+visits,identity:()=>recipient,ready:()=>ready,asking:()=>asking,recipient:()=>'Atlas',draft:()=>true,working:()=>working,canSteer:()=>steer,
   historyAt:()=>historyAt,reply:(item,late)=>reader.voiceReply(item,late),
   playback:factory=>{play=factory},
   send:async(body,current,wire,steered)=>submit(body,wire,steered)});
@@ -184,7 +185,7 @@ export function phone({page=40,poll=5000,steps=false,marks=false,provider='',age
  };
  return {
   mic,tones,look(){ui.check()},leave(){ui.close('Recipient changed','reader')},get buzzes(){return buzzes},set asking(v){asking=v},set devices(v){devices=v},set denied(v){denied=v},set muted(v){muted=v},get opened(){return opened},
-  pass,agent,log,order,volumes,heard,started,sent,record,sound,write,commands,
+  pass,agent,log,order,volumes,heard,started,spoke,sent,record,sound,write,commands,
   startReading(){
    page_.readerPlayback=new AbortController();
    vm.runInContext(conversation.slice(conversation.indexOf('const playbackHost='),conversation.indexOf('function stopReading(')),page_);
@@ -204,9 +205,9 @@ export function phone({page=40,poll=5000,steps=false,marks=false,provider='',age
   show(){page_.document.hidden=false;visits++;fire('visibilitychange')},set steer(v){steer=v},set page(v){page=v},set older(v){older=v},
   async open(){click('Call');await pass(1000)},
   // Talk for a moment. The gateway answers with the words, or with nothing for noise.
-  async talk(words,ms=1000,recognition=500){
+  async talk(words,ms=1000,recognition=500,note={}){
    await sound(ms);await sound(1000+recognition,0);
-   if(words){listen(JSON.stringify({generation:capture.generation,text:words}));await pass(10)}
+   if(words){listen(JSON.stringify({generation:capture.generation,text:words,...note}));await pass(10)}
   },
   // Sound over a playing reply. The worklet reports it, then confirms speech or an echo.
   async over(confirmed=true){
@@ -393,7 +394,7 @@ const cases={
    assert.deepEqual([p.heard,p.started,p.opened],[all,all,1],after.join());
   }
  },
- // One press starts a call. Its row shows the connected time, and the square and End call do one thing each.
+ // One press starts a call. Its row shows the connected time, and the face and End call do one thing each.
  async call_row(){
   const p=phone(),shows=text=>assert.ok(p.screen.includes(text),text+' '+JSON.stringify(p.screen));
   p.click('Call');p.click('End call');assert.ok(p.active);          // A double press.
@@ -451,13 +452,36 @@ const cases={
   const p=phone({agent:android,sinks:'work'});await p.open();p.hide();p.blocked=true;await p.pass(1000);p.show();await p.pass(8000);
   assert.deepEqual([p.silent,p.microphones],[0,0]);p.blocked=false;p.click('Continue call');await p.pass(8000);assert.deepEqual([p.silent,p.microphones],[1,1]);
  },
- // Speech that the gateway could not make out: told on the screen, nothing sent.
- async unclear(){
-  const p=phone();await p.open();p.agent.plan([[2400,'say','It is done.']]);
-  await p.talk('one');await p.pass(30000);assert.deepEqual(p.heard,['It is done.']);
-  await p.talk('',1500,500);p.tell({text:'',unheard:true});
-  assert.ok(p.screen.includes('Could not make that out. Please repeat.'));assert.equal(p.sent.length,1);
-  assert.ok(p.log.some(x=>x[1]==='speech_unclear'));
+ // Speech in another language than the chosen one: shown once until the next
+ // words, never spoken, never switched by itself.
+ async language(){
+  const shown='日本語に聞こえます';
+  const p=phone({language:'en',scientists:['Planck'],name:'VastPlanck'});await p.open();p.commands.length=0;
+  p.agent.plan([[2400,'say','It is done.'],[3000,'say','One more.']]);p.agent.plan([[2400,'say','Again.']]);p.agent.plan([[2400,'say','Third.']]);
+  await p.talk('one',1500,500,{sounds:'ja'});
+  assert.ok(p.screen.includes(shown)&&p.screen.includes('JA'));
+  await p.pass(40000);
+  assert.deepEqual(p.heard,['It is done.','One more.']);assert.deepEqual(p.spoke,['Preston+Planck','Preston+Planck']);
+  assert.ok(p.screen.includes(shown));assert.deepEqual(p.commands,[]);
+  // The next words take it away, and it does not come back in this conversation.
+  await p.talk('two',1500,500,{sounds:'ja'});assert.ok(!p.screen.includes(shown));await p.pass(40000);
+  assert.deepEqual(p.heard.slice(2),['Again.']);
+
+  // One tap switches the language.
+  const q=phone({language:'en'});await q.open();q.commands.length=0;q.agent.plan([[2400,'say','It is done.']]);
+  await q.talk('one',1500,500,{sounds:'ja'});q.click('Japanese');
+  assert.deepEqual(q.commands,['language:ja']);assert.ok(!q.screen.includes(shown));
+  await q.pass(30000);assert.deepEqual(q.heard,['It is done.']);
+
+  // The chosen language, and dropped speech.
+  const r=phone({language:'ja'});await r.open();r.agent.plan([[2400,'say','It is done.']]);
+  await r.talk('one',1500,500,{sounds:'ja'});assert.ok(!r.screen.includes(shown));await r.pass(30000);
+  assert.deepEqual(r.heard,['It is done.']);
+  await r.talk('',1500,500);r.tell({text:'',unheard:true});
+  assert.ok(r.screen.includes('Could not make that out. Please repeat.'));assert.equal(r.sent.length,1);
+  assert.ok(r.log.some(x=>x[1]==='speech_unclear'));
+  const e=phone({language:'ja'});await e.open();e.agent.plan([[2400,'say','It is done.']]);
+  await e.talk('one',1500,500,{sounds:'en'});assert.ok(e.screen.includes('Sounds like English')&&e.screen.includes('EN'));
  },
  // A cockpit that follows marks says how long it needs for the words.
  async hearing(){
@@ -756,6 +780,33 @@ const cases={
   p.show();await p.pass(30000);assert.deepEqual(p.heard,[]);assert.equal(p.microphones,0);
   p.blocked=false;p.click('Continue call');await p.pass(40000);
   assert.deepEqual(p.heard,['Checking now.','It is done.'],JSON.stringify(p.log));
+ },
+ // The voice that the cockpit would use for the same agent.
+ async voices(){
+  const scientists=['Planck','Curie','Darwin','Hooke'],own=[['MistyPlanck','Curie'],['ProOpus','Darwin'],['DeftHooke','Euler']];
+  for(const [options,voice] of [
+   [{name:'MistyPlanck',scientists},'Preston+Planck'],[{name:'BoldDarwin',scientists},'Preston+Darwin'],
+   [{name:'BriskCurie',scientists},'Preston+Curie'],[{name:'ProOpus',scientists},'Preston'],
+   [{name:'MistyPlanck'},'Preston'],[{name:'MistyPlanck',scientists:[]},'Preston'],     // An older cockpit; no voices there.
+   [{name:'MistyPlanck',scientists:['Curie']},'Preston'],
+   [{name:'MistyPlanck',scientists,voices:{off:false,own}},'Preston+Curie'],[{name:'ProOpus',scientists,voices:{off:false,own}},'Preston+Darwin'],
+   [{name:'DeftHooke',scientists,voices:{off:false,own}},'Preston'],                    // Chosen, but not installed.
+   [{name:'MistyPlanck',scientists,voices:{off:true,own}},'Preston'],
+   [{name:'MistyPlanck@studio',scientists,voices:{off:false,own}},'Preston+Planck'],
+   [{name:'MistyPlanck',remote:true,scientists,voices:{off:false,own}},'Preston+Planck'],
+   [{name:'MistyPlanck',scientists,demo:'MistyPlanck'},'Preston'],
+   [{name:'MistyPlanck',scientists,demo:'MistyPlanck',voices:{own}},'Preston+Curie'],
+   [{name:'MistyPlanck',scientists,demo:'MistyPlanck',voices:{own},remote:true},'Preston'],
+   [{name:'MistyPlanck',scientists,demo:'MistyPlanck',voices:{own,off:true}},'Preston'],
+  ]){
+   // A hidden name cannot choose a voice automatically. A person still can.
+   for(const demo of options.demo?[options.demo]:[false,true]){
+    const p=phone({...options,demo});await p.open();p.agent.plan([[2400,'say','It is done.']]);
+    await p.talk('How is it?');await p.pass(20000);
+    assert.deepEqual(p.spoke,[voice],JSON.stringify({...options,demo}));
+    if(options.demo)assert.ok(!p.screen.includes(options.name));
+   }
+  }
  },
  // Never continue with another agent, reopen an unused session, or resume Dictation.
  async stays_closed(){

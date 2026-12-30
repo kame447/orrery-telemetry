@@ -42,9 +42,7 @@ def _build_pdf(objects: list[bytes], root_obj: int = 1, encrypt_obj: int | None 
 def make_text_pdf(page_count: int = 3, *, title_prefix: str = 'Synthetic PDF page',
                   extra_page_annots: list[bytes] | None = None,
                   extra_page_drawing: str = '',
-                  open_action: bytes | None = None,
-                  page_sizes: tuple[tuple[int, int], ...] = ((595, 842),)) -> bytes:
-    # page_sizes: one for each page; the last one is for all pages after it.
+                  open_action: bytes | None = None, landscape=()) -> bytes:
     # obj 1: Catalog, obj 2: Pages, obj 3: Font
     # pages start at obj 4 (pair: page, content)
     objs: list[bytes] = []
@@ -80,9 +78,9 @@ def make_text_pdf(page_count: int = 3, *, title_prefix: str = 'Synthetic PDF pag
             + (extra_page_drawing if i == 0 else '')
         ).encode('latin-1')
         annots = f' /Annots [{" ".join(annot_refs)}]' if (i == 0 and annot_refs) else ''
-        width, height = page_sizes[min(i, len(page_sizes) - 1)]
+        size = '960 540' if i + 1 in landscape else '595 842'
         objs.append(
-            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] '
+            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {size}] '
             f'/Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R{annots} >>'.encode('ascii')
         )
         objs.append(f'<< /Length {len(stream)} >>\nstream\n'.encode('ascii') + stream + b'\nendstream')
@@ -975,10 +973,104 @@ def test_pdf_left_open_while_the_phone_turns_is_drawn_again(pdf_browser, first):
             page.evaluate("document.querySelector('.pdf-page[data-page=\"12\"]').scrollIntoView()")
             wait_until(page, "document.querySelector('.pdf-page[data-page=\"12\"] canvas')?.width > 0")
             page.set_viewport_size({'width': second[0], 'height': second[1]})
-            wait_until(page, f"document.querySelector('.pdf-page').offsetWidth {'>' if second == LANDSCAPE else '<'} 390")
+            page.wait_for_timeout(300)
             page.evaluate("document.querySelector('.pdf-page[data-page=\"1\"]').scrollIntoView()")
             wait_until_page_1_is_drawn_for(page, second)
             assert_link_on_drawn_box(page)
+            assert not errors, errors
+            assert not csp_errors, csp_errors
+        finally:
+            ctx.close()
+
+
+@pytest.mark.parametrize('start, zoom, scroll, pages, number, down', [
+    (PORTRAIT, 1, '', 12, 6, 0.7),
+    (LANDSCAPE, 1, '', 12, 6, 0.3),
+    (LANDSCAPE, 2, '', 12, 6, 0.3),
+    (PORTRAIT, 2, 'turn', 12, 6, 0.3),
+    (LANDSCAPE, 1, 'late page', 12, 8, 0.6),
+    (LANDSCAPE, 1, '', 12, 12, 0.6),
+    (LANDSCAPE, 1, '', 5, 5, 0.2),
+], ids=['portrait', 'landscape', 'zoomed', 'scroll-during-turn', 'scroll-before-late-page', 'near-end', 'mixed-sizes'])
+def test_pdf_keeps_reading_position_on_rotation(pdf_browser, start, zoom, scroll, pages, number, down):
+    landscape = range(2, 6) if pages == 5 else [7] if scroll == 'late page' else []
+    state = _make_state(make_text_pdf(pages, landscape=landscape), label='turn.pdf')
+    with serve_pdf_reader(state) as url:
+        ctx, page, errors, csp_errors = _new_page(
+            pdf_browser, url, width=start[0], height=start[1], user_agent=ANDROID_UA)
+        try:
+            page.evaluate('OrreryMobileTerminal.open("SampleAgent")')
+            wait_until(page, "!!document.querySelector('.conversation-chip')")
+            page.click('.conversation-chip')
+            wait_until(page, "!!document.querySelector('.pdf-page canvas')")
+            if zoom == 2:
+                for _ in range(3):
+                    page.get_by_label('Zoom in', exact=True).click()
+            sheet = page.locator(f'.pdf-page[data-page="{number}"]')
+            sheet.evaluate("""(el, [x, y]) => {
+              const view = el.closest('.pdf-viewer-scroll');
+              const box = el.getBoundingClientRect(), frame = view.getBoundingClientRect();
+              view.scrollBy(box.left - frame.left + x * box.width, box.top - frame.top + y * box.height);
+            }""", [0.25 if zoom > 1 else 0, down])
+            # Near a page break the toolbar already counts the next page.
+            shown = number + 1 if down == 0.7 else number
+            sheet.locator('canvas').wait_for()
+            wait_until(page, f"document.querySelector('.pdf-viewer-page-info').textContent === '{shown} / {pages}'")
+
+            def position():
+                return sheet.evaluate("""el => {
+                  const frame = el.closest('.pdf-viewer-scroll').getBoundingClientRect();
+                  const box = el.getBoundingClientRect();
+                  return [Math.max(0, (frame.left - box.left) / box.width), (frame.top - box.top) / box.height];
+                }""")
+
+            def turn(size):
+                page.set_viewport_size({'width': size[0], 'height': size[1]})
+                wait_until(page, f"document.querySelector('.pdf-page').offsetWidth / {zoom} "
+                                 f"{'>' if size[0] == LANDSCAPE[0] else '<'} 390")
+                page.evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+
+            expected = position()
+            if scroll == 'turn':
+                # The last scroll can arrive before ResizeObserver sees the new width.
+                box = sheet.bounding_box()
+                expected[0] += 40 / box['width']
+                expected[1] += 60 / box['height']
+                page.evaluate("""addEventListener('resize', () =>
+                    document.querySelector('.pdf-viewer-scroll').scrollBy(40, 60), {once: true})""")
+            elif scroll == 'late page':
+                # Scroll right after the turn. The viewer records that scroll only when record() is called.
+                page.evaluate("""() => {
+                  const view = document.querySelector('.pdf-viewer-scroll');
+                  const frame = requestAnimationFrame, width = view.clientWidth;
+                  new ResizeObserver((_, observer) => {
+                    if (view.clientWidth === width) return;
+                    observer.disconnect();
+                    addEventListener('scroll', () => {
+                      window.requestAnimationFrame = run => (window.record = run, 1);
+                    }, {capture: true, once: true});
+                    view.addEventListener('scroll', () => { window.requestAnimationFrame = frame; }, {once: true});
+                    view.scrollBy(0, -100);
+                  }).observe(view);
+                }""")
+            turn(LANDSCAPE if start == PORTRAIT else PORTRAIT)
+            if scroll == 'late page':
+                expected[1] -= 100 / sheet.bounding_box()['height']
+                page.locator('.pdf-page[data-page="7"] canvas').wait_for()
+                page.evaluate('record()')
+            if number == pages:
+                if pages == 5:
+                    # Earlier pages get their actual heights as they come into view.
+                    page.locator('.pdf-page[data-page="2"] canvas').wait_for()
+                # The last paragraph cannot reach the top until the height settles on the return turn.
+                assert position()[1] < expected[1]
+                turn((LANDSCAPE[0], PORTRAIT[1]))
+                assert position()[1] < expected[1]
+                turn(LANDSCAPE)
+            assert position() == pytest.approx(expected, abs=0.004)
+            if zoom > 1:
+                assert sheet.evaluate("el => el.closest('.pdf-viewer-scroll').scrollWidth - el.offsetWidth") <= 40
+            assert page.locator('.pdf-viewer-page-info').text_content() == f'{number} / {pages}'
             assert not errors, errors
             assert not csp_errors, csp_errors
         finally:
@@ -1039,50 +1131,37 @@ def test_pdf_turned_while_a_page_is_being_drawn(pdf_browser):
             ctx.close()
 
 
-@pytest.mark.parametrize('zoom', [1, 2], ids=['fit-width', 'zoomed-in'])
-def test_pdf_keeps_its_place_when_the_phone_turns(pdf_browser, zoom):
-    state = _make_state(make_text_pdf(12), label='long.pdf')
-    into_page_6 = {'page': 6, 'down': 0.3, 'across': 0.25 if zoom > 1 else 0}
-    with serve_pdf_reader(state) as url:
-        ctx, page, errors, csp_errors = _new_page(pdf_browser, url, width=PORTRAIT[0], height=PORTRAIT[1])
-        try:
-            page.evaluate('OrreryMobileTerminal.open("SampleAgent")')
-            wait_until(page, "!!document.querySelector('.conversation-chip')")
-            page.click('.conversation-chip')
-            wait_until(page, "document.querySelector('.pdf-page[data-page=\"1\"] canvas')?.width > 0")
-            while float(page.evaluate("document.querySelector('.pdf-viewer').dataset.zoom")) < zoom:
-                page.click('.pdf-viewer-zoom button[aria-label="Zoom in"]')
-            page.evaluate("""({page, down, across}) => {
-              const view = document.querySelector('.pdf-viewer-scroll');
-              const sheet = document.querySelector(`.pdf-page[data-page="${page}"]`);
-              const from = view.getBoundingClientRect(), to = sheet.getBoundingClientRect();
-              view.scrollTop += to.top - from.top + down * to.height;
-              view.scrollLeft += to.left - from.left + across * to.width;
-            }""", into_page_6)
-            for size in (PORTRAIT, LANDSCAPE, PORTRAIT, LANDSCAPE):
-                page.set_viewport_size({'width': size[0], 'height': size[1]})
-                # The page in view is drawn for this width (a large drawing stays within the pixel limit).
-                wait_until(page, f"""(() => {{
-                  const sheet = document.querySelector('.pdf-page[data-page="6"]');
-                  const full = sheet.offsetWidth * devicePixelRatio;
-                  const width = Math.min(full, full * Math.sqrt(12e6 / (full * sheet.offsetHeight * devicePixelRatio)));
-                  return innerWidth === {size[0]} && sheet.offsetWidth > {size[0]} * 0.8 * {zoom}
-                    && sheet.offsetWidth < {size[0]} * {zoom} && Math.abs((sheet.querySelector('canvas')?.width || 0) - width) <= 4;
-                }})()""", timeout_ms=6000)
-                shown = page.evaluate("""() => {
-                  const view = document.querySelector('.pdf-viewer-scroll').getBoundingClientRect();
-                  const sheet = [...document.querySelectorAll('.pdf-page')].find(el => el.getBoundingClientRect().bottom > view.top);
-                  const box = sheet.getBoundingClientRect();
-                  return {page: Number(sheet.dataset.page), down: (view.top - box.top) / box.height,
-                          across: Math.max(0, (view.left - box.left) / box.width)};
-                }""")
-                assert shown == pytest.approx(into_page_6, abs=0.01), size
-                assert page.locator('.pdf-viewer-page-info').text_content() == '6 / 12'
-                assert float(page.evaluate("document.querySelector('.pdf-viewer').dataset.zoom")) == zoom
-            assert not errors, errors
-            assert not csp_errors, csp_errors
-        finally:
-            ctx.close()
+@contextmanager
+def _pdf_frame(pdf, *, has_text=True):
+    """Use the bundled PDF.js and intercept just the normalized drag callback."""
+    from mobile_reader_browser import cdp_reader
+
+    cdp = os.environ.get('ORRERY_CDP_URL')
+    if not cdp:
+        pytest.skip('ORRERY_CDP_URL is required for PDF framing')
+    state = _make_state(pdf)
+    state['events_by_agent']['SampleAgent'].append(
+        dict(id='question', kind='text', role='user', text='Review', ts='2026-01-01T08:45:01Z'))
+    state['block_quota'] = True
+    with serve_pdf_reader(state) as origin, contextmanager(cdp_reader)(cdp, origin, (390, 844), state) as tab:
+        _, js, wait, _ = tab
+        js("""(async()=>{
+          const css=document.createElement('link');css.rel='stylesheet';css.href='/pdf_viewer.css';
+          await new Promise(resolve=>{css.onload=resolve;document.head.append(css)});
+          const host=document.createElement('div');
+          host.style.cssText='position:fixed;inset:0;display:flex;flex-direction:column';
+          document.querySelector('#terminal-sheet').append(host);
+          const {mountPdfViewer}=await import('/pdf_viewer.js');
+          mountPdfViewer(host,{
+            url:'/view/conversation/document-media?name=SampleAgent&ref='+'a'.repeat(32),
+            bindRegionDraw:(_,draw)=>window.frameArea=box=>{draw.onCommit(box,{});return window.note.text},
+            onRegion:note=>window.note=note
+          });
+        })()""")
+        wait("!!document.querySelector('.pdf-page canvas')", timeout=12)
+        if has_text:
+            wait("!!document.querySelector('.pdf-text-span')", timeout=12)
+        yield js, wait
 
 
 def scroll_to_place(page, number, down):
@@ -1142,184 +1221,6 @@ def test_pdf_keeps_its_place_while_the_reader_is_away(pdf_browser, away):
             assert not csp_errors, csp_errors
         finally:
             ctx.close()
-
-
-def test_pdf_can_be_scrolled_right_after_the_phone_turns(pdf_browser):
-    state = _make_state(make_text_pdf(12), label='long.pdf')
-    with serve_pdf_reader(state) as url:
-        ctx, page, errors, csp_errors = _new_page(pdf_browser, url, width=PORTRAIT[0], height=PORTRAIT[1])
-        try:
-            page.evaluate('OrreryMobileTerminal.open("SampleAgent")')
-            wait_until(page, "!!document.querySelector('.conversation-chip')")
-            page.click('.conversation-chip')
-            wait_until(page, "document.querySelector('.pdf-page[data-page=\"1\"] canvas')?.width > 0")
-            scroll_to_place(page, 6, 0.3)
-            page.wait_for_timeout(300)  # Opening the PDF is over by the time the phone turns.
-            # As soon as the page has been laid out for the new size, the reader scrolls on.
-            page.evaluate("""() => addEventListener('resize', () => setTimeout(() => {
-              const view = document.querySelector('.pdf-viewer-scroll');
-              const from = view.getBoundingClientRect();
-              const to = document.querySelector('.pdf-page[data-page="9"]').getBoundingClientRect();
-              view.scrollTop += to.top - from.top + 0.5 * to.height;
-            }), {once: true})""")
-            page.set_viewport_size({'width': LANDSCAPE[0], 'height': LANDSCAPE[1]})
-            wait_until(page, """(() => {
-              const sheet = document.querySelector('.pdf-page[data-page="9"]');
-              return sheet.offsetWidth > 390 && Math.abs((sheet.querySelector('canvas')?.width || 0) - sheet.offsetWidth * devicePixelRatio) <= 2;
-            })()""", timeout_ms=6000)
-            assert place_in_view(page) == pytest.approx([9, 0.5], abs=0.01)
-            assert page.locator('.pdf-viewer-page-info').text_content() == '9 / 12'
-            assert not errors, errors
-            assert not csp_errors, csp_errors
-        finally:
-            ctx.close()
-
-
-@pytest.mark.parametrize('first, step, then, zoom', [
-    (PORTRAIT, None, LANDSCAPE, 1),
-    (PORTRAIT, (LANDSCAPE[0], 500), LANDSCAPE, 1),
-    (LANDSCAPE, None, PORTRAIT, 2),
-    (PORTRAIT, None, LANDSCAPE, 2),
-], ids=['fit-width', 'height-settles-later', 'zoomed-in', 'zoomed-in-to-its-side'])
-def test_pdf_keeps_a_scroll_that_comes_in_with_the_turn(pdf_browser, first, step, then, zoom):
-    """The page can hear of a finger's last move and of the turn in the same frame. The pages still have their old size then."""
-    state = _make_state(make_text_pdf(12), label='long.pdf')
-    across, down = 40 if zoom > 1 else 0, 60
-
-    def turn(page, size):
-        page.set_viewport_size({'width': size[0], 'height': size[1]})
-        wait_until(page, f"""(() => {{
-          const wide = document.querySelector('.pdf-page').offsetWidth / {zoom};
-          return innerHeight === {size[1]} && wide > {size[0]} * 0.8 && wide < {size[0]};
-        }})()""")
-        page.wait_for_timeout(300)
-
-    def view_start(page):
-        return page.evaluate("""() => {
-          const view = document.querySelector('.pdf-viewer-scroll').getBoundingClientRect();
-          const sheet = [...document.querySelectorAll('.pdf-page')].find(el => el.getBoundingClientRect().bottom > view.top);
-          const box = sheet.getBoundingClientRect();
-          return {page: Number(sheet.dataset.page), down: (view.top - box.top) / box.height,
-                  across: Math.max(0, (view.left - box.left) / box.width), width: box.width, height: box.height};
-        }""")
-
-    with serve_pdf_reader(state) as url:
-        ctx, page, errors, csp_errors = _new_page(pdf_browser, url, width=first[0], height=first[1], user_agent=ANDROID_UA)
-        try:
-            page.evaluate('OrreryMobileTerminal.open("SampleAgent")')
-            wait_until(page, "!!document.querySelector('.conversation-chip')")
-            page.click('.conversation-chip')
-            wait_until(page, "document.querySelector('.pdf-page[data-page=\"1\"] canvas')?.width > 0")
-            while float(page.evaluate("document.querySelector('.pdf-viewer').dataset.zoom")) < zoom:
-                page.click('.pdf-viewer-zoom button[aria-label="Zoom in"]')
-            scroll_to_place(page, 6, 0.3)
-            if step:  # as in the app on the home screen: the height settles some frames after the width
-                turn(page, step)
-            page.wait_for_timeout(300)
-            before = view_start(page)
-            page.evaluate("""([across, down]) => addEventListener('resize', () => {
-              const view = document.querySelector('.pdf-viewer-scroll');
-              view.scrollLeft += across;
-              view.scrollTop += down;
-            }, {once: true})""", [across, down])
-            turn(page, then)
-            after = view_start(page)
-            assert after['page'] == 6
-            assert after['down'] == pytest.approx(before['down'] + down / before['height'], abs=0.01)
-            assert after['across'] == pytest.approx(before['across'] + across / before['width'], abs=0.01)
-            assert page.locator('.pdf-viewer-page-info').text_content() == '6 / 12'
-            assert not errors, errors
-            assert not csp_errors, csp_errors
-        finally:
-            ctx.close()
-
-
-@pytest.mark.parametrize('pages, page_sizes, place', [
-    (2, ((960, 540),), [2, 0.2]),
-    (12, ((595, 842),), [12, 0.6]),
-    (5, ((595, 842), (960, 540)), [5, 0.2]),
-], ids=['whole-pdf-fits-upright', 'near-the-end', 'pages-of-two-shapes'])
-def test_pdf_place_the_turned_phone_cannot_show_is_kept(pdf_browser, pages, page_sizes, place):
-    state = _make_state(make_text_pdf(pages, page_sizes=page_sizes), label='turn.pdf')
-    with serve_pdf_reader(state) as url:
-        ctx, page, errors, csp_errors = _new_page(
-            pdf_browser, url, width=LANDSCAPE[0], height=LANDSCAPE[1], user_agent=ANDROID_UA)
-
-        def turn(size, height_follows=False):
-            if height_follows:  # as in the app on the home screen: the height settles some frames after the width
-                page.set_viewport_size({'width': size[0], 'height': 500})
-                wait_until(page, f"document.querySelector('.pdf-page').offsetWidth {'>' if size == LANDSCAPE else '<'} 390")
-            page.set_viewport_size({'width': size[0], 'height': size[1]})
-            wait_until(page, f"document.querySelector('.pdf-page').offsetWidth {'>' if size == LANDSCAPE else '<'} 390")
-            page.wait_for_timeout(300)  # The reader looks at it for a while, and late scroll events are in.
-
-        try:
-            page.evaluate('OrreryMobileTerminal.open("SampleAgent")')
-            wait_until(page, "!!document.querySelector('.conversation-chip')")
-            page.click('.conversation-chip')
-            wait_until(page, "document.querySelector('.pdf-page[data-page=\"1\"] canvas')?.width > 0")
-            scroll_to_place(page, *place)
-            # Pages of another shape take it when they are drawn, and so move the view a little.
-            wait_until(page, f"document.querySelector('.pdf-page[data-page=\"{pages}\"] canvas')?.width > 0")
-            page.wait_for_timeout(300)
-            place = place_in_view(page)
-            assert place[0] == pages
-            for height_follows in (False, True):
-                turn(PORTRAIT, height_follows)
-                # Upright, the view ends before it could start at this place.
-                assert place_in_view(page)[0] < place[0]
-                turn(LANDSCAPE, height_follows)
-                assert place_in_view(page) == pytest.approx(place, abs=0.01)
-                assert page.locator('.pdf-viewer-page-info').text_content() == f'{place[0]} / {pages}'
-
-            # Where the reader goes while upright counts from then on, also by zooming.
-            turn(PORTRAIT)
-            if pages > 2:
-                scroll_to_place(page, 1, 0.3)
-            else:
-                for _ in range(3):
-                    page.click('.pdf-viewer-zoom button[aria-label="Zoom in"]')
-            page.wait_for_timeout(300)
-            chosen = place_in_view(page)
-            assert chosen[0] < place[0] and chosen[1] > 0.1
-            turn(LANDSCAPE)
-            assert place_in_view(page) == pytest.approx(chosen, abs=0.01)
-            assert not errors, errors
-            assert not csp_errors, csp_errors
-        finally:
-            ctx.close()
-
-@contextmanager
-def _pdf_frame(pdf, *, has_text=True):
-    """Use the bundled PDF.js and intercept just the normalized drag callback."""
-    from mobile_reader_browser import cdp_reader
-
-    cdp = os.environ.get('ORRERY_CDP_URL')
-    if not cdp:
-        pytest.skip('ORRERY_CDP_URL is required for PDF framing')
-    state = _make_state(pdf)
-    state['events_by_agent']['SampleAgent'].append(
-        dict(id='question', kind='text', role='user', text='Review', ts='2026-01-01T08:45:01Z'))
-    state['block_quota'] = True
-    with serve_pdf_reader(state) as origin, contextmanager(cdp_reader)(cdp, origin, (390, 844), state) as tab:
-        _, js, wait, _ = tab
-        js("""(async()=>{
-          const css=document.createElement('link');css.rel='stylesheet';css.href='/pdf_viewer.css';
-          await new Promise(resolve=>{css.onload=resolve;document.head.append(css)});
-          const host=document.createElement('div');
-          host.style.cssText='position:fixed;inset:0;display:flex;flex-direction:column';
-          document.querySelector('#terminal-sheet').append(host);
-          const {mountPdfViewer}=await import('/pdf_viewer.js');
-          mountPdfViewer(host,{
-            url:'/view/conversation/document-media?name=SampleAgent&ref='+'a'.repeat(32),
-            bindRegionDraw:(_,draw)=>window.frameArea=box=>{draw.onCommit(box,{});return window.note.text},
-            onRegion:note=>window.note=note
-          });
-        })()""")
-        wait("!!document.querySelector('.pdf-page canvas')", timeout=12)
-        if has_text:
-            wait("!!document.querySelector('.pdf-text-span')", timeout=12)
-        yield js, wait
 
 
 def test_pdf_frame_image_only_page():

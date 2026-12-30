@@ -43,6 +43,9 @@
  function validSensitivity(value){
   return value==='low'||value==='standard'||value==='high'?value:'';
  }
+ // Written for the person who used the language, so in that language.
+ const SOUNDS={ja:'日本語に聞こえます',en:'Sounds like English'};
+ const MARK='<svg aria-hidden="true" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.6"/><path d="M8 4.4v4.4M8 11.4v.01"/></svg>';
  function validLanguage(value){
   return value==='auto'||value==='ja'||value==='en'?value:'';
  }
@@ -78,8 +81,15 @@
   function chooseLanguage(s,code){
    if(!valid(s)||!validLanguage(code))return;
    const changed=currentLanguage()!==code;
-   saveLanguage(code);
+   saveLanguage(code);s.sounds='';
    if(changed&&s.ws?.readyState===WebSocket.OPEN)s.ws.send('language:'+code);
+   paint();
+  }
+  // Show it once in a conversation, until the person's next words. Only the
+  // person switches the language.
+  function noteLanguage(s,code){
+   if(!SOUNDS[code]||s.languageNoted||currentLanguage()===code)return;
+   s.languageNoted=true;s.sounds=code;diagnostic(s,'language_noted');
    paint();
   }
   function languageButton(s,code){
@@ -157,6 +167,11 @@
      button('draft','Dictation',()=>mode(s,false)),settingsButton,end);
    }else line.append(summary,meter,settingsButton,button('call','Call',()=>mode(s,true)));
    dock.append(line);
+   if(s.sounds&&!details){
+    const row=element('div','voice-row'),note=element('div','voice-note voice-sounds'),words=element('span','',SOUNDS[s.sounds]);
+    note.innerHTML=MARK;words.lang=s.sounds;note.setAttribute('role','status');note.append(words);
+    row.append(note,languageButton(s,s.sounds));dock.append(row);
+   }
    if(s.optionalInstall){
     const prompt=element('div','voice-install');
     prompt.append(element('div','voice-note','Install Kanaria (JA) · ~'+s.optionalInstall));
@@ -200,7 +215,7 @@
      langGroup.append(b);
     }
     langRow.append(element('span','voice-note','Language'),langGroup);
-    const rows=[langRow,element('div','voice-note',s.aec?'Echo cancellation on':'Tap the square to interrupt playback.'),options];
+    const rows=[langRow,element('div','voice-note',s.aec?'Echo cancellation on':'Tap the face to interrupt playback.'),options];
     if(s.aec){
      const sensRow=element('div','voice-row'),sensGroup=element('div','voice-languages');
      sensGroup.setAttribute('role','group');
@@ -487,6 +502,7 @@
   }
   function prepareSpeech(s){
    s.preparing=true;s.epoch=s.generation;
+   void loadVoices(s);
    capture(s,'pause');status(s,'Starting');s.ws.send('tts:on');
   }
   async function deliver(s,value){
@@ -579,11 +595,30 @@
    if(text)found.push(text);
    return found;
   }
+  // The same voice as in the cockpit: the one a person chose, the one in the
+  // agent's name, or Preston. Only voices that this session's cockpit listed
+  // count. An older cockpit lists none and refuses the longer key.
+  function speaker(s){
+   const {name,remote}=reader.speaker(),{off,own}=s.voices||{},demo=window.OrreryDemo;
+   const base=name.split('@',1)[0];
+   if(off===true||!s.scientists?.length)return 'Preston';
+   // A choice is for an agent on this machine. Another may have the same name.
+   const chosen=remote||name!==base||!Array.isArray(own)?null:own.find(row=>row?.[0]===base)?.[1];
+   if(!chosen&&demo?.on&&demo.mask?.(base)!==base)return 'Preston';
+   const wanted=chosen??s.scientists.filter(x=>base.endsWith(x)).sort((a,b)=>b.length-a.length)[0];
+   return wanted&&s.scientists.includes(wanted)?'Preston+'+wanted:'Preston';
+  }
+  async function loadVoices(s){
+   try{
+    const response=await fetch('/view/voice/voices',{credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer'});
+    if(response.ok)s.voices=await response.json();
+   }catch(_){}                                      // The name still gives a voice.
+  }
   function speak(s,text){
    reader.playback(null);
    s.speech=true;s.caption=text;s.used=Date.now();
    s.ws.send('reply');boundary(s,'playback','pause');
-   s.ws.send('tts:say:Preston:'+s.caption);watchClip(s);
+   s.ws.send('tts:say:'+speaker(s)+':'+s.caption);watchClip(s);
   }
   // Reads every reply to one prompt in order, until the next question or the
   // end of the agent's turn. A reply counts as read when its playback ends.
@@ -760,6 +795,7 @@
    if(event.tts){
     if(!s.chat||event.epoch!==undefined&&event.epoch!==s.epoch)return;
     if(event.tts==='ready'){
+     s.scientists=Array.isArray(event.scientists)?event.scientists.filter(x=>/^[A-Za-z]{2,32}$/.test(x)):[];
      s.marks=event.marks===true;s.hearing=false;
      if(s.marks)s.ws.send('mark:1');
      // It may have been unplugged while the call was paused.
@@ -784,6 +820,8 @@
    if(event.hearing!==undefined){s.hearing=event.hearing!==null;return}
    if(!s.chat&&(event.unheard||event.too_long))s.missedWords=true;
    if(event.unheard){diagnostic(s,'speech_unclear');status(s,'Ready','Could not make that out. Please repeat.');return}
+   if(s.sounds&&event.text?.trim()){s.sounds='';paint()}
+   if(event.sounds)noteLanguage(s,event.sounds);
    if(event.too_long)status(s,'Ready','Try a shorter phrase.');
    else if(event.text?.trim()){s.voiced=0;await deliver(s,event.text.trim())}
   }

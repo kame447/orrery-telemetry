@@ -280,11 +280,9 @@ export function mountPdfViewer(container, options = {}) {
   const resume = options.resume;
   let zoom = resume?.zoom ?? 1;
   let fitWidth = 0;
+  let place = null;
   let defaultRatio = 1.414;
   let currentPage = 1;
-  let place = null; // Where the reader's view starts: a page, and how far into it. It is shown again after a turn of the phone or another view.
-  let shownAt = null; // Where the view was scrolled to for that, and its height. The reader has not moved on while it is still there.
-  let seen = null; // Where the view started at the last look, and where it was scrolled to then.
   let initialPage = /^[1-9]\d{0,8}$/.test(String(initialPageRaw ?? '')) ? Number(initialPageRaw) : 1;
   let passwordBlocked = false;
   let pdfSha256 = '';
@@ -342,11 +340,16 @@ export function mountPdfViewer(container, options = {}) {
     root.dataset.renderedCount = String(count);
   };
 
-  const availWidth = () => scroller.clientWidth - (window.innerWidth >= 700 ? 40 : 20);
-
+  const availableWidth = () => scroller.clientWidth - (window.innerWidth >= 700 ? 40 : 20);
   const computeFitWidth = () => {
-    const avail = availWidth();
+    const avail = availableWidth();
     return Math.max(180, Math.min(avail > 0 ? avail : 360, 1100));
+  };
+
+  // Keep horizontal scrolling possible until ResizeObserver sizes the zoomed pages for a wider screen.
+  const keepScrollRange = () => {
+    const extra = Math.max(0, Math.round(fitWidth * zoom) - availableWidth());
+    pagesHost.style.minWidth = `calc(100% + ${extra}px)`;
   };
 
   const applyEntrySize = entry => {
@@ -361,12 +364,6 @@ export function mountPdfViewer(container, options = {}) {
       entry.canvas.style.width = `${w}px`;
       entry.canvas.style.height = `${h}px`;
     }
-  };
-
-  // Zoomed in, a turn can make the view wider than the pages still are, and the browser would move them to the left end.
-  // So they stay wider than the view by as much as now, until onResize has looked. While the view keeps its width, it changes nothing.
-  const keepRange = () => {
-    pagesHost.style.minWidth = `calc(100% + ${Math.max(0, entries[0].cssWidth - availWidth())}px)`;
   };
 
   // Only retain text already drawn by PDF.js. Never fetch extra pages for a comparison.
@@ -465,22 +462,16 @@ export function mountPdfViewer(container, options = {}) {
     updateRenderedCount();
   };
 
-  const viewStartIn = el => {
-    const view = scroller.getBoundingClientRect();
-    const page = el.getBoundingClientRect();
-    return { el, x: (view.left - page.left) / page.width, y: (view.top - page.top) / page.height };
-  };
-
   const updateCurrentPage = () => {
     if (!entries.length) return;
     const viewMid = scroller.scrollTop + scroller.clientHeight * 0.35;
-    let first = null;
+    let first;
     let best = entries[0];
     let bestDist = Infinity;
     for (const entry of entries) {
       const top = entry.el.offsetTop;
       const bottom = top + entry.el.offsetHeight;
-      if (!first && bottom > scroller.scrollTop) first = entry;
+      if (!first && bottom > scroller.scrollTop) first = entry.el;
       if (viewMid >= top && viewMid <= bottom) {
         best = entry;
         break;
@@ -491,48 +482,17 @@ export function mountPdfViewer(container, options = {}) {
         best = entry;
       }
     }
-    // In the moment of a turn, the pages still have their old size, and the browser may move the view. onResize looks then.
-    const turning = Math.abs(computeFitWidth() - fitWidth) >= 4 || (shownAt && scroller.clientHeight !== shownAt.height);
-    if (first && (!seen || !turning)) {
-      seen = { ...viewStartIn(first.el), left: scroller.scrollLeft, top: scroller.scrollTop };
-      // Near the end, or if all pages fit, the view cannot start at the place. It stays the place until the reader moves on.
-      if (!shownAt || Math.abs(seen.top - shownAt.top) >= 1 || Math.abs(seen.left - shownAt.left) >= 1) {
-        place = seen;
-        shownAt = null;
-      }
+    // Remember the top left of the view on the first visible page, independent of the toolbar's page.
+    const { scrollTop: top, scrollLeft: left } = scroller;
+    if (first && Math.abs(computeFitWidth() - fitWidth) < 4 && (top !== place?.top || left !== place?.left)) {
+      const view = scroller.getBoundingClientRect(), box = first.getBoundingClientRect();
+      place = { el: first, top, left, x: (view.left - box.left) / box.width, y: (view.top - box.top) / box.height };
     }
     if (best && best.num !== currentPage) {
       currentPage = best.num;
       updateToolbar();
     }
   };
-
-  const lookAgain = () => { seen = null; updateCurrentPage(); }; // Not the reader, but the code has just moved the view.
-
-  const showPlace = () => {
-    if (!place) return;
-    const now = viewStartIn(place.el);
-    scroller.scrollLeft += (place.x - now.x) * place.el.offsetWidth;
-    scroller.scrollTop += (place.y - now.y) * place.el.offsetHeight;
-    shownAt = { left: scroller.scrollLeft, top: scroller.scrollTop, height: scroller.clientHeight };
-    lookAgain();
-  };
-  // The page can hear of the reader's last scroll and of a turn at the same time. The place moves on by that scroll.
-  // If the view is only held back by the end of the pages, that was the browser: the place stays.
-  const addLastScroll = () => {
-    if (!seen) return;
-    const by = (now, was, end) => (was > end && now >= end - 1 ? 0 : now - was);
-    const x = by(scroller.scrollLeft, seen.left, scroller.scrollWidth - scroller.clientWidth);
-    const y = by(scroller.scrollTop, seen.top, scroller.scrollHeight - scroller.clientHeight);
-    if (Math.abs(x) < 1 && Math.abs(y) < 1) return;
-    place = seen = {
-      el: seen.el, x: seen.x + x / seen.el.offsetWidth, y: seen.y + y / seen.el.offsetHeight,
-      left: scroller.scrollLeft, top: scroller.scrollTop,
-    };
-    shownAt = null;
-  };
-  // Taken out of the page and put back, the view starts at the top again, without a scroll event.
-  root.restorePlace = () => { if (!scroller.scrollTop && !scroller.scrollLeft) showPlace(); };
 
   const enqueuePage = entry => {
     if (destroyed || !pdfDoc) return;
@@ -659,9 +619,12 @@ export function mountPdfViewer(container, options = {}) {
       const baseViewport = pageObj.getViewport({ scale: 1 });
       const actualRatio = baseViewport.height / Math.max(1, baseViewport.width);
       if (Math.abs(entry.ratio - actualRatio) > 0.005) {
+        // The last scroll may not be recorded yet. If the width has changed again, onResize takes it in and shows the place.
+        const turned = place?.turned && Math.abs(computeFitWidth() - fitWidth) < 4;
+        if (turned) updateCurrentPage();
         entry.ratio = clamp(actualRatio, 0.2, 5);
         applyEntrySize(entry);
-        if (shownAt) showPlace(); // Pages of another shape move the ones below them.
+        if (turned) showPlace(); // A newly drawn page can move the pages below it.
       }
       if (entry.cssWidth !== targetWidth) return;
 
@@ -754,7 +717,7 @@ export function mountPdfViewer(container, options = {}) {
 
     zoom = clamped;
     for (const entry of entries) applyEntrySize(entry);
-    keepRange();
+    keepScrollRange();
     pagesHost.style.transform = '';
     pagesHost.style.transformOrigin = '';
 
@@ -762,7 +725,6 @@ export function mountPdfViewer(container, options = {}) {
     const newHeight = pagesHost.scrollHeight;
     scroller.scrollLeft = Math.max(0, fracX * newWidth - localX);
     scroller.scrollTop = Math.max(0, fracY * newHeight - localY);
-    lookAgain();
 
     updateToolbar();
     rerenderNear();
@@ -854,21 +816,37 @@ export function mountPdfViewer(container, options = {}) {
     setZoom(zoom * factor, e.clientX, e.clientY);
   };
 
+  const showPlace = () => {
+    // Height can settle later. Keep the requested point even if the view is temporarily too tall.
+    const view = scroller.getBoundingClientRect(), box = place.el.getBoundingClientRect();
+    scroller.scrollBy(box.left - view.left + place.x * box.width, box.top - view.top + place.y * box.height);
+    place.top = scroller.scrollTop;
+    place.left = scroller.scrollLeft;
+    place.turned = true;
+  };
+  // Taken out of the page and put back, the view starts at the top again, without a scroll event.
+  root.restorePlace = () => { if (place && !scroller.scrollTop && !scroller.scrollLeft) showPlace(); };
+
   const onResize = () => {
-    if (destroyed || !numPages || !scroller.clientWidth) return; // No width: another view is shown.
+    if (destroyed || !numPages || !scroller.clientWidth) return;
     const nextFit = computeFitWidth();
     const turned = Math.abs(nextFit - fitWidth) >= 4;
-    addLastScroll(); // The pages still have their old size here.
+    if (!turned && !place?.turned) return;
+    if (place) {
+      // Include a last scroll in this frame, except when a taller view made the browser move back from the end.
+      place.x += (scroller.scrollLeft - place.left) / place.el.offsetWidth;
+      if (place.top <= scroller.scrollHeight - scroller.clientHeight) {
+        place.y += (scroller.scrollTop - place.top) / place.el.offsetHeight;
+      }
+    }
     if (turned) {
-      // The pages take the new width at once, so the reader can scroll on from here. Only the drawing waits for the last change.
       fitWidth = nextFit;
       for (const entry of entries) applyEntrySize(entry);
+      keepScrollRange();
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(rerenderNear, 120);
     }
-    keepRange();
-    // The height of the view can settle after its width. Until the reader moves on, the place is shown again.
-    if (turned || shownAt) showPlace();
+    if (place) showPlace();
   };
 
   zoomOut.addEventListener('click', onZoomOut);

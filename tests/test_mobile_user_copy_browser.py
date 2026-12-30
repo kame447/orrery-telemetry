@@ -5,7 +5,8 @@ import pytest
 
 from dashboard.mobile_history import project_event
 from mobile_reader_browser import wait_until
-from test_mobile_reply_copy_browser import FILE, MARKS, PLACES, reader, reply, said
+from test_mobile_reply_copy_browser import MARKS, PLACES, reply
+from test_mobile_sticker_row_browser import FILE, reader, said
 
 COPY = '.conversation-message-copy'
 REF = 'Reference: CopperFixture · assistant\nRecorded message: line1\n> First source\n\n'
@@ -311,7 +312,9 @@ def test_tapping_copy_leaves_text_stickers_and_input_in_place(width, works):
         assert all(checks)
         page.locator('.conversation-voice-source').tap()
         assert page.locator('.conversation-voice-source').get_attribute('aria-expanded') == 'true'
-        assert page.locator('[data-id=answer] .conversation-text').text_content() == '[Sticker] Continue?\n\nYes'
+        box = page.locator('[data-id=answer]').bounding_box()
+        page.touchscreen.tap(box['x'] + 20, box['y'] - 9)
+        assert page.locator('.conversation-sticker-question').get_attribute('aria-expanded') == 'true'
         assert page.evaluate('writes') == ['OK']
 
 

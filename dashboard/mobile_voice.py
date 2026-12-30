@@ -55,6 +55,8 @@ def unmask(data, mask):
     return bytes(b ^ mask[i % 4] for i, b in enumerate(data))
 
 
+# The English voice, and maybe a scientist's for Japanese.
+SAY = re.compile(rb'tts:say:Preston(?:\+[A-Za-z]{2,32})?:')
 SILENT_SECONDS = 320
 # The cockpit sends nothing while nobody speaks, not even a ping while the microphone
 # is heard. It ends an unused session itself after 30 minutes.
@@ -67,11 +69,25 @@ REPLY_EVENTS = {b'reader_changed', b'reply_unverified', b'reply_boundary', b'rep
                 b'prompt_ambiguous', b'reply_timeout', b'reply_skipped', b'reply_resumed', b'talk_limit',
                 b'unread_hidden', b'unread_closed', b'history_gap',
                 b'paused_hidden', b'paused_connection', b'resumed', b'resume_blocked', b'send_unconfirmed',
-                b'speech_unclear', b'mic_muted', b'mic_back', b'device_changed',
+                b'language_noted', b'speech_unclear', b'mic_muted', b'mic_back', b'device_changed',
                 b'paused_microphone', b'paused_target', b'paused_unplugged',
                 # Why the phone ended a session that nobody ended.
                 b'closed_mute', b'closed_ended', b'closed_hidden', b'closed_page', b'closed_target', b'closed_recipient', b'closed_pane', b'closed_reader',
                 b'closed_cockpit', b'closed_connection', b'closed_receive', b'closed_startup', b'closed_idle'}
+
+
+def chosen_voices(raw):
+    """Only the voice choices in the cockpit's preferences. Everything else stays there."""
+    prefs = json.loads(raw).get('prefs')
+    prefs = prefs if isinstance(prefs, dict) else {}
+    try:
+        own = json.loads(prefs.get('oc-voice-own') or '[]')
+    except (TypeError, ValueError):
+        own = []
+    own = [row for row in own if isinstance(row, list) and len(row) == 2
+           and isinstance(row[0], str) and 1 <= len(row[0]) <= 128
+           and isinstance(row[1], str) and re.fullmatch('[A-Za-z]{2,32}', row[1])] if isinstance(own, list) else []
+    return {'off': prefs.get('oc-voice-scientists') == 'off', 'own': own[-200:]}
 
 
 class _OptionalInstallGate:
@@ -217,7 +233,7 @@ def _upload(reader, upstream, report, gate=None):
             if command in OPTIONAL_INSTALL_COMMANDS:
                 if gate is None or not gate.consume():
                     return
-            elif command not in COMMANDS and not command.startswith(b'tts:say:Preston:'):
+            elif command not in COMMANDS and not SAY.match(command):
                 return  # In particular, no unprompted model installs from the phone.
         upstream.sendall(header + body)
         if kind == 136:
