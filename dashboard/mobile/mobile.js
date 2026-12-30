@@ -2098,7 +2098,7 @@ window.readerAudioBusy=()=>{
 };
 const voice=window.OrreryReaderVoice?.create({target:voiceTarget,
  commenting:()=>!!commentDictation,
- ready:()=>commentDictation?.taskOpen?.()??voiceIdle(),
+ speaker:()=>({name:baseName||name,remote:!!relayPrefix||!!remoteMachine}),ready:()=>commentDictation?.taskOpen?.()??voiceIdle(),
  // The same agent after the page was hidden, which starts a new generation.
  identity:()=>JSON.stringify([relayPrefix,name,target?.mail_instance_id,target?.mail_agent_id]),
  recipient:()=>name,face:()=>window.OrreryMobileProfile?.face(name),
