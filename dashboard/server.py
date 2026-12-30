@@ -4020,7 +4020,7 @@ def _agent_card_fields(row, session, runtime, registration, codex_catalog, *, sc
             effort_extra.update({"efforts": list(levels), "effort_live": True})
         if (catalog and model and row.get("surface") == "tmux" and registration
                 and transcript and transcript.endswith(".jsonl")
-                and _live_codex_speed(row, live_codex, model)):
+                and _live_codex_speed(row, live_codex, model, state.get("named_codex_home"))):
             effort_extra.update(speed_live=True, speed=runtime.get("codex_card_speed"))
     if (row.get("running") and kind in (None, "claude") and session.get("mail_disabled") == "1"
             and session.get("mail_disabled_reason") in _CLAUDE_MAIL_UNAVAILABLE):
@@ -13658,12 +13658,12 @@ def _gemini_catalog_module():
     return gemini_mod
 
 
-def _live_codex_speed(row, live_codex, model):
+def _live_codex_speed(row, live_codex, model, account_home=None):
     try:
         sid, _, version = _roster_codex_header(row["transcript_path"])
         if not sid or sid != row.get("history_session_id"):
             return False
-        return live_codex.supported(model, version)
+        return live_codex.supported(model, version, account_home)
     except (OSError, ValueError, TypeError, RecursionError):
         return False
 

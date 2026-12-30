@@ -67,6 +67,37 @@ def test_the_card_offers_speed_with_a_compatible_cli_and_fresh_model_list(tmp_pa
     assert not card().get("speed_live")
 
 
+@pytest.mark.parametrize(("fields", "settings", "offered"), [
+    ({}, "", True), ({"service_tiers": []}, "", False), ({}, "[features]\nfast_mode = false\n", False),
+], ids=["fast", "no-fast-model", "fast-off"])
+@pytest.mark.parametrize("default_fast", [True, False])
+def test_the_card_offers_speed_by_the_account_the_agent_uses(tmp_path, monkeypatch, fields, settings, offered, default_fast):
+    model = "gpt-6.3-astra"
+    default, account = tmp_path / "default", tmp_path / "account"
+    default.mkdir()
+    account.mkdir()
+    cache(default, row(model, **({} if default_fast else {"service_tiers": []})), client_version="0.179.0")
+    cache(account, row(model, **fields), client_version="0.179.0")
+    (account / "config.toml").write_text(settings)
+    monkeypatch.setenv("CODEX_HOME", str(default))
+    monkeypatch.setattr(server, "_card_codex_provenance", lambda *_: {})
+    transcript = tmp_path / "fixture.jsonl"
+    transcript.write_text(json.dumps({"type": "session_meta", "payload": {
+        "id": "fixture", "cwd": str(tmp_path), "cli_version": "0.179.0"}}) + "\n")
+    agent = {"name": NAME, "program": "codex-cli", "running": True, "surface": "tmux",
+             "history_session_id": "fixture", "history_binding": "bound", "transcript_path": str(transcript)}
+    pane = _framed_codex_pane("  GPT-6.3-Astra high · ~/workspace\n  ← for agents · ? for shortcuts")
+    live = server.codex_speeds.LiveCatalogs()
+
+    def shown(state):
+        monkeypatch.setattr(server, "_card_child_state", lambda *_: state)
+        return server._agent_card_fields(agent, {}, server._parse_runtime(pane), {"agent_id": 1, "project_key": "/fixture"},
+                                         (model,), live_codex=live).get("speed_live", False)
+
+    assert shown({"named_codex_home": str(account)}) is offered
+    assert shown({}) is default_fast
+
+
 def test_the_phone_roster_carries_the_speed_of_a_running_agent():
     agent = {"name": NAME, "running": True, "state": "run", "act_state": "wait",
              "speed_live": True, "speed": "fast"}

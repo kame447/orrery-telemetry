@@ -114,30 +114,39 @@ def _evidence(launcher, catalog) -> tuple[dict[str, str], str]:
 
 
 class LiveCatalogs:
-    """One read of the model list and Fast setting per roster. Never probe the CLI while polling."""
+    """One read of the model list and Fast setting per account and roster. Never probe the CLI while polling."""
 
     def __init__(self):
         self.catalog = cache(self._load)
-        self.enabled = cache(lambda: _preference()[0])
+        self.enabled = cache(lambda home: _preference(home)[0])
 
     @staticmethod
-    def _load():
+    def _load(home=None):
         try:
+            if home:
+                snapshots = []
+                efforts = models.named_account_model_metadata(home, snapshot_out=snapshots)
+                return models.ModelCatalog(tuple(efforts), "named_account", efforts,
+                                           snapshot=snapshots[0] if snapshots else None)
             return models.resolve_catalog(launcher=models.LauncherPolicy())
         except Exception:
             return models.ModelCatalog((), "unavailable", {})
 
-    def supported(self, model, cli_version):
-        """Check the running CLI and the shared catalog writer independently."""
+    def supported(self, model, cli_version, home=None):
+        """Check the running CLI and the shared catalog writer independently.
+
+        `home` is the agent's own account, when it is not this process's own.
+        """
         if not isinstance(cli_version, str) or not cli_version.isascii():
             return False
         version = models._parse_version(b"codex-cli " + cli_version.encode())
-        catalog = self.catalog()
+        home = Path(home) if home else None
+        catalog = self.catalog(home) if home else self.catalog()
         snapshot = catalog.snapshot
         return bool(version and version >= _LIVE_FAST_MIN_VERSION and snapshot and snapshot.fresh
                     and snapshot.client_version and snapshot.client_version >= _LIVE_FAST_MIN_VERSION
                     and model in catalog.models
-                    and model in (snapshot.speed_defaults or {}) and self.enabled())
+                    and model in (snapshot.speed_defaults or {}) and self.enabled(home))
 
 
 def picker_fields(launcher, catalog) -> dict:
