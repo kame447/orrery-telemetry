@@ -5365,7 +5365,11 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         # A child at its usage-limit menu stays listed as waiting for a choice, with why its turn stopped.
         at_limit = runtime_by_name.get(name, {}).get("at_usage_limit")
         stop = _stalled_turn_fields({**row, "act_state": "wait"} if at_limit else row, observed_now)
-        row.update({**stop, "act_state": row["act_state"]} if at_limit else stop)
+        if at_limit:
+            # Antigravity may record no failure when it opens this menu, so the menu itself gives the reason.
+            stop = {**(stop or dict(stall_reason="its usage-limit menu is open", stall_reason_code="usage_limit")),
+                    "act_state": row["act_state"]}
+        row.update(stop)
         row.setdefault("permission_resume_supported", False)
         row.setdefault("permission_resume_reason", _PERMISSION_UNSUPPORTED)
         # A deferred answer may overlap a state change. Do not publish its
