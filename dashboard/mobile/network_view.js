@@ -146,7 +146,9 @@ class NetworkView{
   });
  }
  update(snapshot){
-  this.snapshot=snapshot;this.pollPeerSnapshot();
+  this.snapshot=snapshot;
+  if(this.worktrees)return;
+  this.pollPeerSnapshot();
   const merged=core.mergePeerSnapshot(snapshot.agents,snapshot.graph.edges,snapshot.graph.spawn,this.peerSnap);
   // Peer snapshots arrive in whatever order the remote roster was built.
   // Sort once here so both the layout key and the physics see a stable list.
@@ -687,7 +689,7 @@ class NetworkView{
   this.net.classList.remove('node-dragging');
  }
  run(){
-  if(this.raf||this.covered||document.hidden||document.getElementById('graph-panel').hidden)return;
+  if(this.worktrees||this.raf||this.covered||document.hidden||document.getElementById('graph-panel').hidden)return;
   let settled=0,first=true,last=-Infinity,interval=0,deadline=performance.now()+3500,previousHot=this.hot;
   const frame=stamp=>{
    if(this.covered||document.hidden||document.getElementById('graph-panel').hidden){this.raf=0;return;}

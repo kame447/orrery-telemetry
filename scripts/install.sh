@@ -1671,7 +1671,9 @@ is_managed_render_env_path() {
 }
 
 native_mail_render_id() {
-  "$PYTHON_BIN" - "$1" "$2" "$3" "$4" <<'PY'
+  # Without a recording target the env and its render ID retain the legacy format.
+  if [[ -z "${5:-}" ]]; then set -- "${@:1:4}"; fi
+  "$PYTHON_BIN" - "$@" <<'PY'
 import hashlib
 import sys
 
@@ -1981,7 +1983,7 @@ PY
   else
     render_id="$(native_mail_render_id \
       "$NATIVE_MAIL_SOURCE_ID" "$NATIVE_MAIL_VENV" "$MCP_URL" \
-      "$NATIVE_MAIL_STATE_ROOT")"
+      "$NATIVE_MAIL_STATE_ROOT" "${RUNTIME_DIR:-}" "${SPAWN_ROOTS_SETTING:-${HOME:-}}" "${WORKTREE_ROOT_SETTING:-${INSTALL_DIR:+$INSTALL_DIR/worktrees}}")"
     NATIVE_MAIL_ENV="$NATIVE_MAIL_SERVICE_ROOT/renders/$NATIVE_MAIL_SOURCE_ID-$render_id/service.env"
   fi
   NATIVE_MAIL_RUNNER="$(dirname "$NATIVE_MAIL_ENV")/run-agentstack-mail.sh"
@@ -3056,6 +3058,7 @@ install_payload() {
     cp "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/node_history.py" "$DASHBOARD_DIR/node_history.py"
     cp "$REPO_ROOT/hooks/installed-env.py" "$DASHBOARD_DIR/installed-env.py"
     cp "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/voice_relay.py" "$DASHBOARD_DIR/voice_relay.py"
+    cp "$REPO_ROOT/packages/agentstack_mail/src/agentstack_mail/worktree_actors.py" "$DASHBOARD_DIR/worktree_actors.py"
   fi
   plan "copy VERSION -> $INSTALL_DIR/VERSION"
   if [[ "$DRY_RUN" != true ]]; then
@@ -3919,7 +3922,8 @@ write_native_mail_env() {
     chmod 700 "$SIGNALS_DIR"
   fi
   emit_native_mail_env "$NATIVE_MAIL_ENV" "$host" "$port" "$path" \
-    "$NATIVE_MAIL_STATE_ROOT" "$NATIVE_MAIL_MANAGEMENT_SOCKET"
+    "$NATIVE_MAIL_STATE_ROOT" "$NATIVE_MAIL_MANAGEMENT_SOCKET" \
+    "${RUNTIME_DIR:-}" "${SPAWN_ROOTS_SETTING:-${HOME:-}}" "${WORKTREE_ROOT_SETTING:-${INSTALL_DIR:+$INSTALL_DIR/worktrees}}"
 }
 
 # One service env. The production render and the scratch env --update-mail
@@ -3932,9 +3936,14 @@ import pathlib
 import sys
 
 target = pathlib.Path(sys.argv[1])
-host, port, path, raw_root, management_socket = sys.argv[2:]
+host, port, path, raw_root, management_socket, *actors = sys.argv[2:]
 root = pathlib.Path(raw_root)
-values = {
+values = {}
+if actors and actors[0]:
+    values["AGENTSTACK_MAIL_ACTOR_RUNTIME"] = actors[0]
+    values["AGENTSTACK_MAIL_ACTOR_ROOTS"] = actors[1]
+    values["AGENTSTACK_MAIL_ACTOR_WORKTREES"] = actors[2]
+values.update({
     "AGENTSTACK_MAIL_HTTP_HOST": host,
     "AGENTSTACK_MAIL_HTTP_PORT": port,
     "AGENTSTACK_MAIL_HTTP_PATH": path,
@@ -3947,7 +3956,7 @@ values = {
     "AGENTSTACK_MAIL_MANAGEMENT_SOCKET": management_socket,
     "AGENTSTACK_MAIL_LOG_RICH_ENABLED": "false",
     "AGENTSTACK_MAIL_TOOLS_LOG_ENABLED": "false",
-}
+})
 payload = "\n".join(f"{key}={value}" for key, value in values.items()) + "\n"
 if target.exists() and target.read_text(encoding="utf-8") != payload:
     raise SystemExit(f"refusing to rewrite immutable service env: {target}")
