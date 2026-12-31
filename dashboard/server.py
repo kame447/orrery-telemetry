@@ -17114,13 +17114,11 @@ def do_switch(body: dict) -> dict:
                 result = {"ok": False, "error": str(error)}
         else:
             with _db() as con:
-                registration["model"], registration["task_description"], closed = con.execute(
-                    "SELECT model, task_description, retired_at FROM agents WHERE id=?", (registration["agent_id"],)).fetchone()
-                missed = con.execute("SELECT count(*) FROM message_recipients r JOIN messages m ON m.id=r.message_id WHERE r.agent_id=? "
-                                     "AND r.read_ts IS NULL AND m.created_ts>=?", (registration["agent_id"], closed)).fetchone()[0]
+                registration["model"], registration["task_description"] = con.execute(
+                    "SELECT model, task_description FROM agents WHERE id=?", (registration["agent_id"],)).fetchone()
             launch["switch"] = _dataclass_replace(launch["switch"], about=registration["task_description"])
-            if missed:  # Nobody was there to be told.
-                launch["task"] += f"\n\n{missed} Mail message(s) arrived while you were closed. Read them with the ORRERY Mail fetch_inbox tool."
+            if missed_mail := _missed_mail(registration["agent_id"], name):  # Before the new provider registers it.
+                launch["task"] += f"\n\n{missed_mail}"
             past = kept / f"{time.time_ns():020d}"
             past.parent.mkdir(mode=0o700, exist_ok=True)
             past.mkdir(mode=0o700)

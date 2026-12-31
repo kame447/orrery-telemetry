@@ -1,4 +1,5 @@
 """Continue an agent under the same name on another provider."""
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -72,12 +73,13 @@ def closed(request, monkeypatch, tmp_path):
     def database_():
         import sqlite3
         db = sqlite3.connect(database)
-        db.executescript("CREATE TABLE IF NOT EXISTS agents(id, model, task_description, retired_at);"
+        db.executescript("CREATE TABLE IF NOT EXISTS agents(id, model, task_description, retired_at, program, inception_ts, last_active_ts);"
                          "CREATE TABLE IF NOT EXISTS messages(id, created_ts);"
                          "CREATE TABLE IF NOT EXISTS message_recipients(message_id, agent_id, read_ts);"
                          "CREATE TABLE IF NOT EXISTS file_reservations(agent_id, released_ts, expires_ts);")
         if not db.execute("SELECT 1 FROM agents").fetchone():
-            db.execute("INSERT INTO agents VALUES(73, 'old-model', 'old task', '2026-12-24 01:00:00.000000')")
+            db.execute("INSERT INTO agents VALUES(73, 'old-model', 'old task', '2026-12-24 01:00:00.000000', ?, "
+                       "'2026-12-24 00:00:00.000000', '2026-12-24 01:00:00.000000')", (program,))
             db.execute("INSERT INTO file_reservations VALUES(73, NULL, '2999-01-01 00:00:00')")
         return db
     monkeypatch.setattr(server, "_db", database_)
@@ -530,10 +532,22 @@ def test_an_unknown_model_counts_as_small(model, size):
     assert server._window(model) == size
 
 
-def test_mail_that_arrived_while_it_was_closed_is_mentioned(closed):
+@pytest.mark.parametrize("retired_at", [None, "2026-12-24 01:00:05.000000"], ids=["closed by hand", "retired after it came"])
+def test_mail_that_arrived_while_it_was_closed_is_mentioned(closed, monkeypatch, tmp_path, retired_at):
+    mails = [("00:59:00", "watcher", "session_not_found"),  # Before it was last open.
+             ("01:00:03", "watcher", "session_not_found"),
+             ("01:00:04", "watcher-terminal", "success")]  # Shown in its terminal.
     with server._db() as db:
-        db.executemany("INSERT INTO messages VALUES(?, ?)", [(1, "2026-12-24 00:59:00.000000"), (2, "2026-12-24 01:00:03.000000")])
-        db.executemany("INSERT INTO message_recipients VALUES(?, 73, NULL)", [(1,), (2,)])
+        db.execute("UPDATE agents SET retired_at=?", (retired_at,))
+        for number, (sent, *_) in enumerate(mails, 1):
+            db.execute("INSERT INTO messages VALUES(?, ?)", (number, f"2026-12-24 {sent}.000000"))
+            db.execute("INSERT INTO message_recipients VALUES(?, 73, NULL)", (number,))
+    record = tmp_path / "notify-state.json"
+    record.write_text(json.dumps({str(number): {
+        "agent": NAME, "msg_key": str(number), "source": source, "last_result": result,
+        "last_attempt_epoch": int(datetime.fromisoformat(f"2026-12-24 {sent}+00:00").timestamp())}
+        for number, (sent, source, result) in enumerate(mails, 1)}))
+    monkeypatch.setattr(server, "NOTIFY_STATE_FILE", str(record))
     closed.switch()
     assert "1 Mail message(s) arrived while you were closed" in closed.spawned[0]["task"]
 
