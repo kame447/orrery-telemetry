@@ -10,6 +10,7 @@ MERGE_CLAUDE_MCP_SCRIPT="$SCRIPT_DIR/lib/merge_claude_mcp.py"
 
 DRY_RUN=false
 RETIRE_LEGACY_MAIL=false
+REQUIRE_RUNNING_MAIL=false
 # What a re-run does to a running ORRERY Mail built from another commit:
 #   keep   (default, --keep-mail) never switch; report the difference.
 #   update (--update-mail) switch, or exit 1 saying why it did not happen.
@@ -174,6 +175,8 @@ Options:
   --label-prefix PREFIX  Default: existing env.sh, else org.agentstack
   --retire-legacy-mail   Retire a previous mail service found loaded (default:
                          report it and leave it running)
+  --require-running-mail With --mail keep, stop if there is no running ORRERY Mail
+                         to reuse. Never provision one on this run.
   --mail auto|update|keep
                          What to do with a running ORRERY Mail built from another
                          commit (default keep; AGENTSTACK_MAIL_UPDATE sets it too,
@@ -261,6 +264,10 @@ while [[ $# -gt 0 ]]; do
     --dry-run)
       DRY_RUN=true
       export PYTHONDONTWRITEBYTECODE=1
+      shift
+      ;;
+    --require-running-mail)
+      REQUIRE_RUNNING_MAIL=true
       shift
       ;;
     --retire-legacy-mail)
@@ -475,6 +482,11 @@ case "$MAIL_UPDATE_MODE" in
   update) UPDATE_MAIL=true ;;
   *) echo "error: AGENTSTACK_MAIL_UPDATE must be auto, update or keep (got: $MAIL_UPDATE_MODE)" >&2; exit 2 ;;
 esac
+
+if [[ "$REQUIRE_RUNNING_MAIL" == true && ( "$MAIL_UPDATE_MODE" != keep || "$RETIRE_LEGACY_MAIL" == true ) ]]; then
+  echo "error: --require-running-mail requires --mail keep and cannot retire legacy Mail" >&2
+  exit 2
+fi
 
 # Updaters can check the scope boundary before any install or service action.
 if [[ "$SCOPE_MIGRATION_PREFLIGHT" == true ]]; then
@@ -2152,6 +2164,9 @@ PY
     fi
   fi
 
+  # A caller matching another machine's version may only reuse a live service.
+  # Check here, after the listener probe, even if it answered before the update.
+  [[ "$REQUIRE_RUNNING_MAIL" != true ]] || die "--require-running-mail requires an already running ORRERY Mail"
   PROVISION_NATIVE_MAIL=true
   if [[ -f "$expected_db" && -d "$NATIVE_MAIL_STATE_ROOT/archive" ]]; then
     # Report the action this run will actually take. The decision is read-only

@@ -195,6 +195,7 @@ def _run_legacy_dry_run(
     retire: bool,
     pin_native_venv: bool | None = None,
     keep: bool = False,
+    require_running: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], pathlib.Path]:
     home = tmp_path / "home"
     home.mkdir()
@@ -204,6 +205,10 @@ def _run_legacy_dry_run(
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     label = "com.test.mcp-agent-mail"
+    # Dry run only. The ordinary keep path checks for uv before reporting success.
+    uv = fake_bin / "uv"
+    uv.write_text("#!/bin/sh\nexit 1\n")
+    uv.chmod(0o755)
     loaded_marker = tmp_path / "legacy-loaded"
     launchctl_log = tmp_path / "launchctl.log"
     if pin_native_venv is None:
@@ -273,6 +278,8 @@ esac
         args.append("--retire-legacy-mail")
     if keep:
         args.append("--keep-mail")
+    if require_running:
+        args.append("--require-running-mail")
     return subprocess.run(
         args,
         cwd=ROOT,
@@ -440,7 +447,32 @@ def test_legacy_listener_without_retire_flag_fails_with_actionable_label(tmp_pat
     assert "unsupported database URL" not in result.stderr
 
 
-def test_normal_reinstall_without_legacy_target_still_reuses_native_listener(tmp_path):
+@pytest.mark.parametrize("option", ["--mail=auto", "--update-mail", "--retire-legacy-mail"])
+def test_require_running_cannot_replace_or_retire_mail(option, tmp_path):
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts/install.sh"), "--dry-run", option, "--require-running-mail"],
+        env={**os.environ, "HOME": str(tmp_path)}, text=True, capture_output=True,
+    )
+    assert result.returncode == 2
+    assert "--require-running-mail requires --mail keep" in result.stderr
+
+
+@pytest.mark.parametrize("require_running", [False, True])
+def test_keep_without_a_listener_only_provisions_when_allowed(tmp_path, require_running):
+    result, _ = _run_legacy_dry_run(
+        tmp_path, _free_port(), loaded_legacy=False, retire=False, keep=True, require_running=require_running
+    )
+    if require_running:
+        assert result.returncode != 0
+        assert "requires an already running ORRERY Mail" in result.stderr
+        assert "will provision ORRERY Mail" not in result.stdout
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "will provision ORRERY Mail" in result.stdout
+
+
+@pytest.mark.parametrize("require_running", [False, True])
+def test_normal_reinstall_without_legacy_target_still_reuses_native_listener(tmp_path, require_running):
     state_root = tmp_path / "native-state"
     state_root.mkdir()
     expected_db = state_root / "storage.sqlite3"
@@ -449,7 +481,7 @@ def test_normal_reinstall_without_legacy_target_still_reuses_native_listener(tmp
     server = _serve(_ForeignDatabaseListener)
     try:
         result, _state_root = _run_legacy_dry_run(
-            tmp_path, server.server_port, loaded_legacy=False, retire=False
+            tmp_path, server.server_port, loaded_legacy=False, retire=False, require_running=require_running
         )
     finally:
         server.shutdown()
