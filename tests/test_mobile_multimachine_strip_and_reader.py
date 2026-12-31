@@ -634,6 +634,7 @@ class El {
     this.tagName = String(tag).toUpperCase();
     this.tag = this.tagName.toLowerCase();
     this.attrs = {};
+    this.transform = {baseVal: {numberOfItems: 0}};
     this.children = [];
     this.parent = null;
     this.dataset = {};
@@ -779,6 +780,20 @@ const makeId = (tag, id, cls = '') => { const e = new El(tag); if (id) e.id = id
 const header = makeId('header', '');
 header.append(makeId('span', ''));
 makeId('main', 'mobile-main');
+for (const id of ['tablet-activity', 'tablet-trees', 'tablet-fold']) makeId('button', id);
+const home = makeId('div', 'phone-home');
+const dock = fs.readFileSync('dashboard/mobile/index.html', 'utf8').split('id="phone-home"')[1].split('<main')[0];
+for (const [, id] of dock.matchAll(/ id="([^"]+)"/g)) {
+  const el = new El('div'); el.id = id; home.append(el);
+  if (id === 'orbit-inline') el.append(new El('label'),new El('output'));
+  if (id.endsWith('-work') || id.endsWith('-wait')) el.append(new El('b'));
+  if (['home-menu','orbit-controls','orbit-detail'].includes(id)) el.hidden = true;
+}
+for (const key of ['info','theme','computer']) {
+  const button = new El('button'); button.dataset.home = key;
+  button.append(new El('span'),new El('small')); home.append(button);
+}
+makeId('div','','graph-period').append(new El('span'));
 const graphPanel = makeId('section', 'graph-panel');
 const net = makeId('div', 'net');
 const gsvg = makeId('svg', 'gsvg');
@@ -906,6 +921,7 @@ const sandbox = {
   scrollY: 0,
   scrollTo: () => {},
   matchMedia: () => ({matches: false, addEventListener: () => {}}),
+  CSS: {supports: () => false},
   ResizeObserver: class { observe() {} disconnect() {} },
   MutationObserver: class { observe() {} disconnect() {} },
   AbortController: AbortController,
@@ -984,6 +1000,7 @@ const sandbox = {
   console,
   Object, Array, Map, Set, String, Number, Boolean, Math, JSON, Error, RegExp, Promise, WeakMap,
 };
+sandbox.document.documentElement.dataset.demoSync = 'ready';
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
 sandbox.window.OrreryMobileComets = { MailComets: class { update() {} raise() {} placeCaptions() {} pause() {} } };
@@ -1178,7 +1195,7 @@ def test_mobile_ui_count_strip_grouped_headers_and_remote_reader_wiring() -> Non
     return {
       kind: 'state',
       name: st?.querySelector('.name')?.textContent || '',
-      agentName: st?.dataset?.agentName || '',
+      agentName: sandbox.OrreryPeople.target(st) || '',
       color: st?.querySelector('.name')?.style.getPropertyValue('color') || '',
       nameTitle: st?.querySelector('.name')?.title || '',
       nameAria: st?.querySelector('.name')?.getAttribute('aria-label') || '',

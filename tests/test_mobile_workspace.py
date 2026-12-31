@@ -53,15 +53,15 @@ def test_phone_activity_and_tablet_split_use_the_same_views(phone):
     assert js("""(() => {
         const graph = document.querySelector('#net').getBoundingClientRect();
         const sidebar = document.querySelector('.mobile-sidebar').getBoundingClientRect();
-        return graph.bottom <= sidebar.top && sidebar.bottom <= innerHeight &&
+        return graph.height > innerHeight * .9 && !sidebar.height &&
             document.querySelector('#activity').hidden &&
             document.querySelector('#net').contains(document.querySelector('#summary'));
     })()""")
 
-    js("document.querySelector('button[data-view=activity]').click()")
+    js("document.querySelector('#home-activity').click()")
     wait("document.querySelectorAll('.activity-mail').length === 3")
     assert js("!document.querySelector('#activity').hidden && document.querySelector('#graph-panel').hidden")
-    assert js("document.activeElement.dataset.view") == 'graph'
+    assert js("document.querySelector('#home-activity').ariaPressed") == 'true'
     js("window.timeVisibility = () => Array.from(document.querySelectorAll('.activity-mail time'), "
        "stamp => getComputedStyle(stamp).visibility)")
     assert js('timeVisibility()') == ['visible', 'visible', 'visible']
@@ -91,10 +91,10 @@ def test_phone_activity_and_tablet_split_use_the_same_views(phone):
             const sidebar = document.querySelector('.mobile-sidebar').getBoundingClientRect();
             return !document.querySelector('#activity').hidden &&
                 document.querySelector('.sidebar-head > .activity-head') !== null &&
-                graph.width > 480 && Math.abs(sidebar.top - panel.top) < 1 &&
-                Math.abs(panel.top - toolbar.top) < 1 && toolbar.bottom <= graph.top &&
-                toolbar.right <= sidebar.left && graph.height > 0 &&
-                graph.right <= sidebar.left && sidebar.right <= innerWidth &&
+                graph.width > 480 && graph.height > 0 && toolbar.height === 0 &&
+                (innerWidth < innerHeight ? graph.bottom <= sidebar.top :
+                    graph.right <= sidebar.left && Math.abs(sidebar.top - panel.top) < 1) &&
+                sidebar.right <= innerWidth && sidebar.bottom <= innerHeight &&
                 document.documentElement.scrollWidth <= innerWidth;
         })()""")
         assert js('timeVisibility()') == ['visible', 'hidden', 'visible']
@@ -183,7 +183,7 @@ def test_workspace_keeps_the_same_reader_and_private_draft_across_layouts(phone)
     wait("document.querySelector('.conversation-steps-heading')?.textContent === 'Working…'")
     # Inline includes the unmatched tool in the active tail as an observed step.
     assert js("document.querySelector('.conversation-steps-count').textContent") == '3 steps'
-    assert js("document.querySelector('.workspace-home-divider').offsetHeight") == 24
+    assert js("document.querySelector('.workspace-home-divider').offsetHeight") == 0
     # Enter from the single Reader with this agent preselected and continue on Graph.
     js("document.querySelector('#terminal-sheet [aria-label=\"Add SampleAgent to the workspace\"]').click()")
     wait("document.querySelector('.workspace-picker').open")
@@ -668,6 +668,10 @@ def test_ime_keys_stay_in_field(phone, field, key, code, android):
     press()
     assert js("[imeKey.key,imeKey.isComposing,imeKey.keyCode]") == [key, False, code]
     if field == "agent-search":
+        if android:
+            assert js("document.activeElement===imeField && imeField.value==='日本'")
+            code = 27 if key == "Escape" else 40
+            press()
         if key == "Escape":
             assert js("document.querySelector('#graph-search').hidden && !imeField.value")
         else:

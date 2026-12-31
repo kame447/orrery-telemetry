@@ -1356,11 +1356,9 @@
   #net{
     height:calc(100vh - 58px);
     background:
-      linear-gradient(var(--hair-2) 1px,transparent 1px),
-      linear-gradient(90deg,var(--hair-2) 1px,transparent 1px),
       radial-gradient(ellipse 68% 62% at 50% 42%,rgba(28,33,42,.68),transparent 72%),
       var(--bg);
-    background-size:48px 48px,48px 48px,auto;background-position:center}
+    background-position:center}
 
   .machine-badge{
     display:inline-flex;align-items:center;gap:4px;vertical-align:middle}
@@ -3124,7 +3122,7 @@ const RESUME_CAPABILITY_INFO={
   credential_missing:{label:'CREDENTIAL MISSING',detail:'The retained child credential is unavailable or invalid.'},
   credential_permission:{label:'UNSAFE PERMISSIONS',detail:'The retained child credential permissions are unsafe.'},
   identity_mismatch:{label:'IDENTITY MISMATCH',detail:'The retained child identity does not match this row.'},
-  config_unrestorable:{label:'CONFIG UNRESTORABLE',detail:'The child Codex configuration cannot be restored safely.'},
+  config_unrestorable:{label:'CONFIG UNRESTORABLE',detail:'Check the saved tools and Mail registration before resuming.'},
   retention_expired:{label:'RETENTION EXPIRED',detail:'The child resume retention period has expired.'},
   purged:{label:'PURGED',detail:'The retained child resume material was explicitly purged.'}
 };
@@ -4363,7 +4361,11 @@ function focusNode(name){
     if(e.target===name)nb.add(e.source);
   }
   document.getElementById('net').classList.add('focus');
-  for(const[nm,o]of gEls.node)o.grp.classList.toggle('hl',nb.has(nm));
+  for(const[nm,o]of gEls.node){
+    const active=nb.has(nm);
+    o.grp.classList.toggle('hl',active);
+    o.role?.classList.toggle('hl',active);
+  }
   for(const o of gEls.edge)
     o.ln.classList.toggle('hl',o.s===name||o.t===name);
   for(const o of gEls.badge||[])

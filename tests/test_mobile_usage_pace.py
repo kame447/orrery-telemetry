@@ -119,6 +119,7 @@ const sandbox = {{
   document: {{
     documentElement: {{ hasAttribute: () => false }},
     hidden: false,
+    querySelector: () => null, querySelectorAll: () => [],
     getElementById: id => byId.get(id) || null,
     createElement: tag => {{ created++; return new El(tag); }},
     createElementNS: (ns, tag) => {{ created++; return new El(tag, ns); }},
@@ -225,7 +226,7 @@ def test_pace_span_lookup_and_three_tier_thresholds() -> None:
     }
 
 
-def test_bar_and_dial_carets_and_percent_coloring_only_when_over_pace() -> None:
+def test_bar_markers_and_percent_coloring_only_when_over_pace() -> None:
     now = 1_700_000_000
     payload = {
         "server_time": now,
@@ -289,12 +290,9 @@ def test_bar_and_dial_carets_and_percent_coloring_only_when_over_pace() -> None:
         byId.get('usage-strip').click();
         const sections = details.querySelectorAll('.usage-provider');
         const out = sections.map(sec => {
-          const dial = sec.querySelector('.usage-dial');
-          const dialCaret = dial ? dial.querySelector('.usage-dial-pace') : null;
+          if (sec.querySelector('.usage-dial')) throw Error('duplicate gauge');
           const wins = sec.querySelectorAll('.usage-window').map(w => {
             const mark = w.querySelector('.usage-pace-mark');
-            const svg = mark ? mark.querySelector('svg') : null;
-            const path = svg ? svg.querySelector('path') : null;
             const fill = w.querySelector('.usage-bar-fill');
             return {
               tier: w.dataset.usageTier || null,
@@ -304,16 +302,9 @@ def test_bar_and_dial_carets_and_percent_coloring_only_when_over_pace() -> None:
               text: w.textContent,
               fillWidth: fill ? fill.style.map.width || null : null,
               markLeft: mark ? mark.style.map.left || null : null,
-              svgAttrs: svg ? svg.attrs : null,
-              pathD: path ? path.attrs.d : null,
             };
           });
           return {
-            dialTier: dial ? dial.dataset.usageTier || null : null,
-            dialPaceKnown: dial ? dial.dataset.paceKnown || null : null,
-            dialNum: dial ? dial.querySelector('.usage-dial-num').textContent : null,
-            dialCaretTransform: dialCaret ? dialCaret.attrs.transform : null,
-            dialCaretPath: dialCaret ? dialCaret.querySelector('path').attrs : null,
             windows: wins,
           };
         });
@@ -323,36 +314,19 @@ def test_bar_and_dial_carets_and_percent_coloring_only_when_over_pace() -> None:
     claude, codex, antigravity = got
 
     # Claude: 5h good (70% vs 50% pace), 7d warn (42% vs 50% pace, binding)
-    assert claude["dialTier"] == "warn"
-    assert claude["dialPaceKnown"] == "1"
-    assert claude["dialNum"] == "42%"
-    # At pace = 50% (a = pi), ro = 30.2 => x = 28 - 30.2 = -2.20, y = 28.00, rotate(180 + 90 = 270.00)
-    assert claude["dialCaretTransform"] == "translate(-2.20 28.00) rotate(270.00)"
-    assert claude["dialCaretPath"]["d"] == "M-2.4 -1.6 H2.4 L0 1.6 Z"
     assert len(claude["windows"]) == 2
     assert claude["windows"][0]["tier"] == "good"
     assert claude["windows"][0]["paceKnown"] == "1"
-    assert claude["windows"][0]["markLeft"] == "calc(50% - 3px)"
-    assert claude["windows"][0]["svgAttrs"]["width"] == "6"
-    assert claude["windows"][0]["svgAttrs"]["height"] == "4"
-    assert claude["windows"][0]["pathD"] == "M.9 .9 H5.1 L3 3.4 Z"
+    assert claude["windows"][0]["markLeft"] == "50%"
     assert claude["windows"][1]["tier"] == "warn"
     assert claude["windows"][1]["binding"] is True
-    assert claude["windows"][1]["markLeft"] == "calc(50% - 3px)"
+    assert claude["windows"][1]["markLeft"] == "50%"
 
     # Codex: low (40% vs 75% pace -> delta = -35 <= -15)
-    assert codex["dialTier"] == "low"
-    assert codex["dialPaceKnown"] == "1"
-    assert codex["dialNum"] == "40%"
-    # At pace = 75% (a = 1.5*pi), ro = 30.2 => x = 28.00, y = 28 - 30.2 = -2.20, rotate(270 + 90 = 360.00)
-    assert codex["dialCaretTransform"] == "translate(28.00 -2.20) rotate(360.00)"
     assert codex["windows"][0]["tier"] == "low"
-    assert codex["windows"][0]["markLeft"] == "calc(75% - 3px)"
+    assert codex["windows"][0]["markLeft"] == "75%"
 
     # Antigravity: unknown reset time -> carets omitted, fallback tier kept, no paceKnown
-    assert antigravity["dialTier"] == "good"
-    assert antigravity["dialPaceKnown"] is None
-    assert antigravity["dialCaretTransform"] is None
     assert antigravity["windows"][0]["paceKnown"] is None
     assert antigravity["windows"][0]["markLeft"] is None
 
@@ -407,7 +381,7 @@ def test_closed_sheet_and_unchanged_strip_skip_work_but_refresh_visible_usage() 
         strip.click();
         assert.equal(sheet.open, true);
         assert.equal(details.querySelectorAll('.usage-provider').length, 2);
-        assert.ok(details.querySelector('.usage-dial-svg'));
+        assert.equal(details.querySelector('.usage-window-pct').textContent, '64%');
         assert.match(details.textContent, /Resets in 2m/);
         payload.server_time += 60;
         const reading = payload.providers[0].windows[0];
@@ -485,7 +459,7 @@ def test_lab_quota_remains_separate_when_accounts_change() -> None:
         assert.equal(details.children.length, 3);
         assert.equal(details.children[0].querySelector('h3').textContent, 'Codex · Default');
         assert.equal(details.children[1].querySelector('h3').textContent, 'Codex · lab');
-        assert.equal(details.children[1].querySelector('.usage-dial-num').textContent, '0%');
+        assert.equal(details.children[1].querySelector('.usage-window-pct').textContent, '0%');
         assert.doesNotMatch(details.children[0].textContent, /5h window|21%/);
 
         const refresh = async () => { documentListeners.visibilitychange(); await settled(); };
@@ -494,7 +468,7 @@ def test_lab_quota_remains_separate_when_accounts_change() -> None:
         assert.equal(rows.children[0], primary);
         unaffected(2);
         assert.equal(lab.querySelector('b').textContent, 'Unavailable');
-        assert.equal(details.children[1].querySelector('.usage-dial'), null);
+        assert.equal(details.children[1].querySelector('.usage-window'), null);
         payload.providers.splice(1, 1);
         await refresh();
         assert.equal(rows.children.length, 2);
@@ -505,14 +479,11 @@ def test_lab_quota_remains_separate_when_accounts_change() -> None:
         """) is True
 
 
-def test_mobile_css_caret_overflow_and_pct_coloring_only_on_low_tier() -> None:
+def test_mobile_css_shared_usage_palette() -> None:
     css = MOBILE_CSS.read_text(encoding="utf-8")
     assert ".usage-bar-meter" in css
     assert "overflow:visible" in css
-    assert ".usage-dial-svg" in css
-    # Numeric % colored ONLY when tier is low when pace is known
-    assert ".usage-window[data-pace-known=\"1\"]:not([data-usage-tier=low]) .usage-window-pct { color:var(--ink); }" in css
-    assert ".usage-window[data-pace-known=\"1\"][data-usage-tier=low] .usage-window-pct { color:var(--usage-value,var(--alert)); }" in css
-    assert ".usage-dial[data-pace-known=\"1\"]:not([data-usage-tier=low]) .usage-dial-num { color:var(--ink); }" in css
-    assert ".usage-dial[data-pace-known=\"1\"][data-usage-tier=low] .usage-dial-num { color:var(--usage-value,var(--alert)); }" in css
+    assert ".usage-dial-svg" not in css
+    for tier in ('good', 'warn', 'low'):
+        assert f':is(.provider-reading,.usage-window)[data-usage-tier={tier}]' in css
     assert "--theme-ink-rgb" in css

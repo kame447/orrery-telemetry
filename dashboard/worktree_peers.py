@@ -1,6 +1,7 @@
 """Read-only worktree projections. No remote reference is a local action token."""
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
+from copy import deepcopy
 import json
 import re
 import threading
@@ -20,6 +21,7 @@ _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="worktree-peer")
 _lock = threading.Lock()
 _refs = OrderedDict()
 _versions = OrderedDict()
+_inflight = {}
 
 
 def local_path(path):
@@ -76,6 +78,13 @@ def _person(row):
         if value and _text(value) and re.fullmatch(r"[\w.-]{1,40}", value):
             agent[field] = value
     if "kind" in row:
+        if type(row.get("observed")) is int and 0 < row["observed"] < 2**40:
+            agent.update(observed=row["observed"], role=_text(row.get("role")))
+        if row.get("observations"):
+            agent["observations"] = [dict(kind=_string(o["kind"], "visited|reserved"), at=o["at"],
+                                          branch=_branch(o.get("branch")))
+                                     for o in _rows(row["observations"], 6)
+                                     if type(o.get("at")) is int and 0 < o["at"] < 2**40]
         agent.update(id=_id(row["id"]), kind=_string(row["kind"], "visited|reserved"))
     else:
         state = row.get("state")
@@ -118,7 +127,8 @@ def _event(row, child=False):
 
 
 def _repo(row):
-    return dict(id=_id(row["id"]), repoKey=_key(row["repoKey"]) if row.get("repoKey") else None,
+    return dict(**({"dag": _id(row["dag"])} if row.get("dag") else {}),
+                id=_id(row["id"]), repoKey=_key(row["repoKey"]) if row.get("repoKey") else None,
                 name=_text(row["name"]), tracking=_branch(row.get("tracking")),
                 tip=_key(row["tip"]) if row.get("tip") else None, history_available=row["history_available"] is True)
 
@@ -135,6 +145,50 @@ def _checkout(row):
             if subject := _text(original.get("subject")):
                 agent["subject"] = subject
     return out
+
+
+def _graph(data):
+    """No local action IDs, path fields, author addresses, bodies or raw URLs."""
+    def oid(value):
+        return _string(value, r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+    result = dict(page=_id(data["page"]), base=_branch(data.get("base")) or "HEAD",
+                  root=oid(data["root"]) if data.get("root") else None, dag=[])
+    for key in ("older", "more"):
+        result[key] = _id(data[key]) if data.get(key) else None
+    for n in _rows(data["dag"], 2000):
+        if not isinstance(n["parents"], list) or type(n["at"]) is not int or not 0 <= n["at"] < 2**40:
+            raise ValueError
+        row = dict(oid=oid(n["oid"]), parents=[oid(p) for p in n["parents"]],
+                   at=n["at"], title=_text(n["title"]))
+        if "refs" in n:
+            if not isinstance(n["refs"], list) or len(n["refs"]) > 64:
+                raise ValueError
+            row["refs"] = [ref for ref in n["refs"] if _branch(ref)]
+        if n.get("branch") and _branch(n["branch"]):
+            row["branch"] = n["branch"]
+        if type(n.get("pr")) is int and 0 < n["pr"] < 10**10:
+            row["pr"] = n["pr"]
+            if n.get("state") in ("OPEN", "MERGED", "CLOSED"):
+                row["state"] = n["state"]
+        if "inspect" in n:
+            row["inspect"] = _id(n["inspect"])
+        if n.get("limitation") in ("shallow", "limit", "unavailable", "timeout"):
+            row["limitation"] = n["limitation"]
+        if "actors" in n:
+            row["actors"] = [_person(a) for a in _rows(n["actors"], 32)]
+        if "checkouts" in n:
+            if type(n.get("moreCheckouts")) is int and 0 < n["moreCheckouts"] < 2**31:
+                row["moreCheckouts"] = n["moreCheckouts"]
+            row["checkouts"] = []
+            for t in _rows(n["checkouts"], 32):
+                row["checkouts"].append(dict(
+                    id=wt._id("graph", t["id"]) if "revision" in t else _id(t["id"]),
+                    branch=_branch(t.get("branch")), title=_text(t.get("title")),
+                    dirty=t["dirty"] if type(t.get("dirty")) is bool else None,
+                    agents=[_person(a) for a in _rows(t["agents"], 128)]))
+        result["dag"].append(row)
+    return result
 
 
 def project(data):
@@ -155,6 +209,8 @@ def project(data):
             active.sort(key=lambda t: min(map(wt._rank, t["agents"])))
             out["activities"] = [_checkout(dict(t,id=wt._id("activity",t["id"]))) for t in active[:128]]
             out["partial"] |= len(active) > 128
+    elif "dag" in data:
+        out.update(_graph(data))
     elif "events" in data:
         out.update(page=_id(data["page"]), events=[_event(e) for e in _rows(data["events"], 40)])
         if "repo" in data:
@@ -224,7 +280,10 @@ def _catalog(scope, answers):
         ids = {}
         for r in data["repos"]:
             key = (r["repoKey"], r["tracking"]) if r["repoKey"] and r["tracking"] else (name, r["id"])
-            group = groups.setdefault(key, dict(r, sources={}))
+            group = groups.setdefault(key, dict(r, sources={}, graphs={}))
+            group.pop("dag", None)
+            if r.get("dag"):
+                group["graphs"][name] = (r["id"], "dag", r["dag"])
             group["history_available"] |= r["history_available"]
             group["sources"][name] = (r["id"], r["tip"], None)
             ids[r["id"]] = group
@@ -235,6 +294,10 @@ def _catalog(scope, answers):
         sources = group.pop("sources")
         group.update(id=_issue(scope, "repo", None, sources), machines=list(sources),
                      tips={name:item[1] for name,item in sources.items()})
+        graphs = group.pop("graphs")
+        if graphs:
+            group["graphs"] = {name: _issue(scope, "page", group["id"], {name: target})
+                               for name, target in graphs.items()}
     for t in activities:
         t["repo"] = t["repo"]["id"] if t["repo"] else None
     activities.sort(key=lambda t: min(map(wt._rank, t["agents"])))
@@ -372,11 +435,25 @@ def collect(path, config, scope, timed, relay):
                        if p.get("mail_only") is False and _text(name)}
     deadline = time.monotonic() + (3.5 if repo else 1.8)
     jobs = {}
+    shared = {}
     for name, source in targets.items():
         rid, _, cursor = source[:3]
         suffix = "?repo="+rid if rid else "/revision" if version else ""
         if action and cursor:
             suffix += "&"+action+"="+cursor
+        if action == "page" and source[1] == "dag":
+            # Coalesce only overlapping reads of the same authorized grant.
+            # Only the exporting host can validate its Git stamp on a later read.
+            key = generation, name, token, suffix
+            with _lock:
+                job = _inflight.get(key)
+                if job is None or job.done():
+                    job = _pool.submit(_fetch, cfg, name, suffix, deadline, timed, relay)
+                    if len(_inflight) < 64:
+                        _inflight[key] = job
+                jobs[name] = job
+                shared[name] = key
+            continue
         if not version:
             jobs[name] = _pool.submit(_fetch, cfg, name, suffix, deadline, timed, relay)
             continue
@@ -392,19 +469,23 @@ def collect(path, config, scope, timed, relay):
                     _versions.popitem(last=False)
             jobs[name] = job
     wait(jobs.values(), timeout=max(0,deadline-time.monotonic()))
+    with _lock:
+        for name, key in shared.items():
+            if _inflight.get(key) is jobs[name]:
+                del _inflight[key]
     if jobs and cfg != config():
         return 409, {}
     answers, states = {}, {}
     for name in sorted(jobs):
         job = jobs[name]
         if not job.done():
-            if not version:
+            if not version and name not in shared:
                 job.cancel()
             states[name] = "unavailable"
         else:
             result = job.result()
             if isinstance(result, dict):
-                answers[name] = result
+                answers[name] = deepcopy(result) if name in shared else result
             else:
                 states[name] = result
     if repo and action in (None, "before"):
@@ -421,8 +502,22 @@ def collect(path, config, scope, timed, relay):
         revision = wt._id(generation, states, [(k,d.get("revision")) for k,d in answers.items()])
         if version:
             return 200, dict(v=2, revision=revision, status=states)
-        result = (_history(generation, repo, action, targets, answers, ref[5], states) if repo and answers else
-                  _catalog(generation, answers))
+        if action == "page" and len(targets) == 1 and next(iter(targets.values()))[1] == "dag":
+            name, graph = next(iter(answers.items()))
+            if "dag" not in graph:
+                return 503, {}
+            result = dict(graph, machine=name)
+            for node in result["dag"]:
+                if node.get("inspect"):
+                    node["inspect"] = _issue(generation, "page", repo,
+                                              {name: (targets[name][0], "dag", node["inspect"])})
+            for field in ("older", "more"):
+                if graph[field]:
+                    result[field] = _issue(generation, "page", repo,
+                                           {name: (targets[name][0], "dag", graph[field])})
+        else:
+            result = (_history(generation, repo, action, targets, answers, ref[5], states) if repo and answers else
+                      _catalog(generation, answers))
         if not repo:
             result["revision"] = revision
         if action == "page":
@@ -431,7 +526,7 @@ def collect(path, config, scope, timed, relay):
         if len(json.dumps(result)) > LIMIT:
             result["partial"] = True
             # Large summaries remain accessible individually via their entry IDs.
-            if action == "page":
+            if action == "page" and "events" in result:
                 for row in sorted(result["events"], key=lambda r: len(json.dumps(r)), reverse=True):
                     row.pop("actors", None)
                     row["summary_complete"] = False

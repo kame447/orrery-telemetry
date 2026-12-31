@@ -7,6 +7,13 @@ phone payloads cannot replace them. A failed commit is never retried here.
 from __future__ import annotations
 
 import http.client
+import os
+from pathlib import Path
+
+try:
+    from . import http_operator
+except ImportError:
+    import http_operator
 import json
 import re
 import secrets
@@ -65,7 +72,7 @@ KEY_ERRORS=frozenset({'input_key_invalid','input_key_rate_limited','input_busy',
     'input_choice_unavailable','input_target_changed','input_epoch_changed'})
 RECEIPT_ERROR=re.compile(r'[a-z][a-z0-9_-]{0,63}\Z')
 STOP_NOW=('working','waiting')  # What the person's screen said when they pressed Exit again.
-SESSION_ACTIONS={'view':{'name'},'exit':{'ticket'},'resume':{'ticket'},
+SESSION_ACTIONS={'view':{'name'},'exit':{'ticket'},'resume':{'ticket'},'reconfigure':{'ticket','value'},
                  'computer_use':{'ticket','value'},'browser_mode':{'ticket','value'},
                  'permissions':{'ticket','value'},'effort':{'ticket','value'},'switch':{'ticket','value'},
                  'speed':{'ticket','value'}}
@@ -78,6 +85,12 @@ def plain_steer_text(value):
     return (isinstance(value,str) and bool(value) and value==value.strip()
             and value[0] not in '/!$>'
             and not any(category(char) in {'Cc','Cf','Cs','Zl','Zp'} for char in value)
+            and len(value.encode('utf-8'))<=4096)
+
+
+def composed_steer_text(value):
+    return (isinstance(value,str) and bool(value.strip()) and value.lstrip()[0] not in '/!$>'
+            and not any(c!='\n' and category(c) in {'Cc','Cf','Cs','Zl','Zp'} for c in value)
             and len(value.encode('utf-8'))<=4096)
 
 
@@ -101,13 +114,17 @@ def request_fields(operation,payload,*,steer=False,instance_identity=False):
     fields=set() if operation=='capability' else OPERATIONS.get(operation)
     if fields is None or not isinstance(payload,dict):return False
     fields=set(fields)
+    validate=composed_steer_text if steer==2 else plain_steer_text
     if operation=='queue':
         action=payload.get('action')
         if not _matches(EPOCH,payload.get('epoch')):return False
         if action!='capability':
-            if (action not in ('queue','queue-status','promote') or not plain_steer_text(payload.get('text'))
+            if (action not in ('queue','queue-status','promote') or not validate(payload.get('text'))
                     or not _matches(HEX,payload.get('choice')) or not _matches(HEX,payload.get('revision'))):return False
             fields|={'choice','revision','text'}
+            if action!='queue' and steer==2:
+                if not _matches(EPOCH,payload.get('queueId')):return False
+                fields.add('queueId')
     if operation=='preview':
         fields|={key for key in ('lines','bytes','offset','snapshot') if key in payload}
         if 'cols' in payload or 'rows' in payload:fields|={'cols','rows'}
@@ -129,7 +146,7 @@ def request_fields(operation,payload,*,steer=False,instance_identity=False):
         if action=='exit' and 'after_turn' in payload:
             if payload['after_turn'] is not True or payload.get('stop_now','working') not in STOP_NOW:return False
             fields|={'after_turn','stop_now'}&set(payload)
-        if action=='switch' and not isinstance(payload.get('value'),dict):return False  # The Cockpit checks what is in it.
+        if action in ('switch','reconfigure') and not isinstance(payload.get('value'),dict):return False
         if action=='computer_use' and payload.get('value') not in ('off','view','control'):return False
         if action=='browser_mode':
             if not _valid_browser_choice(payload.get('value'), payload):return False
@@ -159,7 +176,7 @@ def request_fields(operation,payload,*,steer=False,instance_identity=False):
                 or not _matches(QUESTION_TOKEN,question['token']) or not valid_choice(question['choice'])):return False
         fields.add('question')
     if operation=='prepare' and 'mode' in payload:
-        if not steer or payload['mode']!='steer' or 'question' in payload or not plain_steer_text(payload.get('text')):
+        if not steer or payload['mode']!='steer' or 'question' in payload or not validate(payload.get('text')):
             return False
         fields.add('mode')
     if set(payload)!=fields:return False
@@ -278,12 +295,27 @@ def _public_target(value,*,proof=True,instance_identity=False):
 def _session_response(value, action):
     base = {'contract', 'epoch', 'ok'}
     if value.get('ok') is False:
+        if action == 'reconfigure' and 'resume_confirmation_pending' in value:
+            if value['resume_confirmation_pending'] is not True:
+                raise InputUnavailable('input_response_invalid')
+            base = base | {'resume_confirmation_pending'}
         if (base | {'error'} <= set(value) <= base | {'error', 'stopped', 'count_only', 'seen', 'stop_now', 'interrupted'}
                 and all(value[key] in STOP_NOW for key in ('stop_now', 'interrupted') if key in value) and value.get('count_only', True) is True
                 and all(isinstance(value.get(key, ''), str) for key in ('error', 'seen')) and type(value.get('stopped', False)) is bool):
             return value
     elif value.get('ok') is True:
+        if action == 'reconfigure':
+            if set(value) == base | {'action'} and value['action'] == 'resumed':
+                return value
+            if (set(value) == base | {'before','after','action','review','expires_in','expands'}
+                    and value['action'] in ('restart','resume') and value['expires_in'] == 90
+                    and isinstance(value['expands'],list) and isinstance(value['review'],str)
+                    and re.fullmatch('[A-Za-z0-9_-]{16,256}',value['review'])
+                    and all(isinstance(value[k],dict) for k in ('before','after'))):
+                return value
         view_fields = base | {'ticket', 'controls', 'can_exit', 'managed_launch'}
+        if action == 'view' and isinstance(value.get('reconfigure_v1'),dict):
+            view_fields.add('reconfigure_v1')
         resume_fields = {'can_resume', 'resume_reason'}
         if (action == 'view' and view_fields <= set(value) <= view_fields | resume_fields | {'permission_batch', 'exit_after_turn'}
                 and value.get('exit_after_turn', 'booked') in ('available', 'booked', *STOP_NOW)
@@ -377,7 +409,7 @@ class InputClient:
         except (ValueError,UnicodeError): raise InputUnavailable('input_request_invalid') from None
         if len(data)>ATTACHMENT_JSON_LIMITS.get(operation,MAX_JSON_BYTES): raise InputUnavailable('input_request_invalid')
         options={'attachment_label':label} if label else {}
-        if steer:options['steer']=True
+        if steer:options['steer']=steer
         if instance_identity:options['instance_identity']=True
         if ink_ticket:options['ink_ticket']=ink_ticket
         if preview_header:return self._post(operation,data,**options)
@@ -404,7 +436,7 @@ class InputClient:
             identity_active=instance_identity_flag or self.identity_epoch_active
             # Session controls carry no identity header; the cockpit checks their agent itself.
             allow_identity=instance_identity_flag and operation in INSTANCE_IDENTITY_OPERATIONS
-            if ((steer and operation not in STEER_OPERATIONS)
+            if ((steer and operation not in STEER_OPERATIONS and not (operation=='queue' and steer==2))
                     or (instance_identity and operation not in INSTANCE_IDENTITY_OPERATIONS)
                     or not request_fields(operation,payload,steer=steer,instance_identity=allow_identity)):
                 raise InputUnavailable('input_request_invalid')
@@ -504,6 +536,10 @@ class InputClient:
                     valid=set(value)=={'contract','epoch','native_queue'} and value['native_queue'] is True
                 else:
                     valid=set(value)=={'contract','epoch','state'} and value['state'] in ('accepted','refused','drafted','unknown')
+                    if steer==2 and value.get('state')=='accepted' and (payload['action']!='queue' or 'queueId' in value):
+                        valid=(set(value)=={'contract','epoch','state','queueId'}
+                               and _matches(EPOCH,value.get('queueId'))
+                               and (payload['action']=='queue' or payload.get('queueId')==value['queueId']))
                     if payload['action']=='queue' and value.get('state')=='refused' and 'error' in value:
                         valid=(set(value)=={'contract','epoch','state','error'}
                                and _matches(RECEIPT_ERROR,value['error']))
@@ -684,7 +720,7 @@ class InputClient:
                 except OSError: pass
             timer=threading.Timer(max(.001,deadline-time.monotonic()),expire); timer.daemon=True; timer.start()
             headers={'X-ORRERY-Mobile-Preview':f'{MAX_PREVIEW_LINES}/{MAX_PREVIEW_BYTES}'} if operation=='preview' and preview_header else {}
-            if steer:headers[STEER_HEADER]='1'
+            if steer:headers[STEER_HEADER]='2' if steer==2 else '1'
             if ink_ticket:headers['X-ORRERY-Ink-Ticket']=ink_ticket
             if instance_identity and operation in INSTANCE_IDENTITY_OPERATIONS:headers[INSTANCE_IDENTITY_HEADER]='1'
             if operation in RECEIPT_OPERATIONS:headers[RECEIPT_HEADER]='1'
@@ -695,7 +731,20 @@ class InputClient:
                                 'X-ORRERY-Mobile-Session-Speed':'1',
                                 'X-ORRERY-Mobile-Viewport':'1',INSTANCE_IDENTITY_HEADER:'1'})
             if operation=='session':headers.update({'X-ORRERY-Mobile-Permission-Batch':'1','X-ORRERY-Mobile-Exit-After-Turn':'1'})
-            if operation=='session' and self.managed_send:headers['X-ORRERY-Mobile-Managed-Send']='1'
+            if operation=='session':
+                action = json.loads(data).get('action')
+                if self.managed_send:
+                    headers['X-ORRERY-Mobile-Managed-Send']='1'
+                    if action in ('view','reconfigure'):
+                        headers['X-ORRERY-Mobile-Reconfigure']='1'
+                if action=='reconfigure':
+                    if not self.managed_send:
+                        raise InputUnavailable('input_request_denied')
+                    home = Path(os.environ.get('AGENTSTACK_HOME') or Path.home()/'.agentstack')
+                    try:
+                        headers['Authorization']='Bearer '+http_operator.read_capability(home)
+                    except http_operator.AdmissionError:
+                        raise InputUnavailable('input_request_denied') from None
             if attachment_label:headers['X-ORRERY-Attachment-Label']=attachment_label
             connection.request('POST','/_mobile/terminal/'+operation,body=data,headers={
                 'Host':f'127.0.0.1:{self.port}','Origin':f'http://127.0.0.1:{self.port}',

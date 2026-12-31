@@ -42,8 +42,9 @@ window.OrreryWorktrees = (() => {
     pane.append(find, message, list);
     host.append(pane);
     let session, detail, timer, selected, data, masked, away = false;
-    const fictional = !phone && (window.AGENTSTACK_DEMO_FORCE ||
+    const isFictional = () => !phone && (!!window.AGENTSTACK_DEMO_FORCE ||
       new URLSearchParams(location.search).get('demo') === '1');
+    let fictional=isFictional(), validUntil=0, privacy;
     const plain = text => text, withheld = () => '…';
     let parentRoot;
     try { parentRoot = parent.document.documentElement; } catch {}
@@ -57,17 +58,21 @@ window.OrreryWorktrees = (() => {
       return mode === 'on' || demo?.on ? demo?.mask || withheld : plain;
     }
     function mask() {
+      fictional=isFictional();
       const next = masker();
-      if (masked === next) return;
+      const mode=JSON.stringify([fictional,parentRoot?.dataset.demo,parentRoot?.dataset.demoSync]);
+      if (masked === next && privacy === mode) return;
+      privacy=mode;
+      stop();
+      forget();
       masked = next;
       pane.classList.toggle('wt-masked', masked !== plain);
       expanded.clear();
       edit = null;
       search.disabled = false;
       search.value = '';
-      render();
     }
-    const observer = new MutationObserver(mask);
+    const observer = new MutationObserver(sync);
     for (const root of new Set([document.documentElement, parentRoot])) {
       if (root) observer.observe(root, {attributes:true, attributeFilter:['data-demo','data-demo-sync']});
     }
@@ -315,9 +320,12 @@ window.OrreryWorktrees = (() => {
         render();
       }).catch(()=>{if(!signal.aborted)message.textContent='Details unavailable';});
     }
-    function activities(query){
+    function activities(query,supplement){
+      const target=supplement?.target||active;
+      const scope=supplement?.scope;
       const rows=[], seen=new Set();
       const add=(t,repo,machine='')=>{
+        if(scope&&!(machine?scope.peer:scope.local).has(repo.id))return;
         for(const person of t.agents){
           const k=keyOf({...person,machine}), current=roster?.get(k);
           const a={...person,...current,machine};
@@ -329,7 +337,7 @@ window.OrreryWorktrees = (() => {
       for(const r of data?.repos||[])for(const t of r.trees)add(t,r);
       for(const a of data?.unassigned||[])add({id:'local-'+a.name,source:'role',agents:[a],unplaced:true},{});
       for(const t of peers?.activities||[])add({...t,unplaced:true,agents:t.agents.map(a=>({...a,machine:t.machine}))},peers.repos.find(r=>r.id===t.repo)||{},t.machine);
-      if(roster)for(const [k,a] of roster)if(!seen.has(k))
+      if(roster&&!scope)for(const [k,a] of roster)if(!seen.has(k))
         rows.push({a,t:{id:k,title:a.role||a.name,agents:[a],unplaced:true},repo:{}});
       const rank=a=>({ask:0,question:0,work:1})[a.state]??2;
       const priority=({a,repo})=>rank(a)===2?4:(repo.id?0:2)+rank(a);
@@ -338,8 +346,10 @@ window.OrreryWorktrees = (() => {
       const state=Object.entries(peers?.status||{}).map(([pc,s])=>masked(pc)+' '+
         (s==='unsupported'?'needs update':s)).join(' · ');
       head.append(node('small','',state));
-      active.replaceChildren(head);
-      const matches=rows.filter(({t,a,repo})=>(repo.id||rank(a)<2)&&[activityTitle(t,a),branch(t),agentName(a),a.role,repo.name,data?.machine]
+      if(!supplement)target.replaceChildren(head);
+      const matches=rows.filter(({t,a,repo})=>
+        (!supplement||(!supplement.people.has(keyOf(a))&&(a.machine||rank(a)<2)))&&
+        (repo.id||rank(a)<2)&&[activityTitle(t,a),branch(t),agentName(a),a.role,repo.name,data?.machine]
         .some(v=>masked(v||'').toLowerCase().includes(query)));
       const cap=Math.max(small?3:4,matches.filter(({a})=>rank(a)<2).length);
       const all=query||expanded.has('agents');
@@ -351,19 +361,21 @@ window.OrreryWorktrees = (() => {
           node('span','wt-who',masked(a.name));
         const line=node('div','wt-current');
         pick.textContent=masked(activityTitle(t,a));
-        line.append(face(a),who,pick,node('small','wt-place',[repo.name,a.machine||data?.machine].filter(Boolean).map(v=>masked(v)).join(' · ')),activity(a));
-        active.append(line);
-        if(key===selected)active.append(card(t,repo,a));
+        line.append(supplement&&masked!==plain?node('span','wt-face'):face(a),who,pick,node('small','wt-place',[repo.name,a.machine||data?.machine].filter(Boolean).map(v=>masked(v)).join(' · ')),activity(a));
+        target.append(line);
+        if(key===selected&&(!supplement||masked===plain))target.append(card(t,repo,a));
       }
-      if(!query&&matches.length>cap)active.append(button('wt-more',all?'Show less':'Show all',()=>{
+      if(!query&&matches.length>cap)target.append(button('wt-more',all?'Show less':'Show all',()=>{
         if(all)expanded.delete('agents');else expanded.add('agents');render();
       }));
       if(query&&inventory)for(const r of inventory.repos){
+        if(scope&&!scope.local.has(r.id))continue;
         for(const t of r.trees){
+          if(supplement?.ids.has(t.id))continue;
           t.inventory=true;
           if(t.agents.length||![titleOf(t),branch(t),r.name].some(v=>masked(v).toLowerCase().includes(query)))continue;
-          active.append(button('wt-pick',masked(titleOf(t))+' · '+masked(r.name),()=>choose(t)));
-          if(t.id===selected)active.append(card(t,r));
+          target.append(button('wt-pick',masked(titleOf(t))+' · '+masked(r.name),()=>choose(t)));
+          if(t.id===selected&&(!supplement||masked===plain))target.append(card(t,r));
         }
       }
     }
@@ -737,6 +749,578 @@ window.OrreryWorktrees = (() => {
         refresh(session.signal,true);
       }));
     }
+    // A graph page uses the existing scoped history transport. Page handles
+    // are opaque; neither a revision expression nor a path leaves the viewer.
+    const graphs=new Map();
+    let graphFilter='', picked='', popover, graphLimit=100;
+    function graphSources(){
+      const result=[];
+      for(const remote of [false,true]){
+        const catalog=remote?peers:data;
+        for(const repo of catalog?.repos||[]){
+          const grants=remote?repo.graphs:{local:repo.dag};
+          for(const [host,token] of Object.entries(grants||{})){
+            if(!token)continue;
+            const machine=remote?host:catalog.machine||'Local';
+            const key=JSON.stringify([remote,repo.id,host]);
+            result.push({remote,repo,key,machine,token,group:repo.repoKey||key});
+          }
+        }
+      }
+      return result;
+    }
+    async function graphPage(source,token,signal,append=false){
+      const {key,repo,remote,machine}=source;
+      const prior=graphs.get(key);
+      if(prior?.busy||signal.aborted)return;
+      if(append && (!prior?.points || prior.token!==source.token))return;
+      const entry={...prior,busy:true,failed:false,remote,token:source.token};
+      graphs.set(key,entry);
+      try{
+        const path=remote?'/peers':'/history';
+        const page=await request(path+'?repo='+repo.id+'&page='+token,signal);
+        if(signal.aborted||graphs.get(key)!==entry)return;
+        if(edit){
+          if(prior)graphs.set(key,prior);else graphs.delete(key);
+          return;
+        }
+        if(page.page!==token||!Array.isArray(page.dag))throw Error();
+        const points=append?entry.points:new Map();
+        if(!append){entry.extended=false;entry.consumed=new Set();}
+        else if(token!==source.token)entry.consumed.add(token);
+        for(const n of page.dag){
+          if(masked===plain)points.set(n.oid,n);
+          else points.set(n.oid,{oid:n.oid,parents:n.parents,at:n.at,title:'…',refs:n.refs?.map(withheld)});
+        }
+        const cursors=new Set(append?entry.cursors:[]);
+        cursors.delete(token);
+        for(const next of [page.more,page.older])if(next&&next!==token&&!entry.consumed.has(next))cursors.add(next);
+        Object.assign(entry,{points,cursors,base:page.base,root:page.root,machine});
+      }catch{
+        if(!signal.aborted){
+          entry.failed=true;
+          if(!append)delete entry.points;
+        }
+      }finally{
+        entry.busy=false;
+        if(!signal.aborted)redraw();
+      }
+    }
+    async function refreshGraphs(signal,remote){
+      const sources=graphSources().filter(s=>s.remote===remote);
+      for(const [key,g] of graphs)if(g.remote===remote&&!sources.some(s=>s.key===key))graphs.delete(key);
+      // One pool per visible session. A late completion cannot take a
+      // slot from the next session or write its token into a new graph.
+      const pool=graphPool;
+      await Promise.all(sources.map(s=>new Promise(done=>{
+        pool.queue.push(async()=>{
+          try{
+            if(signal.aborted||edit)return;
+            const prior=graphs.get(s.key);
+            if(prior?.token!==s.token)graphs.delete(s.key);
+            await graphPage(s,s.token,signal,graphs.get(s.key)?.extended);
+          }finally{done();}
+        });
+        drainGraphs(pool);
+      })));
+    }
+    let graphPool;
+    function drainGraphs(pool){
+      while(pool.active<3&&pool.queue.length){
+        pool.active++;
+        pool.queue.shift()().finally(()=>{pool.active--;drainGraphs(pool);});
+      }
+    }
+    function graphGroups(sources){
+      const groups=new Map();
+      for(const s of sources){
+        const page=graphs.get(s.key);
+        if(!groups.has(s.group))groups.set(s.group,{key:s.group,repo:s.repo,points:new Map(),sources:[]});
+        const g=groups.get(s.group);
+        g.sources.push(s);
+        if(!page?.points||page.token!==s.token)continue;
+        g.root ||= page.root;
+        const base={name:page.base||'HEAD',machine:s.machine,root:page.root,seen:new Set(),gap:false};
+        const todo=[base.root];
+        while(todo.length){
+          const oid=todo.pop();
+          if(base.seen.has(oid))continue;
+          const point=page.points.get(oid);
+          if(!point){base.gap=true;continue;}
+          base.seen.add(oid);
+          todo.push(...point.parents);
+        }
+        for(const raw of page.points.values()){
+          let n=g.points.get(raw.oid);
+          if(!n){
+            n={...raw,group:g,refs:new Set(),children:[],boxes:[],inspections:[],people:new Map(),machines:new Set(),
+              bases:[],moreCheckouts:0};
+            g.points.set(n.oid,n);
+          }
+          n.title ||= raw.title;
+          n.bases.push(base);
+          n.moreCheckouts+=raw.moreCheckouts||0;
+          if(raw.state==='OPEN'){n.state=raw.state;n.pr=raw.pr;}
+          if(page.root===raw.oid)n.refs.add(page.base);
+          for(const ref of raw.refs||[])n.refs.add(ref);
+          for(const t of raw.checkouts||[]){
+            const agents=t.agents.map(a=>({...a,repo:s.repo.id,machine:s.machine,remote:s.remote}));
+            n.boxes.push({...t,sourceTree:t,agents,remote:s.remote,machine:s.machine});
+            for(const a of agents)n.people.set(s.machine+'/'+(a.actorId||'live:'+a.name),{...a,repo:s.repo.id});
+          }
+          if(raw.inspect)n.inspections.push({source:s,token:raw.inspect});
+          for(const a of raw.actors||[]){
+            const k=s.machine+'/'+a.id,live=n.people.get(k);
+            n.people.set(k,{...live,...a,role:a.role||live?.role,repo:s.repo.id,machine:s.machine,remote:s.remote});
+          }
+          n.machines.add(s.machine);
+        }
+      }
+      return [...groups.values()].sort((a,b)=>Number(/telemetry/i.test(b.repo.name))-Number(/telemetry/i.test(a.repo.name)));
+    }
+    function graphJobs(g,query){
+      const points=g.points;
+      for(const n of points.values()){
+        for(const oid of n.parents)points.get(oid)?.children.push(n);
+        n.key=g.key+':'+n.oid;
+      }
+      // Colour the first-parent spine separately from reachability. A
+      // second-parent commit already reachable from base isn't an open tip.
+      for(let n=points.get(g.root);n&&!n.spine;n=points.get(n.parents[0]))n.spine=true;
+      const jobs=[];
+      for(const n of points.values()){
+        const merge=n.parents.length>1, unborn=/^0+$/.test(n.oid);
+        const reached=n.bases.filter(b=>b.seen.has(n.oid));
+        const gap=n.bases.some(b=>b.gap&&!b.seen.has(n.oid));
+        const tip=!reached.length&&!gap&&!n.children.length;
+        const stage=n.refs.size||n.boxes.length||n.children.length!==1||n.spine||merge||tip;
+        if(!stage&&!query)continue;
+        n.tip=tip;n.merge=merge;
+        const segment=merge?points.get(n.parents[1]):n;
+        let first=segment;
+        n.count=first?1:0;
+        while(first?.parents.length===1&&n.count<points.size){
+          const p=points.get(first.parents[0]);
+          if(!p||p.spine||p.children.length>1||p.parents.length>1||p.refs.size)break;
+          first=p;n.count++;
+        }
+        n.fork=points.get(first?.parents[0]);
+        const owner=n.boxes.find(t=>t.title);
+        n.branch=owner?.branch||n.branch||n.boxes.find(t=>t.branch)?.branch||[...n.refs][0]||'';
+        n.label=owner?.title||(n.pr&&n.title!==n.branch?n.title:null)||
+          (merge&&n.branch?first?.title:null)||
+          (n.tip&&!merge?first?.title:null)||n.title||n.branch||'Untitled';
+        n.status=n.state==='OPEN'?'PR #'+n.pr+' open':n.state==='MERGED'?'#'+n.pr+' merged':
+          reached.length&&reached.length<n.bases.length?'On '+masked(reached[0].machine):
+          gap?'Incomplete history':!reached.length?'Off '+masked(n.bases[0].name):
+          merge?'Merged'+(n.pr&&!n.state?' · #'+n.pr:''):
+          n.children.length>1?'Branch point':'Commit';
+        for(const t of n.boxes)if(t.dirty||unborn){
+          jobs.push({...n,key:n.key+':'+t.machine+t.id,dirty:true,merge:false,tip:false,
+            branch:t.branch||'',label:t.title||t.branch||'First changes',status:unborn?'First changes':'Uncommitted',
+            boxes:[t],people:new Map(t.agents.map(a=>[a.name,a])),machines:new Set([t.machine]),
+            parents:unborn?[]:[n.oid],at:Math.floor(Date.now()/1000),count:0,fork:unborn?null:n});
+        }
+        if(!unborn)jobs.push(n);
+      }
+      return jobs.filter(n=>!query||[n.label,n.branch,n.title,n.status,g.repo.name,...n.refs,
+        ...[...n.people.values()].map(a=>a.name)].some(s=>String(masked(s||'')).toLowerCase().includes(query)));
+    }
+    function graphOrder(jobs){
+      const available=new Set(jobs);
+      for(const n of jobs){n.edges=[];n.parentSlots=[];n.arcs=[];n.incoming=0;}
+      for(const n of jobs){
+        for(const [slot,oid] of n.parents.entries()){
+          let p=n.group.points.get(oid),steps=0;
+          while(p&&!available.has(p)&&p.parents.length===1&&p.children.length===1&&
+                !p.refs.size&&!p.spine&&++steps<n.group.points.size)p=n.group.points.get(p.parents[0]);
+          if(p&&available.has(p)){n.edges.push(p);n.parentSlots.push(slot);p.incoming++;}
+          else n.continues=true;
+        }
+      }
+      // Kahn order keeps children above their parents even with clock skew.
+      const pool=jobs.filter(n=>!n.incoming),order=[];
+      const compare=(a,b)=>a.at-b.at||b.key.localeCompare(a.key);
+      pool.sort(compare);
+      while(pool.length){
+        const n=pool.pop();n.index=order.length;order.push(n);
+        for(const p of n.edges)if(!--p.incoming){pool.push(p);pool.sort(compare);}
+      }
+      return order;
+    }
+    let drawerJob;
+    function closeDrawer(){
+      if(edit)return;
+      const drawer=history.querySelector('.wd-drawer');
+      drawerJob?.abort();
+      const key=picked;
+      const finish=()=>{
+        if(picked!==key||!drawer?.isConnected)return;
+        picked='';render();
+      };
+      if(!drawer||matchMedia('(prefers-reduced-motion: reduce)').matches)return finish();
+      drawer.classList.add('wd-out');
+      drawer.addEventListener('animationend',finish,{once:true});
+    }
+    function personCard(a,signal){
+      const card=node('section','wd-record'),line=node('div','wd-person');
+      const info=node('div','wd-identity');
+      info.append(node('strong','',masked(a.name)));
+      if(a.state)info.append(activity(a));
+      info.append(node('div','wd-meta',[a.role,a.machine].filter(Boolean).map(masked).join(' · ')));
+      if(masked===plain)line.append(face(a,true));
+      line.append(info);
+      const note=node('div','wd-meta');
+      if(!fictional&&masked===plain){
+        const go=button('wd-talk','',async()=>{
+          if(a.remote||!a.reader){
+            note.textContent=a.remote?'Peer history authorization unavailable':'No unique history binding';
+            return;
+          }
+          go.disabled=true;
+          try{
+            const d=await request('/history?repo='+a.repo+'&page='+a.reader,signal);
+            if(signal.aborted||!card.isConnected||masker()!==plain)return;
+            if(!d.messages?.length)throw Error();
+            const log=node('details','wd-log');log.open=true;
+            log.append(node('summary','','Conversation · Read only'));
+            for(const m of d.messages)log.append(node('strong','',m.role),node('p','',m.text));
+            note.replaceChildren(log);
+          }catch{
+            if(!signal.aborted)note.textContent='History unavailable or permission expired';
+          }finally{go.disabled=false;}
+        });
+        go.setAttribute('aria-label','Read conversation');
+        svg(svg(go,'svg',{width:20,height:20,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor'}),
+          'path',{d:'M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-8l-6 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM9 9h6M9 13h4'});
+        line.append(go);
+      }
+      const kind=a.reservation?'Reserved now':a.kind==='reserved'?'Reservation recorded':
+        a.kind==='visited'?'Visited only':'Present in checkout';
+      card.append(line);
+      if(!a.observations?.length||a.reservation)card.append(node('div','wd-fact',kind+
+        (a.observed&&!a.reservation?' · '+new Date(a.observed*1000).toLocaleString():'')));
+      for(const record of a.observations||[]){
+        const label=record.kind==='visited'?'Visited':'Reservation recorded';
+        card.append(node('div','wd-fact',[label,record.branch,new Date(record.at*1000).toLocaleString()].filter(Boolean).join(' · ')));
+      }
+      card.append(note);
+      if(a.included)card.append(node('div','wd-fact','Observed on merged branch'));
+      return card;
+    }
+    function showPeople(n,el,git){
+      const signal=(drawerJob=new AbortController()).signal;
+      const people=new Map(n.people);
+      const records=node('div','wd-records');
+      el.append(records);
+      function paint(){
+        records.replaceChildren();
+        for(const a of people.values())records.append(personCard(a,signal));
+        if(!people.size)records.append(node('p','wd-meta','No record'));
+      }
+      paint();
+      if(!n.merge||masked!==plain||fictional)return;
+      records.setAttribute('aria-busy','true');
+      let pending=n.inspections.length;
+      if(!pending)records.removeAttribute('aria-busy');
+      for(const {source,token} of n.inspections){
+        request((source.remote?'/peers':'/history')+'?repo='+source.repo.id+'&page='+token,signal).then(page=>{
+          if(signal.aborted||!el.isConnected)return;
+          const match=page.dag?.[0];
+          if(page.page!==token||match?.oid!==n.oid||String(match.parents)!==String(n.parents))throw Error();
+          for(const a of match.actors||[]){
+            const key=source.machine+'/'+a.id;
+            const current=people.get(key);
+            people.set(key,{...a,...current,included:true,machine:source.machine,remote:source.remote,repo:source.repo.id});
+          }
+          if(match.limitation)git.append(node('p','','Parent history · '+match.limitation));
+        }).catch(()=>{if(!signal.aborted)git.append(node('p','','Parent history unavailable'));})
+          .finally(()=>{if(!--pending&&!signal.aborted){
+            records.removeAttribute('aria-busy');
+            const existing=new Set(n.people.keys());
+            if(people.size)records.querySelector('p.wd-meta')?.remove();
+            for(const [key,a] of people)if(!existing.has(key))records.append(personCard(a,signal));
+          }});
+      }
+    }
+    function graphDetails(n,interactive){
+      const el=node('div','wd-card');
+      const title=node('strong','',masked(n.label));
+      el.append(title);
+      if(interactive){
+        el.classList.add('wd-drawer');
+        const close=button('wd-close','×',closeDrawer);
+        close.setAttribute('aria-label','Close details');
+        el.prepend(close);
+        el.onkeydown=e=>{if(e.key==='Escape'&&!edit)closeDrawer();};
+      }
+      for(const t of n.boxes){
+        const multi=n.boxes.length>1||n.moreCheckouts;
+        const label=multi?[t.machine,t.branch||'Detached',t.title].filter(Boolean).map(masked).join(' · '):masked(n.label);
+        const editable=interactive&&!t.remote&&t.revision&&data?.can_edit&&masked===plain&&
+          data.repos.some(r=>r.trees.some(b=>b.id===t.id&&b.revision===t.revision));
+        const control=editable?button('wt-title',label,e=>startEdit(t.sourceTree,e.currentTarget,
+          t.title||(multi?t.branch||'':n.label))):node('div','wd-meta',label);
+        if(multi)el.append(control);
+        else if(editable)title.replaceWith(control);
+      }
+      if(n.moreCheckouts)el.append(node('div','wd-meta','+'+n.moreCheckouts+' more checkouts'));
+      if(masked!==plain)return el;
+      const git=node('details','wd-git');
+      git.append(node('summary','','Git details'));
+      el.append(node('div','wd-meta',[n.status,masked(n.branch)].filter(Boolean).join(' · ')));
+      if(n.title&&n.title!==n.label)el.append(node('p','',masked(n.title)));
+      for(const b of n.bases){
+        const state=b.seen.has(n.oid)?'On ':b.gap?'Incomplete history · ':'Off ';
+        git.append(node('div','wd-meta',masked(b.machine)+' · '+state+masked(b.name)));
+      }
+      const facts=[masked(n.group.repo.name),n.status,masked(n.branch),n.dirty?'':masked(n.oid),
+        n.count?n.count+(n.count===1?' commit':' commits'):'',
+        n.fork?'from '+masked(n.fork.branch||n.fork.oid.slice(0,8)):'',
+        ...[...n.machines].map(x=>masked(x))];
+      if(n.boxes.some(b=>b.dirty===null))facts.push('Changes not checked');
+      git.append(node('div','wd-meta',facts.filter(Boolean).join(' · ')));
+      if(n.parents.length)git.append(node('div','wd-meta',(n.dirty?'HEAD ':'Parents ')+n.parents.map(p=>masked(p)).join(' · ')));
+
+      if(interactive){
+        showPeople(n,el,git);
+        if(n.merge)git.append(node('p','','Merge operator not recorded. Visits and reservations do not establish authorship.'));
+        el.append(git);
+      }else for(const a of n.people.values())el.append(node('div','wd-meta',agentName(a)));
+      return el;
+    }
+    function graphLanes(g,order,single){
+      const center=single?(small?32:86):g.gold?(small?36:100):(small?28:72);
+      const sign=g.gold?1:-1,step=small?8:18;
+      const lanes=single?(small?[-1,1,-2,2]:[-1,1,-2,2,-3,3]):[sign,2*sign,3*sign];
+      const occupied=lanes.map(()=>[]);
+      const chains=[];
+      for(const n of order){
+        if(n.group!==g)continue;
+        if(n.spine){n.x=center;continue;}
+        if(n.dirty||n.chain)continue;
+        const chain={nodes:[],start:n.index,end:n.index};
+        chains.push(chain);
+        for(let p=n;p&&!p.spine&&!p.chain;p=p.parentSlots[0]===0?p.edges[0]:null){
+          chain.nodes.push(p);p.chain=chain;chain.end=p.index;
+          if(p.parentSlots[0]===0)chain.end=p.edges[0].index;
+        }
+      }
+      for(const n of order)if(n.group===g)n.edges.forEach((p,i)=>{
+        if(n.dirty||!n.parentSlots[i])return;
+        // A deleted ref may leave only a compressed second-parent arm.
+        // Reserve its own lane even if both ends are on the trunk.
+        if(p.spine||p.chain===n.chain){
+          const arc={nodes:[],start:n.index,end:p.index,owner:n};
+          chains.push(arc);n.arcs[i]=arc;
+        }else if(p.chain)p.chain.start=Math.min(p.chain.start,n.index);
+      });
+      for(const c of chains)c.priority=c.nodes.some(n=>n.key===picked)?0:
+        c.nodes.some(n=>n.boxes.some(t=>t.dirty||t.agents.length))?1:2;
+      chains.sort((a,b)=>a.priority-b.priority||(a.end-a.start)-(b.end-b.start)||a.start-b.start);
+      for(const c of chains){
+        const slot=occupied.findIndex(entries=>entries.every(e=>e.end<=c.start||c.end<=e.start));
+        if(slot!==-1){occupied[slot].push(c);c.x=center+lanes[slot]*step;}
+        for(const n of c.nodes){
+          if(slot===-1)n.crowded=true;
+          else n.x=c.x;
+        }
+      }
+      for(const n of order)if(n.group===g&&n.dirty)n.x=n.edges[0]?.x??center;
+    }
+    let hoverTimer;
+    function hideGraphCard(){clearTimeout(hoverTimer);popover?.remove();popover=null;}
+    function graphView(query,sources){
+      drawerJob?.abort();
+      hideGraphCard();
+      active.replaceChildren();history.replaceChildren();
+      const groups=graphGroups(sources);
+      if(!groups.some(g=>g.key===graphFilter))graphFilter='';
+      const selector=node('select','wh-filter');
+      selector.setAttribute('aria-label','Repository');
+      selector.append(new Option('All repos',''));
+      groups.forEach((g,i)=>selector.append(new Option(masked(g.repo.name),String(i))));
+      selector.value=String(groups.findIndex(g=>g.key===graphFilter)).replace('-1','');
+      const switchRepo=g=>{graphFilter=g?.key||'';graphLimit=100;picked='';render();};
+      selector.onchange=()=>switchRepo(groups[selector.value]);
+      const head=node('div','wh-header');
+      head.append(node('h3','','Timeline'),selector);
+      const states=Object.entries(peers?.status||{}).map(([name,s])=>masked(name)+' '+(s==='unsupported'?'needs update':s));
+      for(const r of peers?.repos||[])for(const m of r.machines||[])
+        if(!r.graphs?.[m])states.push(masked(m)+' needs update');
+      if(loading||sources.some(s=>!graphs.has(s.key)||graphs.get(s.key).busy))states.push('Syncing…');
+      head.append(node('small','',[...new Set(states)].join(' · ')));
+      const box=node('div','wd-body');
+      history.append(head,box);
+      for(const g of groups)g.jobs=graphJobs(g,query);
+      const selected=graphFilter?groups.filter(g=>g.key===graphFilter):groups.filter(g=>g.jobs.length).slice(0,2);
+      const single=selected.length===1;
+      const order=graphOrder(selected.flatMap(g=>g.jobs));
+      selected.forEach((g,i)=>{
+        g.gold=i===1;
+        graphLanes(g,order,single);
+        head.append(node('span',g.gold?'gold':'silver','● '+masked(g.repo.name)));
+      });
+      const overflow=new Map(),shown=[],daily=new Map();
+      for(const n of order.slice(0,graphLimit)){
+        n.day=localDay(new Date(n.at*1000));
+        if(!daily.has(n.day))daily.set(n.day,[]);
+        if(n.crowded)overflow.set(n.day,(overflow.get(n.day)||0)+1);
+        else daily.get(n.day).push(n);
+      }
+      const extra=node('div','wd-extra'),people=new Set(),ids=new Set();
+      for(const nodes of daily.values())for(const n of nodes)for(const t of n.boxes){
+        if(!t.remote)ids.add(t.id);
+        for(const a of t.agents)people.add(keyOf({...a,machine:t.remote?t.machine:''}));
+      }
+      const scope=graphFilter?{local:new Set(),peer:new Set()}:null;
+      if(scope)for(const s of selected[0].sources)(s.remote?scope.peer:scope.local).add(s.repo.id);
+      activities(query,{target:extra,people,ids,scope});
+      if(extra.childElementCount)box.before(extra);
+      const byDay=new Map();
+      for(const g of groups)if(!selected.includes(g)&&!graphFilter&&g.jobs.length){
+        const day=localDay(new Date(Math.max(...g.jobs.map(n=>n.at))*1000));
+        if(!byDay.has(day))byDay.set(day,[]);
+        byDay.get(day).push(g);
+      }
+      const dateRow=day=>{
+        const bar=node('div','wd-date'),key='fold:'+day,folded=expanded.has(key);
+        const fold=button('wd-fold',formatDay(day)+(folded?' ›':' ⌄'),()=>{
+          if(folded)expanded.delete(key);else expanded.add(key);
+          render();
+        });
+        fold.setAttribute('aria-expanded',String(!folded));bar.append(fold);
+        for(const g of byDay.get(day)||[])bar.append(button('wt-more',masked(g.repo.name)+' · '+g.jobs.length,()=>switchRepo(g)));
+        byDay.delete(day);
+        if(overflow.has(day))bar.append(button('wt-more',overflow.get(day)+' more branches',()=>{
+          const other=order.find(n=>n.day===day&&n.crowded);
+          if(!single)switchRepo(other.group);
+          else{expanded.delete(key);picked=other.key;render();}
+        }));
+        overflow.delete(day);box.append(bar);
+      };
+      const paths=[];
+      function trace(n){
+        const family=new Set();
+        for(let p=n;p&&!family.has(p);p=p.edges[p.parentSlots.indexOf(p.merge&&p===n?1:0)]){
+          family.add(p);
+          if(p!==n&&(p.spine||p.children.length>1))break;
+        }
+        for(const p of shown){
+          p.row.classList.toggle('wd-on',p===n);
+          p.row.classList.toggle('wd-ancestor',family.has(p));
+        }
+        for(const [e,a,b] of paths)e.classList.toggle('wd-lit',family.has(a)&&(!b||family.has(b)));
+      }
+      function preview(n,ev){
+        hideGraphCard();trace(n);
+        if(ev.pointerType==='touch'||ev.type==='focus'&&!n.row.matches(':focus-visible'))return;
+        const show=()=>{
+          if(!n.row?.isConnected)return;
+          const tip=popover=graphDetails(n,false);
+          tip.classList.add('wd-hover');tip.setAttribute('role','tooltip');
+          history.append(tip);
+          const rect=n.row.getBoundingClientRect(),w=tip.offsetWidth,h=tip.offsetHeight;
+          const left=ev.clientX??rect.left+rect.width/2,top=ev.clientY??rect.top;
+          tip.style.left=Math.max(8,Math.min(innerWidth-w-8,left+14))+'px';
+          tip.style.top=Math.max(8,Math.min(innerHeight-h-8,top+h+24>innerHeight?top-h-14:top+14))+'px';
+        };
+        if(ev.type==='pointerenter')hoverTimer=setTimeout(show,320);
+        else show();
+      }
+      const reset=()=>{hideGraphCard();trace(shown.find(n=>n.key===picked));};
+      const toggle=n=>{if(picked===n.key)return closeDrawer();picked=n.key;render();};
+      function bind(el,n){
+        el.onpointerenter=e=>preview(n,e);el.onpointerleave=reset;
+        el.onfocus=e=>preview(n,e);el.onblur=reset;
+        el.onkeydown=e=>{if(e.key==='Escape')reset();};
+      }
+      let previousDay;
+      for(const n of order.slice(0,graphLimit)){
+        if(previousDay!==n.day){dateRow(n.day);previousDay=n.day;}
+        if(n.crowded||expanded.has('fold:'+n.day))continue;
+        shown.push(n);
+        const row=n.row=button('wd-row','',()=>toggle(n)),open=n.key===picked;
+        row.setAttribute('aria-expanded',String(open));bind(row,n);
+        const when=n.dirty?'Now':new Date(n.at*1000).toTimeString().slice(0,5);
+        if(!small)row.append(node('span','wd-when',when));
+        const faces=node('span','wd-faces'),copy=node('span','wd-copy'),meta=node('span','wd-meta');
+        const all=[...n.people.values()],people=all.filter(a=>a.kind!=='visited'||a.reservation);
+        if(!all.length)faces.append(node('span','wd-unknown','?'));
+        if(!people.length)meta.append(node('span','wd-who',all.length?'Visited only':'No record'));
+        if(masked===plain)for(const a of (people.length?people:all).slice(0,small?1:2))faces.append(face(a,true));
+        const label=node('span','wd-label',masked(n.label));
+        if(small)meta.append(node('span','wd-when',when));
+        if(people.length)meta.append(node('span','wd-who',masked(people[0].name)+(people.length>1?' +'+(people.length-1):'')));
+        if(!small&&n.branch&&n.branch!==n.label)meta.append(node('span','wd-ref',masked(n.branch)));
+        if(n.moreCheckouts&&!n.dirty)meta.append(node('span','wd-more-checkouts','+'+n.moreCheckouts));
+        if(people[0]?.state&&people[0].state!=='wait'&&!small)meta.append(activity(people[0]));
+        const st=node('span','wd-status '+(n.dirty?'wd-dirty':n.group.gold?'gold':'silver'),n.status);
+        if(small)meta.append(st);
+        copy.append(label,meta);
+        row.append(node('span','wd-slot'),faces,copy);
+        if(!small)row.append(st,node('span','wd-machine',[...n.machines].map(x=>masked(x)).join(', ')));
+        box.append(row);
+        if(open){
+          history.append(graphDetails(n,true));
+          if(small)box.style.paddingBottom='54dvh';
+        }
+      }
+      for(const d of new Set([...byDay.keys(),...overflow.keys()]))dateRow(d);
+      const plot=svg(box,'svg',{class:'wd-plot',height:box.offsetHeight,width:small?64:172,fill:'none'});
+      for(const n of shown)n.y=n.row.offsetTop+n.row.offsetHeight/2;
+      function line(n,b,d,dash=false){
+        const ink=n.group.gold?'gold':'silver';
+        if(!dash)svg(plot,'path',{d,class:'wd-cut'});
+        const el=svg(plot,'path',{d,class:'wd-edge '+ink,'stroke-dasharray':dash?'3 3':'none'});
+        paths.push([el,n,b]);
+        const hit=svg(plot,'path',{d,class:'wd-hit'});
+        bind(hit,n);hit.onclick=()=>toggle(n);
+      }
+      for(const n of shown){
+        const {x,y}=n;
+        let missing=n.continues;
+        for(const [i,p] of n.edges.entries()){
+          if(!p.row){missing=true;continue;}
+          const u=p.x,h=p.y;
+          if(n.arcs[i]){
+            const b=n.arcs[i].x;
+            if(b===undefined){missing=true;continue;}
+            line(n,p,`M${u} ${h} C${u} ${h-12} ${b} ${h-8} ${b} ${h-20} V${y+20} C${b} ${y+8} ${x} ${y+12} ${x} ${y}`);
+          }else if(x===u)line(n,p,'M'+x+' '+y+' V'+h,n.dirty);
+          else if(!n.parentSlots[i])line(n,p,'M'+u+' '+h+' C'+u+' '+(h-12)+' '+x+' '+(h-8)+' '+x+' '+(h-20)+' V'+y);
+          else line(n,p,'M'+x+' '+y+' C'+x+' '+(y+12)+' '+u+' '+(y+8)+' '+u+' '+(y+20)+' V'+h);
+        }
+        if(missing)line(n,null,'M'+x+' '+y+'v15 m-3 -3 l3 4 3 -4',true);
+      }
+      for(const n of shown){
+        const {x,y}=n;
+        const dot=svg(plot,'g',{class:'wd-point '+(n.dirty?'wd-dirty':n.group.gold?'gold':'silver')});
+        if(n.dirty)svg(dot,'path',{d:'M'+x+' '+(y-5)+'l5 5 -5 5 -5 -5Z'});
+        else{
+          if(n.merge||n.tip)svg(dot,'circle',{cx:x,cy:y,r:n.merge?5:4});
+          if(n.merge||!n.tip)svg(dot,'circle',{cx:x,cy:y,r:n.merge?2.3:3,style:'fill:currentColor;stroke:none'});
+        }
+        bind(dot,n);dot.onclick=()=>toggle(n);paths.push([dot,n,null]);
+      }
+      reset();
+      if(!order.length&&!extra.childElementCount&&!sources.some(s=>!graphs.has(s.key)||graphs.get(s.key).busy))
+        history.append(node('div','wt-proof',query?'No matching changes':'No changes to show'));
+      if(order.length>graphLimit)history.append(button('wt-more','Show more',()=>{graphLimit+=100;render();}));
+      const earlier=[];
+      for(const s of sources){
+        const entry=graphs.get(s.key);
+        if(!entry||entry.busy||entry.token!==s.token||graphFilter&&s.group!==graphFilter)continue;
+        if(entry.failed)history.append(button('wt-more','Retry · '+masked(s.repo.name),()=>graphPage(s,s.token,session.signal)));
+        else if(entry.cursors.size)earlier.push(()=>{entry.extended=true;
+          return graphPage(s,entry.cursors.values().next().value,session.signal,true);});
+      }
+      if(earlier.length)history.append(button('wt-more','Load earlier',async e=>{
+        e.currentTarget.disabled=true;
+        const signal=session.signal;
+        for(const next of earlier)if(!signal.aborted)await next();
+      }));
+    }
     function render(pulse){
       if(!session||disposed||edit)return;
       const old=pane.scrollTop;
@@ -745,6 +1329,12 @@ window.OrreryWorktrees = (() => {
       small=list.clientWidth<730;
       pane.classList.toggle('wt-small',small);
       const query=search.value.trim().toLowerCase();
+      const sources=graphSources();
+      list.classList.toggle('wd-enabled',!!sources.length);
+      if(sources.length){
+        if(!edit)graphView(query,sources);
+        return;
+      }
       activities(query);
       timeline(query,pulse);
       const restore=anchor&&[...history.querySelectorAll('.wh-row')].find(r=>r.anchorKey===anchor.anchorKey);
@@ -769,9 +1359,10 @@ window.OrreryWorktrees = (() => {
           redraw();return;
         }
         if(!next.revision&&!fictional)next.unsupported=true;
+        validUntil=Date.now()+300000;
         if(remote)peers=next;
         else {data=next;message.textContent=next.unsupported?'Worktrees needs update':'';}
-        const available=next.repos.filter(r=>r.history_available);
+        const available=next.repos.filter(r=>r.history_available&&!r.dag&&!r.graphs);
         for(const c of channels.values())if(c.remote===remote&&!available.some(r=>r.id===c.repo.id))
           channels.delete(c.id);
         for(const r of available)source(r,remote,signal);
@@ -790,13 +1381,18 @@ window.OrreryWorktrees = (() => {
       if(!edit){
         retry=false;
         const now=fictional?today:localDay(new Date());
-        if(now!==today){today=now;force=true;channels.clear();}
-        await Promise.all([update(false,signal,force),!fictional&&update(true,signal,force)]);
+        if(now!==today){stop();forget();sync();return;}
+        const refreshSide=async remote=>{
+          await update(remote,signal,force);
+          if(!signal.aborted&&!edit)await refreshGraphs(signal,remote);
+        };
+        await Promise.all([refreshSide(false),!fictional&&refreshSide(true)]);
       }
       if(!signal.aborted&&!fictional)timer=setTimeout(()=>refresh(signal),30000);
     }
     function findRows(){
       clearTimeout(debounce);
+      graphLimit=100;
       if(!search.value.trim()){
         inventoryJob?.abort();inventoryJob=null;inventory=null;
       }else if(!inventoryJob&&!composing){
@@ -810,9 +1406,21 @@ window.OrreryWorktrees = (() => {
       }
       render();
     }
+    function forget(){
+      validUntil=0;data=peers=loaded=null;selected=null;
+      graphs.clear();expanded.clear();
+      message.textContent='';
+      history.replaceChildren();active.replaceChildren();
+    }
     function stop(){
+      drawerJob?.abort();hideGraphCard();picked='';graphLimit=100;graphFilter='';
       clearTimeout(timer);clearTimeout(debounce);cancelAnimationFrame(frame);frame=0;
       more.disconnect();session?.abort();session=null;loading=0;
+      // Never retain in-flight objects: even their finally blocks can run late.
+      for(const [key,g] of graphs){
+        if(!g.points)graphs.delete(key);
+        else graphs.set(key,{...g,busy:false,extended:false});
+      }
       running=null;
       for(const job of remoteQueue.splice(0))job.resolve(null);
       inventoryJob?.abort();inventoryJob=null;inventory=null;
@@ -820,15 +1428,23 @@ window.OrreryWorktrees = (() => {
     }
     function sync(){
       if(disposed)return;
+      mask();
+      // A pending privacy transition must not refetch the data just purged.
+      if(!fictional && [parentRoot?.dataset.demo,parentRoot?.dataset.demoSync].some(v=>v==='pending'||v==='failed'))return;
       if(pane.hidden||host.hidden||document.hidden||away||!visible()){
         stop();
         if(!pane.hidden&&(document.hidden||away)&&edit)return;
-        data=peers=loaded=edit=null;selected=null;
+        loaded=edit=selected=null;
+        if(Date.now()>=validUntil)forget();
         search.disabled=false;
         history.replaceChildren();active.replaceChildren();
       }else if(!session){
-        mask();
+        const day=fictional?'2026-12-30':localDay(new Date());
+        if(!edit&&(today!==day||Date.now()>=validUntil))forget();
+        today=day;
+        graphPool={active:0,queue:[]};
         session=new AbortController();
+        if(!edit&&(data||peers))render();
         if(edit)edit.check?.(session.signal);
         refresh(session.signal,true);
         if(search.value)findRows();
@@ -840,9 +1456,10 @@ window.OrreryWorktrees = (() => {
       if(pane.hidden===on){pane.hidden=!on;host.classList.toggle('wt-active',on);change(on);sync();}
     }
     function dispose(){
-      disposed=true;stop();life.abort();observer.disconnect();sizes.disconnect();pane.remove();toggle.remove();
+      disposed=true;stop();forget();life.abort();observer.disconnect();sizes.disconnect();pane.remove();toggle.remove();
     }
     const opts={signal:life.signal};
+    pane.addEventListener('scroll',hideGraphCard,opts);
     switchTo(false);
     search.oninput=findRows;
     search.oncompositionstart=()=>{composing=true;clearTimeout(debounce);};
