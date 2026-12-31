@@ -666,6 +666,7 @@ def test_partial_demo_mask_hides_both_sides_of_activity_target(phone, word):
     snap['graph']['nodes'].append(peer)
     state['workspace'] = True
     start(js, wait)
+    js("tap('#home-activity')")
     js("document.dispatchEvent(new Event('visibilitychange'))")
     visible = """['#attention','#events'].every(s=>q(s+' .terminal-entry')?.title.includes('RemoteFeynman@node-b'))"""
     wait(visible)
