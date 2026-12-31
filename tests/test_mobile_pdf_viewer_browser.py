@@ -351,7 +351,13 @@ def _new_page(browser, url: str, *, width=390, height=844, theme='dark', dpr=2, 
     page.goto(url, wait_until='domcontentloaded')
     wait_until(page, "!!window.OrreryMobileTerminal && !!window.OrreryMobileConversation")
     if theme == 'light':
-        page.click('#mobile-theme')
+        if page.locator('#home-more').is_visible():
+            page.click('#home-more')
+            page.click('[data-home=theme]')
+            page.click('#home-menu .home-handle')
+            page.locator('#home-menu').wait_for(state='hidden')
+        else:
+            page.click('#mobile-theme')
         wait_until(page, "document.documentElement.dataset.colorTheme==='light'")
     return context, page, errors, csp_errors
 

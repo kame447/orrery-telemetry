@@ -23,9 +23,12 @@ def test_sticker_entry(phone):
         assert js("entry.querySelector('.sticker-count').textContent") == ('99+' if value > 99 else str(value))
         assert js("rect().width===52 && rect().height===44 && rect().right<=innerWidth-8")
     if js("innerWidth>=740"):
-        assert js("!!entry.closest('.activity-head')")
-        js("document.documentElement.classList.add('graph-fullscreen')")
-        wait("entry.parentNode===document.body && rect().right===innerWidth-18")
+        assert js("!!entry.closest('#tablet-tabs')")
+        js("document.querySelector('#tablet-fold').click()")
+        wait("document.body.matches('.tablet-folded:not(.tablet-snapping)')")
+        assert js("""!!entry.closest('#tablet-tabs') && rect().width===52 &&
+            rect().right<=document.querySelector('#tablet-fold').getBoundingClientRect().left &&
+            entry.contains(document.elementFromPoint(rect().left+22,rect().top+22))""")
         return
     assert js("rect().left>=document.querySelector('.mobile-brand').getBoundingClientRect().right+8")
     js("""window.key='orrery.mobile.sticker-spot';

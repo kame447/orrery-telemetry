@@ -87,7 +87,10 @@ def test_only_bound_apps_offer_the_switch(phone):
     assert js("OrreryComputers.state()") == 'draft'
     js("document.documentElement.dataset.demo='on'")
     wait("document.querySelector('#switch-computer').title==='Switch computer'")
-    x, y = js("""(()=>{const r=document.querySelector('#switch-computer').getBoundingClientRect();
+    js("document.querySelector('#home-more').click()")
+    wait("document.querySelector('[data-home=computer]')?.offsetWidth>0 && "
+         "document.querySelector('#home-menu').getAnimations().length===0")
+    x, y = js("""(()=>{const r=document.querySelector('[data-home=computer]').getBoundingClientRect();
                        return [r.x+r.width/2,r.y+r.height/2]})()""")
     for kind in ('mousePressed', 'mouseReleased'):
         client.call('Input.dispatchMouseEvent', type=kind, x=x, y=y, button='left', clickCount=1)
