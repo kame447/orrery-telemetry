@@ -25,6 +25,7 @@ def test_network_badges_keep_chatgpt_mcp_distinct_from_generic_mcp_and_dot():
     if not node:
         pytest.skip("node is unavailable")
     js = (HARNESS + LOCAL_MAKERS_JS + (ROOT / "dashboard/network_node.js").read_text()
+          + "\nglobal.ResizeObserver = class { observe() {} };\n"
           + (ROOT / "dashboard/mobile/network_view.js").read_text()) + """
 const api=window.OrreryNetworkNode;
 const rows=[
