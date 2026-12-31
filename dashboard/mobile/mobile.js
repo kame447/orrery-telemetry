@@ -5678,7 +5678,10 @@ function render({restoreFocus=true}={}){
  inputObserver?.disconnect();inputObserver=null;
  const active=conversation()?.element();
  const kept=history&&tab==='conversation'&&sheet.contains(active)&&active?.querySelector('.conversation-preview')&&active.parentElement;
- const focus=document.activeElement,hadFocus=restoreFocus&&focus&&sheet.contains?.(focus)&&!(kept&&active.contains(focus));if(hadFocus){sheet.tabIndex=-1;sheet.focus({preventScroll:true});}
+ const focus=document.activeElement,hadFocus=restoreFocus&&focus&&sheet.contains?.(focus)&&!(kept&&active.contains(focus));
+ // A photo can finish registering while the user is replacing the caption.
+ const selection=hadFocus&&focus.id==='terminal-text'&&[focus.selectionStart,focus.selectionEnd,focus.selectionDirection];
+ if(hadFocus){sheet.tabIndex=-1;sheet.focus({preventScroll:true});}
  const previous=q('#terminal-output');
  // Sending and editing rebuild the sheet for the same pane. Choosing a pane and
  // reopening clear output first, so their new preview still opens at its tail.
@@ -5692,7 +5695,12 @@ function render({restoreFocus=true}={}){
   for(const child of [...sheet.children])if(child!==kept)child.remove();
   for(const child of [...kept.children])if(child!==active)child.remove();
  }else sheet.replaceChildren();
- if(hadFocus)queueMicrotask(()=>{if(focus.isConnected)focus.focus({preventScroll:true});else if(focus.id)q('#'+focus.id)?.focus({preventScroll:true});});
+ if(hadFocus)queueMicrotask(()=>{
+  const next=focus.isConnected?focus:focus.id&&q('#'+focus.id);
+  if(!next)return;
+  next.focus({preventScroll:true});
+  if(selection&&next!==focus&&next.value===focus.value)next.setSelectionRange(...selection);
+ });
  const reading=tab==='conversation';
  sheet.classList.toggle('reader-fullscreen',history);
  if(history)readerBar();else{
