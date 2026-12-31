@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import threading
 import time
 from http.server import ThreadingHTTPServer
@@ -101,6 +103,16 @@ def test_an_unknown_record_is_not_there(ask, key):
     assert ask("GET", f"/api/agents/{key}/history-binding")[0] == 404
 
 
+def _search_running(pid):
+    if sys.platform != "darwin":
+        return Path(f"/proc/{pid}").exists()
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def test_words_are_in_no_process_list_and_closing_the_request_stops_the_search(ask, machine, monkeypatch, tmp_path):
     slow = tmp_path / "slow.py"
     slow.write_text("import json, os, sys, time\nprint(json.load(sys.stdin), file=open(%r, 'w'))\nopen(%r, 'w').write(str(os.getpid()))\ntime.sleep(30)\n"
@@ -114,8 +126,16 @@ def test_words_are_in_no_process_list_and_closing_the_request_stops_the_search(a
             assert time.monotonic() < deadline
             time.sleep(0.02)
         pid = int((tmp_path / "pid").read_text())
-        assert b"secretword" not in Path(f"/proc/{pid}/cmdline").read_bytes()
-    while Path(f"/proc/{pid}").exists():
+        if sys.platform == "darwin":
+            # A missing, truncated or unrelated command cannot prove the query stayed private.
+            row = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "ppid=,args="],
+                                 capture_output=True, text=True, check=True, timeout=2)
+            assert not row.stderr
+            assert "secretword" not in row.stdout
+            assert row.stdout.strip().split(maxsplit=1) == [str(os.getpid()), f"{sys.executable} {slow} --asked"]
+        else:
+            assert b"secretword" not in Path(f"/proc/{pid}/cmdline").read_bytes()
+    while _search_running(pid):
         assert time.monotonic() < deadline + 5
         time.sleep(0.02)
 
