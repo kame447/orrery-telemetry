@@ -4,8 +4,8 @@ from pathlib import Path
 import runpy
 
 CORE = Path(__file__).resolve().parents[1] / "bin/lib/pane_submission_core.py"
-# The Cockpit pins this version too. It is the one from upstream PR 1388.
-SHA256 = "aa36c782042b8f3e02908919a937bbcf96c0a3617f21f9dc89e6b2659ca5c666"
+# Also pinned by Cockpit's scripts/sync_pane_submission_core.py (Telemetry 7f6f83d1).
+SHA256 = "e3156b0288d683491f251b7853a5a10e5dfac9ddae2972f0f76c00ebe0072d91"
 
 
 def test_core_is_the_vendored_version_and_loads_on_its_own():

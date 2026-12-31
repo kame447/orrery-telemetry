@@ -586,8 +586,8 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
             fields = metadata.split('\t')
             # Record the raw refusal frame before parsing, so a parser failure
             # cannot lose the evidence that was just captured.
-            if on_refusal and len(fields) in (11, 12, 13):
-                width, height = fields[10:12] if len(fields) == 13 else fields[-2:]
+            if on_refusal and len(fields) in (11, 12, 13, 14):
+                width, height = fields[10:12] if len(fields) >= 13 else fields[-2:]
                 if (fields[2] == pane
                         and all(value.isdigit() for value in (width, height, fields[4], fields[5], fields[6]))):
                     last_capture = dict(pane=pane, width=int(width), height=int(height),
@@ -597,7 +597,7 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
                     if fields[7] in ("0", "1"):
                         last_capture["bracket_paste_enabled"] = fields[7] == "1"
             lines = screen.splitlines()
-            view = submission['frame'](metadata, lines, pane)
+            view = submission['frame'](metadata, lines, pane, agy_paste='/exit' if left else '')
             last_view_has_generation = (bool(view.has_output_generation)
                                         if view is not None else None)
             last_view_editor = view.editor if view is not None else None
@@ -783,6 +783,7 @@ def submit_terminal_text(command, admit, pane, text, *, activity=None, deadline=
         reason = value
 
     status = submission['submit'](guarded_command, admit, pane, text,
+                                  agy_proof=view.agy_idle_proof if view else None,
                                   require_idle=True, discard_unsubmitted=True,
                                   on_wait=on_wait, deadline=deadline, while_working=while_working)
     if status == 'accepted':

@@ -27,7 +27,11 @@ def test_desktop_demo_changes_mask_and_restore_without_losing_the_draft(phone):
     assert js("document.querySelector('#demo-probe').textContent")=='****** on ********* /Users/****/notes'
     assert js("document.querySelector('#demo-probe').title")=='********* ******'
     assert js("document.querySelector('#terminal-text').value")==raw
-    assert js("document.querySelector('.reader-image-thumb').src")==original_url
+    # Pasted image sync replaces the thumbnail with a file icon during Demo.
+    # The same attachment and object URL must survive until Demo ends.
+    wait("!!document.querySelector('.reader-image .reader-file-mark') && !document.querySelector('.reader-image-thumb')")
+    assert js("document.querySelectorAll('.reader-image').length") == 1
+    assert original_url not in js("revokedURLs")
     js("const range=document.createRange();range.selectNodeContents(document.querySelector('#demo-probe'));getSelection().removeAllRanges();getSelection().addRange(range);window.copied='';const copy=new Event('copy',{bubbles:true,cancelable:true});Object.defineProperty(copy,'clipboardData',{value:{getData:()=>'',setData:(_,text)=>window.copied=text}});document.querySelector('#demo-probe').dispatchEvent(copy);getSelection().removeAllRanges()")
     assert js('copied')==raw
     state['demo']=dict(ON,words=['notes'])
@@ -38,6 +42,7 @@ def test_desktop_demo_changes_mask_and_restore_without_losing_the_draft(phone):
     assert js("document.querySelector('#demo-probe').textContent")==raw
     assert js("document.querySelector('#demo-probe').title")=='mira-node Orchid'
     assert js("document.querySelector('#terminal-text').value")==raw
+    wait("!!document.querySelector('.reader-image-thumb')?.naturalWidth")
     assert js("document.querySelector('.reader-image-thumb').src")==original_url
     assert not any(op in {'prepare','commit'} for op,_ in state['calls'])
     state['demo']=ON

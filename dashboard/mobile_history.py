@@ -103,8 +103,19 @@ ERRORS = frozenset({
     'office_pending', 'office_missing', 'office_failed', 'office_locked', 'office_timeout',
     'preview_unavailable', 'preview_too_large', 'preview_type_denied', 'preview_path_denied',
     'preview_changed', 'preview_permission_denied', 'preview_not_found', 'preview_text_too_large', 'preview_not_text',
-    'image_animated', 'invalid_query', 'invalid_reference', 'reference_expired',
+    'preview_pixel_limit', 'sticker_closed', 'image_animated', 'invalid_query', 'invalid_reference', 'reference_expired',
 }) | DIFF_ERRORS | DETAIL_ERRORS
+
+
+class ReferenceExpired(LookupError):
+    def __init__(self, status):
+        super().__init__('reference_expired')
+        self.status = status
+
+
+def _origin(item):
+    value = item.get('image_origin')
+    return {'image_origin': value} if isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) else {}
 
 
 class HistoryUnavailable(ValueError):
@@ -248,7 +259,7 @@ def project_markdown_images(raw, bodies, issue):
                 or not any(target in body for body in bodies)):
             continue
         seen.add(target)
-        projected.append({'target': target, 'ref': issue(ref)})
+        projected.append({'target': target, 'ref': issue(ref), **_origin(item)})
     return projected
 
 
@@ -342,7 +353,7 @@ def project_event(raw, text_limit=MAX_TEXT, mail_limit=MAX_MAIL_BODY, issue=None
             if isinstance(image, dict) and image.get('kind') == 'image':
                 label, ref = _label(image.get('label')), image.get('id')
                 if label and '/' not in label and '\\' not in label and isinstance(ref, str) and COCKPIT_REF.fullmatch(ref):
-                    step['image'] = {'kind': 'image', 'label': label, 'ref': issue(ref)}
+                    step['image'] = {'kind': 'image', 'label': label, 'ref': issue(ref), **_origin(image)}
         if (raw['kind'] == 'tool' and role == 'assistant'
                 and step['phase'] in ('call', 'complete')
                 and step.get('status') != 'failed' and 'image' not in step
@@ -411,6 +422,7 @@ def project_event(raw, text_limit=MAX_TEXT, mail_limit=MAX_MAIL_BODY, issue=None
         chip = {'label': _label(r.get('label')), 'kind': 'image' if r.get('kind') == 'image' else 'file'}
         if issue is not None and isinstance(r.get('id'), str) and COCKPIT_REF.fullmatch(r['id']):
             chip['ref'] = issue(r['id'])
+            chip.update(_origin(r))
             # Only verified show_files PDF/Office references carry this cockpit pin key.
             # The call can be on another page. Keep its key out of the phone response.
             if (raw['kind'] == 'tool_result' and step['status'] == 'done' and chip['kind'] == 'file'
@@ -657,8 +669,10 @@ def _decode_png_payload(raw, *, width_key='width', height_key='height'):
     width, height = png_size(decoded)
     if (width, height) != (raw.get(width_key), raw.get(height_key)):
         raise HistoryUnavailable('preview_unavailable')
-    if width > MAX_PREVIEW_SIDE or height > MAX_PREVIEW_SIDE or width * height > MAX_PREVIEW_PIXELS:
+    if width > MAX_PREVIEW_SIDE or height > MAX_PREVIEW_SIDE:
         raise HistoryUnavailable('preview_too_large')
+    if width * height > MAX_PREVIEW_PIXELS:
+        raise HistoryUnavailable('preview_pixel_limit')
     return decoded, width, height, base64.b64encode(decoded).decode('ascii')
 
 
@@ -975,14 +989,16 @@ class HistoryClient:
         return self._issue_ref(name, ('sticker', key))
 
     def _sticker_grant(self, name, ticket):
-        _, key, path = ticket
+        _, key, path = ticket[:3]
         try:
             row = self.sticker_sender(key)
         except (OSError, ValueError, http.client.HTTPException):
             raise HistoryUnavailable('preview_unavailable') from None
         if row.get('status') != 200 or row.get('name') != name or row.get('file') != path:
             raise LookupError('preview_expired')
-        return dict(ok=True, document_path=path, ref=self._issue_ref(name, ('full', row.get('reopen', key), path)),
+        proof = _origin(row)
+        full = ('full', row.get('reopen', key), path, key, proof.get('image_origin'))
+        return dict(ok=True, document_path=path, ref=self._issue_ref(name, full), **proof,
                     mail_agent_id=row['mail_agent_id'],
                     mail_instance_id=row['mail_instance_id'])
 
@@ -1146,6 +1162,27 @@ class HistoryClient:
             raise HistoryUnavailable('preview_type_denied')
         return self._project_file(name, raw)
 
+    def pasted(self, body, image):
+        _paste_request(body, image)
+        route = 'pasted-image' if image else 'ink'
+        try:
+            status, value = self._get('/telemetry/conversation/' + route + '?mobile=1',
+                                      body=body, limit=14000000 if image else 1000000)
+            if not isinstance(value, dict):
+                raise ValueError
+            if status in (404, 405) or (body['action'] == 'join' and (
+                    status == 400 and 'error' not in value or status == 200 and 'pasted' not in value)):
+                return 501, {'ok': False, 'error': 'unsupported'}
+            if status == 200:
+                _paste_response(body, value)
+                return status, value
+            code = value.get('error')
+            if value.get('ok') is False and code in _PASTE_ERRORS.get(status, ()):
+                return status, {'ok': False, 'error': code}
+        except (HistoryUnavailable, ValueError, TypeError, LookupError, RecursionError):
+            pass
+        return 503, {'ok': False, 'error': 'unavailable'}
+
     def ink(self, name, body):
         if body.get('action') == 'join':
             target = body['target']
@@ -1165,38 +1202,55 @@ class HistoryClient:
             raise ValueError
         return result
 
+    def _check_sticker_image(self, ticket):
+        if len(ticket) != 5 or not ticket[4]:
+            raise HistoryUnavailable('sticker_closed')
+        try:
+            row = self.sticker_image_check(ticket[3])
+        except (AttributeError, OSError, ValueError, http.client.HTTPException):
+            raise HistoryUnavailable('preview_unavailable') from None
+        if row.get('status') != 200 or row.get('image_origin') != ticket[4]:
+            raise HistoryUnavailable('sticker_closed')
+
     def image_region(self, name, payload):
         """Proxy an image-region verify or crop request with strict PNG/allow-list checks."""
         upstream = dict(payload)
+        sticker = None
         expected = upstream.get('image_version')
         if not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}\Z', expected):
             raise HistoryUnavailable('invalid_reference')
         if 'ref' in upstream:
-            resolved = self._resolve_ref(name, upstream['ref'], 'preview')
+            resolved = self._resolve_ref(name, upstream['ref'], 'preview', crop=True)
             if isinstance(resolved, tuple) and resolved[0] == 'full':
-                upstream['path'] = self._sticker_grant(name, resolved)['document_path']
+                sticker = resolved
+                self._check_sticker_image(sticker)
+                upstream['path'] = sticker[2]
                 del upstream['ref']
             elif not isinstance(resolved, str) or not COCKPIT_REF.fullmatch(resolved):
                 raise HistoryUnavailable('invalid_reference')
             else:
                 upstream['ref'] = resolved
         if 'document' in upstream:
-            upstream['document'] = self._resolve_ref(name, upstream['document'], 'document')
+            upstream['document'] = self._resolve_ref(name, upstream['document'], 'document', crop=True)
         if 'path' in upstream:
             if not _image_path(upstream['path']):
                 raise HistoryUnavailable('invalid_reference')
             upstream['name'] = name
         status, raw = self._get('/telemetry/conversation/image-region?mobile=1',
                                 body=upstream, limit=MAX_PREVIEW_UPSTREAM, too_large='preview_too_large')
+        if sticker:
+            self._check_sticker_image(sticker)
         if status == 200 and isinstance(raw, dict) and raw.get('ok') is True:
             if upstream.get('box') is None:
                 return {'ok': True}
             if raw.get('kind') != 'image-crop' or raw.get('mime') != 'image/png':
                 raise HistoryUnavailable('preview_unavailable')
+            if raw.get('image_version') != expected:
+                raise HistoryUnavailable('preview_changed')
             _, cw, ch, encoded = _decode_png_payload(raw, width_key='crop_width', height_key='crop_height')
             pixels = raw.get('pixels')
             orig_w, orig_h = raw.get('orig_width'), raw.get('orig_height')
-            if (raw.get('image_version') != expected or not isinstance(pixels, list) or len(pixels) != 4
+            if (not isinstance(pixels, list) or len(pixels) != 4
                     or type(orig_w) is not int or type(orig_h) is not int or orig_w <= 0 or orig_h <= 0
                     or any(type(v) is not int for v in pixels)):
                 raise HistoryUnavailable('preview_unavailable')
@@ -1204,8 +1258,8 @@ class HistoryClient:
                     'crop_width': cw, 'crop_height': ch, 'pixels': list(pixels),
                     'orig_width': orig_w, 'orig_height': orig_h, 'image_version': expected}
         error = raw.get('error') if isinstance(raw, dict) else None
-        if error == 'reference_expired':
-            raise LookupError('reference_expired')
+        if status in (400, 410) and isinstance(raw, dict) and raw.get('code') == 'reference_expired':
+            raise ReferenceExpired(status)
         raise HistoryUnavailable(error if isinstance(error, str) and error in ERRORS else 'preview_unavailable')
 
     def document_media_label(self, name, ref):
@@ -1304,7 +1358,7 @@ class HistoryClient:
             raise HistoryUnavailable(kind + '_changed')
         raise HistoryUnavailable(kind + '_unavailable')
 
-    def _resolve_ref(self, name, ref, kind):
+    def _resolve_ref(self, name, ref, kind, *, crop=False):
         if not isinstance(name, str) or not NAME.fullmatch(name):
             raise HistoryUnavailable('invalid_agent')
         documents = kind in {'document', 'document-media'}
@@ -1312,7 +1366,11 @@ class HistoryClient:
         with self._lock:
             self._expire()
             entry = table.get(ref) if isinstance(ref, str) and TOKEN.fullmatch(ref) else None
+            if crop and entry is None and isinstance(ref, str) and TOKEN.fullmatch(ref):
+                raise ReferenceExpired(410)
             if entry is None or entry[0] != name or entry[1][0] != kind:
+                if crop:
+                    raise HistoryUnavailable('invalid_reference')
                 raise LookupError(kind + '_expired')
         return entry[1][1]
 
@@ -1394,7 +1452,18 @@ class HistoryClient:
                     and response.read(32) == b'404: Not Found'):
                 reason = None
                 return 404, {}
-            if (response.status not in {200, 400, 409, 502}
+            pasted = path == '/telemetry/conversation/pasted-image?mobile=1' or (
+                path == '/telemetry/conversation/ink?mobile=1' and
+                ('room' in body or 'pasted' in body.get('target', {})))
+            if pasted and response.status in (404, 405):
+                return response.status, {}
+            if pasted and (response.getheader('Transfer-Encoding') is not None
+                           or response.getheader('Content-Encoding') is not None
+                           or len(response.headers.get_all('Content-Type', [])) != 1
+                           or not response.getheader('Content-Length')):
+                raise HistoryUnavailable('history_unavailable')
+            allowed = {200, *_PASTE_ERRORS} if pasted else {200, 400, 409, 410, 502}
+            if (response.status not in allowed
                     or response.getheader('Content-Type', '').split(';')[0].strip().lower() != 'application/json'
                     or response.getheader('Content-Encoding', 'identity').lower() != 'identity'):
                 raise HistoryUnavailable('history_unavailable')
@@ -1413,7 +1482,7 @@ class HistoryClient:
             # is refused even when what arrived happens to parse.
             if length is not None and len(data) != int(length):
                 raise HistoryUnavailable('history_unavailable')
-            value = json.loads(data)
+            value = _paste_json(data.decode('utf-8')) if pasted else json.loads(data)
             if response.status == 200:
                 reason = None
             return response.status, value
@@ -1437,3 +1506,160 @@ class HistoryClient:
             # A quiet pen subscription intentionally spends 11 s waiting.
             if path != '/telemetry/conversation/ink?mobile=1' or body.get('action') != 'wait':
                 log_cockpit_read(path, started, reason)
+
+_PASTE_ERRORS = {
+    400: ('invalid_request',), 403: ('forbidden',),
+    409: ('version_conflict', 'busy', 'already_sent'), 410: ('expired', 'removed'),
+    413: ('image_limit', 'room_limit', 'store_limit', 'notes_limit'),
+    422: ('image_invalid',), 501: ('unsupported',), 503: ('unavailable',),
+}
+
+
+def _paste_json(data):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def _require(ok):
+    if not ok:
+        raise ValueError
+
+
+def _hex(value, size=48):
+    return isinstance(value, str) and len(value) == size and re.fullmatch('[0-9a-f]+', value)
+
+
+def _integer(value, minimum=1, maximum=2**53 - 1):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def _fields(obj, fields):
+    _require(isinstance(obj, dict) and set(obj) == set(fields.split()))
+
+
+def _revision(item, minimum=1):
+    _require(_hex(item['id']) and _integer(item['rev'], minimum))
+
+
+def _notes(notes):
+    _require(isinstance(notes, list) and len(notes) <= 256)
+    seen = set()
+    for note in notes:
+        _fields(note, 'id box comment lines')
+        box, comment, lines = note['box'], note['comment'], note['lines']
+        _require(_hex(note['id']) and note['id'] not in seen)
+        seen.add(note['id'])
+        _require(isinstance(box, list) and len(box) == 4 and all(_integer(v, 0, 10000) for v in box)
+                 and box[0] < box[2] and box[1] < box[3])
+        _require(isinstance(comment, str) and len(comment.encode()) <= 16384)
+        _require(isinstance(lines, list) and (not lines or box == [0, 0, 10000, 10000]))
+        for line in lines:
+            _require(isinstance(line, list) and len(line) == 4)
+            uid, page, pen, raw = line
+            _require(_hex(uid) and uid not in seen and _integer(page, 1, 1))
+            seen.add(uid)
+            _require(isinstance(pen, dict) and set(pen) <= {'type','color','w','alpha','dark'}
+                     and _integer(pen['type'], 0, 2) and isinstance(pen['color'], str)
+                     and re.fullmatch('#[0-9a-fA-F]{6}', pen['color']) and type(pen.get('dark', False)) is bool)
+            for field, low, high in [('w', 1, 30), ('alpha', 10, 100)]:
+                _require(type(pen[field]) in (int, float) and low <= pen[field] <= high)
+            _require(isinstance(raw, str) and 0 < len(raw) <= 480000)
+            points = base64.b64decode(raw, validate=True)
+            _require(base64.b64encode(points).decode() == raw and len(points) % 8 == 0 and all(0 <= x <= 760 and 0 <= y <= 1000000
+                                                  for x, y in struct.iter_unpack('<ff', points)))
+
+
+def _image_meta(m):
+    _require(_hex(m['sha256'], 64) and m['mime'] in ('image/png', 'image/jpeg', 'image/webp'))
+
+
+def _item(m):
+    _fields(m, 'id rev sha256 mime bytes width height expires state notes')
+    _revision(m)
+    _image_meta(m)
+    _require(all(_integer(m[k]) for k in ('bytes','width','height','expires'))
+             and m['width'] * m['height'] <= 24000000 and m['bytes'] <= 10 * 1024**2
+             and m['state'] in ('ready', 'busy', 'unknown'))
+    _notes(m['notes'])
+
+
+def _paste_request(body, image):
+    action = body['action']
+    extra = ({'put':'id rev sha256 mime data', 'get':'id rev', 'remove':'id rev confirmed'} if image else
+             {'join':'client target', 'wait':'', 'push':'delta', 'leave':'', 'claim':'pastes ids'})
+    _fields(body, 'action key device name ' + ('' if action == 'join' else 'room ') + extra[action])
+    _require(_hex(body['key']) and _hex(body['device']) and NAME.fullmatch(body['name']))
+    if action == 'join':
+        target = body['target']
+        _fields(target, 'pasted mail_instance_id mail_agent_id')
+        _require(_hex(body['client']) and _integer(target['pasted'], 1, 1)
+                 and _hex(target['mail_instance_id'], 32) and _integer(target['mail_agent_id']))
+        return
+    _require(_hex(body['room'], 64))
+    if image:
+        _revision(body, 1 if action == 'get' else 0)
+        if action == 'put':
+            _image_meta(body)
+            _require(body['rev'] == 0 and isinstance(body['data'], str))
+            _require(body['data'] and base64.b64encode(base64.b64decode(
+                body['data'], validate=True)).decode() == body['data'])
+        elif action == 'remove':
+            _require(type(body['confirmed']) is bool)
+    elif action == 'push':
+        delta = body['delta']
+        _fields(delta, 'id rev notes')
+        _revision(delta)
+        _notes(delta['notes'])
+    elif action == 'claim':
+        pastes, ids = body['pastes'], body['ids']
+        _require(isinstance(pastes, list) and 1 <= len(pastes) <= 5 and isinstance(ids, list))
+        for p in pastes:
+            _fields(p, 'id rev')
+            _revision(p)
+        _require(len({p['id'] for p in pastes}) == len(pastes)
+                 and len(ids) <= 4000 and all(_hex(i) for i in ids) and len(set(ids)) == len(ids))
+
+
+def _paste_response(body, value):
+    action = body['action']
+    _fields(value, 'ok ' + {'put':'item', 'get':'item data', 'remove':'id rev reason',
+                            'join':'pasted room seq items', 'wait':'events', 'push':'item',
+                            'leave':'', 'claim':'taken'}[action])
+    _require(value['ok'] is True)
+    if action == 'join':
+        items = value['items']
+        _require(_integer(value['pasted'], 1, 1) and _hex(value['room'], 64) and _integer(value['seq'], 0)
+                 and isinstance(items, list) and len(items) <= 5 and len(encode(items)) <= 480000)
+        for item in items:
+            _item(item)
+        _require(len({m['id'] for m in items}) == len(items))
+    elif action == 'wait':
+        _require(isinstance(value['events'], list))
+        for raw in value['events']:
+            _require(isinstance(raw, str))
+            event = _paste_json(raw)
+            _require(isinstance(event, list) and len(event) == 4)
+            tag, seq, kind, m = event
+            _require(tag == 'paste' and _integer(seq))
+            if kind == 'set':
+                _item(m)
+            else:
+                _fields(m, 'id rev reason')
+                _revision(m)
+                _require(kind == 'drop' and m['reason'] in ('sent', 'removed', 'expired'))
+    elif action in ('get','put','push'):
+        m = value['item']
+        _item(m)
+        _require(m['id'] == body.get('delta', body)['id'])
+        if action == 'get':
+            _require(m['rev'] == body['rev'] and isinstance(value['data'], str)
+                     and len(base64.b64decode(value['data'], validate=True)) == m['bytes'])
+    elif action == 'remove':
+        _revision(value)
+        _require(value['id'] == body['id'] and value['reason'] == 'removed')
+    elif action == 'claim':
+        _require(_hex(value['taken']))

@@ -31,14 +31,6 @@
     return node;
   }
 
-  function svgElement(tag, attrs) {
-    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
-    for (const [key, value] of Object.entries(attrs || {})) {
-      node.setAttribute(key, String(value));
-    }
-    return node;
-  }
-
   function clampPercent(value) {
     return Math.max(0, Math.min(100, value));
   }
@@ -122,62 +114,13 @@
     node.dataset.state = reading.state;
     if (percent !== null) {
       if (pacePct !== null) {
-        node.dataset.usageTier = paceTier(percent, pacePct);
+        node.dataset.usageTier = percent <= 20 ? 'low' : paceTier(percent, pacePct);
         node.dataset.paceKnown = '1';
       } else {
         node.dataset.usageTier = remainingTier(percent);
         delete node.dataset.paceKnown;
       }
     }
-  }
-
-  function renderDial(binding, now, provider) {
-    const dial = element('div', 'usage-dial');
-    const pct = clampPercent(binding.remaining_percent);
-    const pacePct = windowPacePct(binding, now, provider);
-    applyState(dial, binding, pct, pacePct);
-    const r = 24;
-    const c = 2 * Math.PI * r;
-    const svg = svgElement('svg', {
-      class: 'usage-dial-svg',
-      width: '56',
-      height: '56',
-      viewBox: '0 0 56 56',
-      'aria-hidden': 'true',
-    });
-    svg.appendChild(svgElement('circle', {class: 'usage-dial-track', cx: '28', cy: '28', r: String(r)}));
-    if (pct > 0) {
-      svg.appendChild(svgElement('circle', {
-        class: 'usage-dial-arc',
-        cx: '28',
-        cy: '28',
-        r: String(r),
-        'stroke-dasharray': ((c * pct) / 100).toFixed(2) + ' ' + c.toFixed(2),
-      }));
-    }
-    if (pacePct !== null) {
-      const a = (pacePct / 100) * 2 * Math.PI;
-      const ro = r + 6.2;
-      const x = 28 + ro * Math.cos(a);
-      const y = 28 + ro * Math.sin(a);
-      const deg = (a * 180) / Math.PI + 90;
-      const caret = svgElement('g', {
-        class: 'usage-dial-pace',
-        transform: `translate(${x.toFixed(2)} ${y.toFixed(2)}) rotate(${deg.toFixed(2)})`,
-      });
-      caret.appendChild(svgElement('path', {
-        d: 'M-2.4 -1.6 H2.4 L0 1.6 Z',
-        fill: 'currentColor',
-        stroke: 'currentColor',
-        'stroke-width': '.9',
-        'stroke-linejoin': 'round',
-      }));
-      svg.appendChild(caret);
-    }
-    const num = element('span', 'usage-dial-num');
-    num.append(String(Math.round(pct)), element('i', '', '%'));
-    dial.append(svg, num);
-    return dial;
   }
 
   function renderWindow(window, now, providerReading, provider, isBinding = false) {
@@ -204,16 +147,9 @@
     meter.append(fill);
     if (pacePct !== null) {
       const mark = element('i', 'usage-pace-mark');
-      mark.style.left = 'calc(' + Number(pacePct.toFixed(2)) + '% - 3px)';
-      const caretSvg = svgElement('svg', {width: '6', height: '4', viewBox: '0 0 6 4', 'aria-hidden': 'true'});
-      caretSvg.appendChild(svgElement('path', {
-        d: 'M.9 .9 H5.1 L3 3.4 Z',
-        fill: 'currentColor',
-        stroke: 'currentColor',
-        'stroke-width': '1.1',
-        'stroke-linejoin': 'round',
-      }));
-      mark.appendChild(caretSvg);
+      mark.style.left = Number(pacePct.toFixed(2)) + '%';
+      row.setAttribute('aria-label', label + ', ' + Math.round(pct) + '% remaining, pace ' +
+        Math.round(pacePct) + '%, ' + resetLabel(window.resets_at, now));
       meter.append(mark);
     }
     row.append(meter);
@@ -237,19 +173,80 @@
     if (entry.balance_usd !== undefined) {
       const balance = element('p', 'usage-balance');
       applyState(balance, mainReading, null);
-      balance.append(element('b', '', usd.format(entry.balance_usd)), ' balance');
+      balance.append('Balance', element('b', '', usd.format(entry.balance_usd)));
       if (!entry.balance_available) balance.append(element('small', '', 'Account unavailable'));
       section.append(balance);
     } else if (windows.some(window => window.state !== 'unavailable')) {
       const body = element('div', 'usage-provider-body');
       const grid = element('div', 'usage-windows');
       grid.append(...windows.map(window => renderWindow(window, now, mainReading, entry.provider, window === binding)));
-      body.append(renderDial(binding, now, entry.provider), grid);
+      body.append(grid);
       section.append(body);
     }
     return section;
   }
 
+  const previousTier = new Map();
+  let origin = strip;
+  const info = document.querySelector('[data-home=info]');
+  function acknowledge() { info?.removeAttribute('data-low'); }
+  function summary(grid) {
+    if (!grid) return;
+    if (!readings.children.length) {
+      grid.classList.remove('two-rows');
+      grid.style.removeProperty('--columns');
+      grid.textContent = readings.textContent;
+      return;
+    }
+    const available = new Map(Array.from(readings.children, item => [item.dataset.provider, item]));
+    const order = ['claude','codex','codex:lab','antigravity','opencode-go','dsh'];
+    grid.replaceChildren(...order.filter(key => available.has(key)).map(key => {
+      const item = available.get(key);
+      const cell = item.cloneNode(true);
+      if (cell.title) {
+        cell.dataset.name = providers[key][0];
+        cell.classList.replace('usage-compact','provider-reading');
+        cell.setAttribute('aria-label', cell.title);
+        const value = cell.querySelector('b');
+        if (value.textContent === 'Unavailable') value.textContent = '—';
+        if (value.textContent === 'Updating') value.textContent = '…';
+      }
+      return cell;
+    }));
+    sizes?.observe(grid);
+    fitSummary(grid);
+  }
+  let measure;
+  function fitSummary(grid) {
+    if (!grid.clientWidth) return;
+    const values = Array.from(grid.querySelectorAll('b'));
+    if (!values.length) return;
+    measure ??= document.createElement('canvas').getContext('2d');
+    const style = grid.ownerDocument.defaultView.getComputedStyle(values[0]);
+    measure.font = style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily;
+    const width = Math.max(...values.map(b => measure.measureText(b.textContent).width));
+    const count = values.length;
+    const fits = n => width*n+12*(n-1) <= grid.clientWidth+1;
+    const columns = fits(count) ? count : count>=5 && fits(3) ? 3 : count>=4 && count%2===0 && fits(2) ? 2 : 1;
+    grid.style.setProperty('--columns', columns);
+    grid.classList.toggle('two-rows', count===5 && columns===3);
+    if (Number(grid.dataset.columns)!==columns) grid.dataset.columns=columns;
+  }
+  const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(entries => {
+    for (const {target} of entries) fitSummary(target);
+  });
+  function cards() {
+    for (const grid of document.querySelectorAll('.provider-grid')) {
+      summary(grid);
+      if (grid.offsetWidth) acknowledge();
+    }
+    for(const frame of document.querySelectorAll('.workspace-reader-frame')){
+      const grid = frame.contentDocument?.querySelector('.reader-tools .provider-grid');
+      if (grid?.offsetWidth) { summary(grid); acknowledge(); }
+    }
+    const time = document.querySelector('#orbit-usage small');
+    if (time) time.textContent = snapshot?.providers.some(entry=>entry.updating) ? 'Updating' : readTime.hidden ? '' : readTime.textContent;
+  }
   function render(showDetails = sheet.open) {
     if (!snapshot?.providers.length) {
       const message = snapshot === undefined ? 'Loading usage…' : 'Usage unavailable';
@@ -259,6 +256,7 @@
       compactRows = [];
       const label = 'Provider usage. ' + message;
       if (strip.getAttribute('aria-label') !== label) strip.setAttribute('aria-label', label);
+      cards();
       return;
     }
 
@@ -289,6 +287,7 @@
       let row = compactRows[rows.length];
       if (row?.provider !== entry.provider || row.account !== account) {
         const item = element('span', 'usage-compact');
+        item.dataset.provider = entry.provider;
         const amount = element('b');
         item.append(logo(asset));
         if (account) item.append(element('small', '', account));
@@ -298,10 +297,23 @@
       if (row.amount.textContent !== value) row.amount.textContent = value;
       if (row.item.title !== title) row.item.title = title;
       if (row.item.dataset.state !== main.state) row.item.dataset.state = main.state;
-      const tier = entry.balance_available === false ? 'low' : percent === null ? undefined : remainingTier(percent);
-      if (row.item.dataset.usageTier !== tier) {
-        if (tier === undefined) delete row.item.dataset.usageTier;
-        else row.item.dataset.usageTier = tier;
+      const item = row.item;
+      const pace = binding ? windowPacePct(binding, now, entry.provider) : null;
+      const tier = entry.balance_available === false ? 'low' : percent === null ? undefined
+        : pace === null || percent <= 20 ? remainingTier(percent) : paceTier(percent, pace);
+      if (item.dataset.usageTier !== tier) {
+        if (tier === undefined) delete item.dataset.usageTier;
+        else item.dataset.usageTier = tier;
+      }
+      if (pace !== null && !item.dataset.paceKnown) item.dataset.paceKnown = '1';
+      if (pace === null && item.dataset.paceKnown) delete item.dataset.paceKnown;
+      if (percent !== null && !entry.updating) {
+        if (main.state === 'available') {
+          const low = item.dataset.usageTier === 'low';
+          if (low && previousTier.get(entry.provider) === false && !sheet.open)
+            info?.setAttribute('data-low','');
+          previousTier.set(entry.provider, low);
+        }
       }
       rows.push(row);
       labels.push(title);
@@ -329,6 +341,7 @@
       readings.replaceChildren(...rows.map(row => row.item));
       compactRows = rows;
     }
+    cards();
     if (showDetails) details.replaceChildren(...sections);
     const label = 'Provider usage. ' + labels.join('. ');
     if (strip.getAttribute('aria-label') !== label) strip.setAttribute('aria-label', label);
@@ -374,11 +387,15 @@
     request = null;
   }
 
-  strip.addEventListener('click', () => {
+  window.OrreryUsage = {summary, acknowledge, open};
+  strip.addEventListener('click', () => open(strip));
+  function open(button) {
+    origin = button;
     render(true);
+    acknowledge();
     sheet.showModal();
     strip.setAttribute('aria-expanded', 'true');
-  });
+  }
   document.getElementById('usage-close').addEventListener('click', () => sheet.close());
   sheet.addEventListener('click', event => {
     if (event.target !== sheet) return;
@@ -388,7 +405,8 @@
   });
   sheet.addEventListener('close', () => {
     strip.setAttribute('aria-expanded', 'false');
-    strip.focus({preventScroll: true});
+    if (origin?.isConnected && origin.offsetWidth) origin.focus({preventScroll:true});
+    origin = strip;
   });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) pause();
@@ -414,7 +432,6 @@
     windowSpanSeconds,
     windowPacePct,
     paceTier,
-    renderDial,
     renderWindow,
     renderProvider,
   });

@@ -344,7 +344,14 @@ def _supports_agy_steer(version):
 def _observe_steer_status(env, payload):
     path = env.get("AGENTSTACK_GEMINI_STEER_READY")
     if not path:
-        _withdraw_steer_proof(env)
+        # A managed pre-observer launch has neither marker. Do not confuse a
+        # configured opt-out, a pending queue or a stale proof with this case.
+        legacy = (env.get("AGENTSTACK_AGY_HISTORY_LAUNCH") and not env.get("AGENTSTACK_AGY_STEER_LAUNCH")
+                  and payload.get("product") == "antigravity" and _supports_agy_steer(payload.get("version"))
+                  and payload.get("agent_state") in ("working", "tool_use")
+                  and not payload.get("pending_input_count") and not payload.get("tool_confirmation_pending")
+                  and _steer_settings(Path.home(), env))
+        _set_steer_proof(env, "v1:reopen" if legacy else None)
         return
     observed_ns = time.monotonic_ns()
     pending = payload.get("pending_input_count", 0)
@@ -1354,6 +1361,7 @@ def run(runtime, name, task_file=None, conversation=None, *, full_access=False):
             env=env, text=True, timeout=5).strip()
         if _instance_active():
             env["AGENTSTACK_GEMINI_LAUNCH_HOOK"] = "1"
+        env["AGENTSTACK_AGY_STEER_LAUNCH"] = "1"
         steer_settings = _steer_settings(Path.home(), env)
         with (tempfile.TemporaryDirectory(prefix="agy-steer-", dir=runtime.resolve())
               if steer_settings else nullcontext()) as observation_dir:
@@ -1405,10 +1413,41 @@ def _status_context(window):
     return context
 
 
+def _idle_screen(env, footer):
+    """Bind idle to a single visible task list. Never persist the transcript."""
+    target = _steer_pane(env)
+    if not target:
+        return None
+    pane = env["TMUX_PANE"]
+    stamp = ["display-message", "-p", "-t", pane,
+             TMUX_FORMAT + "|" + TMUX_PANE_OWNER_FORMAT
+             + "|#{pane_width}|#{pane_height}|#{cursor_y}|#{cursor_x}|#{pane_in_mode}|#{pane_dead}"]
+    try:
+        result = subprocess.run([*target[:4], *stamp, ";", "capture-pane", "-e", "-p", "-t", pane,
+                                 ";", *stamp], capture_output=True, text=True, timeout=.3)
+        first, *rows, last = result.stdout.splitlines()
+        launch, width, height, cursor, column, mode, dead = first.rsplit("|", 6)
+        y = int(cursor)
+        if (result.returncode or first != last or len(rows) != int(height) or not 0 < y < len(rows)
+                or (column, mode, dead) != ("2", "0", "0")
+                or launch != env["AGENTSTACK_GEMINI_TMUX_IDENTITY"] + "|" + env["AGENTSTACK_GEMINI_TMUX_PANE_OWNER"]):
+            return None
+        plain = [re.sub(r"\x1b\[[0-9;:]*m", "", line) for line in rows]
+        tail = [line.strip() for line in plain[y+1:] if line.strip()]
+        if (plain[y] not in (">", "> ") or len(tail) < 4 or tail[-1] != footer
+                or not all(re.fullmatch(r"[─━]{8,}", line) for line in (plain[y-1].strip(), tail[0], tail[-2]))
+                or not all(re.fullmatch(r"● \[(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\] \S.* running", line)
+                           for line in tail[1:-2])):
+            return None
+        rows[y] = ">"
+        return hashlib.sha256("\n".join([width, cursor, *rows]).encode()).hexdigest()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def status(runtime, name, payload):
     if not os.environ.get("AGENTSTACK_AGY_HISTORY_LAUNCH"):
         return
-    _observe_steer_status(os.environ, payload)
     model = payload.get("model") or {}
     label = model.get("display_name") or model.get("id") or ""
     effort = model.get("effort") or ""
@@ -1419,6 +1458,14 @@ def status(runtime, name, payload):
     old = read_status(runtime, name, identity)
     pending = payload.get("tool_confirmation_pending") is True
     activity = "ask" if pending else ACTIVITY.get(payload.get("agent_state"))
+    owner = os.environ.get("AGENTSTACK_GEMINI_TMUX_PANE_OWNER")
+    queued = payload.get("pending_input_count", 0)
+    idle = (owner and activity == "wait" and type(queued) is int and queued == 0
+            and payload.get("tool_confirmation_pending", False) is False)
+    if not idle and old.get("idle_screen"):
+        old.pop("idle_screen")
+        child_resume._atomic_json(_status_path(runtime, name), old)
+    _observe_steer_status(os.environ, payload)
     record = {"tmux": identity,
               "activity": activity,
               "tool_confirmation_pending": pending,
@@ -1428,6 +1475,25 @@ def status(runtime, name, payload):
               "conversation_transcript": old.get("conversation_transcript"),
               **_status_context(payload.get("context_window"))}
     sid = payload.get("conversation_id") or payload.get("session_id")
+    if idle:
+        # Sample before the history helper can block. An unchanged callback
+        # must not bless a new screen while a turn is starting.
+        record.update(pane_owner=owner, idle_footer=" · ".join(details))
+        if isinstance(sid, str) and CONVERSATION_UUID.fullmatch(sid):
+            record["idle_conversation"] = hashlib.sha256(sid.encode()).hexdigest()
+        unchanged = record == {k: v for k, v in old.items() if k not in ("idle_screen", "idle_miss")}
+        proof, miss = old.get("idle_screen"), old.get("idle_miss")
+        if unchanged and isinstance(proof, str) and re.fullmatch("[0-9a-f]{64}", proof):
+            record["idle_screen"] = proof
+        elif unchanged and type(miss) is float and 0 <= time.monotonic() - miss < 1:
+            record["idle_miss"] = miss
+        else:
+            # The callback can precede the footer redraw. Retry only on a later idle callback.
+            proof = _idle_screen(os.environ, record["idle_footer"])
+            if proof:
+                record["idle_screen"] = proof
+            else:
+                record["idle_miss"] = time.monotonic()
     transcript = payload.get("transcript_path")
     transcript = transcript if isinstance(transcript, str) else ""
     workspace = payload.get("workspace")
@@ -1503,7 +1569,7 @@ def status(runtime, name, payload):
                     else old.get("conversation_transcript") if sid == old.get("conversation")
                     else None
                 )
-    if record != old:
+    if record != old and (not idle or read_status(runtime, name, identity) == old):
         child_resume._atomic_json(_status_path(runtime, name), record)
     print(" · ".join(details))
 
@@ -1536,6 +1602,18 @@ def _protected_ancestor(path, roots):
         if any(os.path.samestat(metadata, identity) for identity in identities):
             return True
     return False
+
+
+def _own_scratch(path, conversation):
+    """True inside the temporary folder Antigravity gives this conversation.
+
+    Only the brain folder is followed through links: a linked conversation or
+    scratch folder resolves elsewhere and stays outside.
+    """
+    if not isinstance(conversation, str) or not CONVERSATION_UUID.fullmatch(conversation):
+        return False
+    brain = (Path.home() / ".gemini/antigravity-cli/brain").resolve()
+    return brain / conversation / "scratch" in path.parents
 
 
 def _instance_active():
@@ -1796,7 +1874,7 @@ def user_guard(event, cwd, *, post=False):
     return _run_guard_hooks([hook], payload, cwd)
 
 
-def guard(event, cwd, *, runtime, instance=False, standalone=False, worktree=True, post=False):
+def guard(event, cwd, *, runtime, instance=False, standalone=False, worktree=True, post=False, parented=True):
     tool = event["toolCall"]
     name, args = tool["name"], tool["args"]
     inputs = {}
@@ -1804,10 +1882,10 @@ def guard(event, cwd, *, runtime, instance=False, standalone=False, worktree=Tru
     reservation_target = None
     shared = not standalone and worktree is False and not _terminal_sandbox(False)
 
-    def blocked_location(path, *, edit=False):
+    def blocked_location(path, *, edit=False, scratch=False):
         inside = path.is_relative_to(cwd)
-        external = shared and not inside
-        if not inside and not (standalone or shared):
+        external = (shared or scratch) and not inside
+        if not inside and not (standalone or shared or scratch):
             return True
         roots = _workspace_protected_roots(cwd, runtime, external=external)
         if any(path.is_relative_to(root) for root in roots):
@@ -1828,8 +1906,11 @@ def guard(event, cwd, *, runtime, instance=False, standalone=False, worktree=Tru
     if name in WRITE_TOOLS:
         mode, path_key = WRITE_TOOLS[name]
         target = (cwd / Path(args[path_key])).resolve()
+        # A parented child in a worktree may also keep temporary files where Antigravity tells it to.
+        scratch = (parented and worktree is not False and not args.get("ArtifactMetadata")
+                   and _own_scratch(target, event.get("conversationId")))
         if not post and (args.get("IsArtifact") or (instance and args.get("ArtifactMetadata"))
-                or blocked_location(target, edit=True)
+                or blocked_location(target, edit=True, scratch=scratch)
                 or target == (cwd / TOOL_REFUSAL_RULE).resolve()
                 or target in {(cwd / ".agents" / filename).resolve()
                               for filename in ("hooks.json", "mcp_config.json")}):
@@ -1994,7 +2075,7 @@ def main():
                                                 project_key=os.environ["AGENTSTACK_PROJECT_KEY"])
                 plan = state["gemini_launch"]
                 decision = guard(event, Path(plan["cwd"]), runtime=runtime, post=post,
-                                 worktree=plan.get("worktree"),
+                                 worktree=plan.get("worktree"), parented=plan.get("standalone") is not True,
                                  instance=active, standalone=active and plan.get("standalone") is True)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
             decision = {"decision": "deny", "reason": "ORRERY could not check the child worktree"}

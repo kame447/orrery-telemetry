@@ -2,7 +2,6 @@
 import base64
 import json
 import os
-
 import pytest
 
 from mobile_reader_browser import ROOT, cdp_reader, phone, serve_reader
@@ -72,9 +71,10 @@ def test_pin_card_survives_new_window():
     with serve_reader() as (origin, state):
         shown(state)
         state['events'][-1]['id'] = 'question'
-        state.update(images=True, files=True, crop=dict(ok=True, kind='image-crop',
+        state['events'][1]['files'][0]['image_origin'] = 'f'*64
+        state.update(images=True, files=True, crop=dict(ok=True, kind='image-crop', image_version='a'*64,
                      data=state['file_preview']['data'], pixels=[10, 15, 60, 80], orig_width=640, orig_height=320))
-        state['file_preview'].update(image_version='a'*64, document_path='/work/chart.png')
+        state['file_preview'].update(image_version='a'*64, orig_width=640, orig_height=320, document_path='/work/chart.png')
         identity = dict(mail_instance_id='12345678-1234-1234-1234-123456789abc', mail_agent_id=42)
 
         def open_agent(agent_id):
@@ -218,6 +218,15 @@ def test_pin_card_survives_new_window():
                 wait("document.querySelector('.pin-card .doc-comment-status').textContent.includes('Image changed')")
                 assert not any(op=='prepare' for op, _ in state['calls'])
                 state.update(crop=good,crop_status=200,crops=[])
+                # The original phone references no longer exist. Re-read the same delivery.
+                state['events'][1]['files'][0]['ref'] = 'e'*32
+                js("""window.originalFetch=window.fetch; window.refreshes=0;
+                   window.fetch=async(url,opts)=>{
+                     if(String(url).includes('/conversation?name='))refreshes++;
+                     if(String(url).endsWith('/image-region')&&JSON.parse(opts.body).ref==='b'.repeat(32))
+                       return Response.json({code:'reference_expired'},{status:410});
+                     return originalFetch(url,opts);
+                   }""")
                 state['commit_state'] = 'unknown'
                 tap('#terminal-review')
                 wait("!!document.querySelector('.reader-receipt.unknown')")
@@ -225,6 +234,7 @@ def test_pin_card_survives_new_window():
                 assert state['draft'].startswith('Overall: ')
                 assert 'Note 6:' in state['draft'] and '比較の条件' in state['draft']
                 assert len(state['crops']) == 5 and '/work/notes.md' in state['draft']
+                assert all(p['ref']=='e'*32 and p['image_version']=='a'*64 for p in state['crops'])
                 wait("!!document.querySelector('.pin-check')")
                 assert not js("document.querySelector('.pin-card').textContent.includes('比較の条件')")
                 assert js("document.querySelectorAll('.pin-body p').length===6")
@@ -277,9 +287,11 @@ def test_draft_recovery(phone, case):
         wait("document.querySelector('#terminal-text')?.value==='Overall text'")
         assert not any(op=='commit' for op,_ in state['calls'])
     elif case == 'expired':
-        wait("document.querySelector('.pin-preview img')?.naturalWidth>0")
+        # A legacy pin cannot prove that the current path is the same delivery.
         js("document.querySelector('.pin-number').click()")
-        wait("document.querySelector('.doc-comment-input')?.value==='Fix chart'")
+        wait("document.querySelector('.conversation-preview-status')?.textContent.includes('expired')")
+        assert not state.get('path_calls')
+        assert js("JSON.parse(localStorage[key]).notes[0].comment") == 'Fix chart'
     elif case == 'bundle':
         client.call('Emulation.setTouchEmulationEnabled',enabled=True)
         touch_button(client,js,wait,'#terminal-review')
@@ -410,6 +422,22 @@ def test_pin_sticker_controls(phone):
     settle()
 
 
+def install_image_room(js):
+    # An identified Reader registers each photo before sending. The terminal
+    # fixture alone returns "cancelled" for the room join. Keep uploads and
+    # terminal requests on that server and simulate just the shared room.
+    from test_mobile_pasted_image import ROOM_SCRIPT
+    js(ROOM_SCRIPT)
+    # An accepted photo is absent from the next room snapshot on reopen.
+    js("window.addEventListener('ink-taken',e=>{if(e.detail==='f'.repeat(48))shared=[]})")
+
+
+def assert_photo_commit(js, state):
+    assert js("roomCalls.filter(b=>b.action==='claim').map(b=>b.pastes)") == [
+        [dict(id=js("roomCalls.find(b=>b.action==='put').id"), rev=1)]]
+    assert [b.get('inkTicket') for op,b in state['calls'] if op=='commit'] == ['f'*48]
+
+
 def touch_button(client, js, wait, selector):
     query = 'document.querySelector('+json.dumps(selector)+')'
     wait("!!"+query+"?.offsetWidth && !"+query+".disabled")
@@ -434,6 +462,8 @@ def test_one_composer(phone,case):
     client.call('Emulation.setTouchEmulationEnabled',enabled=True)
     identity=dict(mail_instance_id='c'*32,mail_agent_id=42)
     state.update(live_identity=identity,native_queue=True)
+    if case in ('photo','failure','unknown','slash'):
+        install_image_room(js)
     if case=='failure':
         state['commit_state']='refused'
     if case=='unknown':state['commit_state']='unknown'
@@ -524,6 +554,8 @@ def test_one_composer(phone,case):
         tap('[aria-label=Terminal]')
         js("document.querySelector('#terminal-text').select()")
         type_text('Check scale please')
+        tap('.reader-more')
+        wait("!!document.querySelector('.reader-tools:popover-open')")
         tap('[aria-label=Conversation]')
         wait("!!document.querySelector('.pin-card')")
         js("OrreryMobileConversation.refreshPins(true)")
@@ -542,12 +574,20 @@ def test_one_composer(phone,case):
     if case=='slash':
         type_text('Check the chart')
         wait("document.querySelector('#terminal-image-add')?.disabled===false")
+        js("window.delayPut=true")
         select(js,1)
-        wait("!!document.querySelector('.reader-image-thumb')")
-        js("document.querySelector('#terminal-text').select()")
+        wait("!!window.finishPut && !!document.querySelector('.reader-image-thumb')")
+        # Replace the caption with a command across the photo registration redraw.
+        js("document.querySelector('#terminal-text').select();finishPut()")
+        wait("shared.length===1")
+        assert js("((el)=>[el.id,el.selectionStart,el.selectionEnd])(document.activeElement)") == [
+            'terminal-text', 0, len('Check the chart')]
         type_text('/compact')
+        assert js("document.querySelector('#terminal-text').value")=='/compact'
+        assert js("!document.querySelector('#terminal-review').dataset.pins")
         tap('#terminal-review')
         wait("!!document.querySelector('.reader-receipt.accepted')")
+        assert_photo_commit(js, state)
         assert js("!JSON.parse(localStorage[key]).summary && !JSON.parse(localStorage[key]).attachments?.length")
         js("OrreryMobileTerminal.close();OrreryMobileTerminal.open('SampleAgent',"+json.dumps(identity)+")")
         wait("document.querySelector('#terminal-review')?.dataset.pins==='1'")
@@ -602,10 +642,7 @@ def test_one_composer(phone,case):
         tap('.reader-question-choice')
     elif harness:
         tap('.terminal-options-toggle')
-        if case=='steer':
-            assert js("document.querySelector('#terminal-send-menu button:nth-child(2)').disabled")
-            return
-        tap('#terminal-send-menu button:first-child')
+        tap('#terminal-send-menu button:nth-child(2)' if case=='steer' else '#terminal-send-menu button:first-child')
     else:
         tap('#terminal-review')
     expected={'failure':'refused','unknown':'unknown'}.get(case,'accepted')
@@ -618,13 +655,14 @@ def test_one_composer(phone,case):
     assert wire.count('Note 1:')==1 and 'Show units on both axes' in wire
     if case in ('text','photo','failure','legacy'):
         assert wire.count('Check the scale')==1
-    if case in ('photo','failure','unknown','reopen'):
+    if case in ('photo','failure','unknown'):
+        assert_photo_commit(js, state)
         assert 'Overall attachments:' in wire and wire.count("[image: '")==1
     if case=='dictation':
         assert 'Overall: "Spoken words"' in wire
     if case=='legacy':
         assert 'Earlier' in wire and wire.count("[file: '/work/notes.txt']")==1
-    assert state['prepared_mode']=={}
+    assert state['prepared_mode']==({'mode':'steer'} if case=='steer' else {})
     if case=='remote':
         wait("!localStorage[key]")
         assert '/view/peer-relay/beta/view/terminal/commit' in state['post_paths']
@@ -641,7 +679,9 @@ def test_one_composer(phone,case):
         assert js("!!document.querySelector('.pin-card') && !!document.querySelector('.reader-image-thumb')")
     else:
         wait("!localStorage[key]")
-    assert len([op for op,_ in state['calls'] if op=='commit'])==1
+    queued = case == 'queue' and harness in ('codex','dsh','antigravity')
+    assert sum(op=='commit' for op,_ in state['calls']) == int(not queued)
+    assert sum(op=='queue' and body['action']=='queue' for op,body in state['calls']) == int(queued)
 
 
 @pytest.mark.parametrize('phone', [(412,915),(360,780)], indirect=True)
@@ -651,6 +691,7 @@ def test_folded_pins_leave_stop_and_plain_send_available(phone):
     client.call('Emulation.setTouchEmulationEnabled', enabled=True)
     identity = dict(mail_instance_id='c'*32, mail_agent_id=42)
     state.update(live_identity=identity, images=True)
+    install_image_room(js)
     def reopen():
         js("OrreryMobileTerminal.close();OrreryMobileTerminal.open('SampleAgent',"+json.dumps(identity)+")")
         wait("document.querySelector('#terminal-image-add')?.disabled===false")
@@ -676,7 +717,8 @@ def test_folded_pins_leave_stop_and_plain_send_available(phone):
     tap('#terminal-text')
     client.call('Input.insertText',text='Separate message')
     select(js,1)
-    wait("!!document.querySelector('.reader-image-thumb')")
+    # Let registration finish before scrolling. Its redraw restores the list position.
+    wait("shared.length===1 && !!document.querySelector('.reader-image-thumb')")
     js("document.querySelector('.pin-head').scrollIntoView({block:'center'})")
     tap('.pin-head [aria-expanded=true]')
     wait("!!document.querySelector('.pin-card.is-folded')")
@@ -684,6 +726,7 @@ def test_folded_pins_leave_stop_and_plain_send_available(phone):
     assert js("!JSON.parse(localStorage[key]).summary && !JSON.parse(localStorage[key]).attachments?.length")
     tap('#terminal-review')
     wait("!!document.querySelector('.reader-receipt.accepted')")
+    assert_photo_commit(js, state)
     assert 'Separate message' in state['draft'] and state['draft'].count('[image:')==1
     assert 'Note 1:' not in state['draft']
     # The sent bubble flies up across the folded note for a few frames.
@@ -695,3 +738,32 @@ def test_folded_pins_leave_stop_and_plain_send_available(phone):
     tap('#terminal-review')
     wait("!!document.querySelector('.conversation-pending[data-state=accepted]') && !document.querySelector('.pin-card')")
     assert 'Show units' in state['draft'] and 'Separate message' not in state['draft'] and '[image:' not in state['draft']
+    assert [b.get('inkTicket') for op,b in state['calls'] if op=='commit'] == ['f'*48, None]
+
+
+def test_expired_image_explicit_position_send(phone):
+    _, js, wait, state = phone
+    identity = dict(mail_instance_id='a'*32, mail_agent_id=42)
+    state.update(live_identity=identity, crop_status=410,
+                 crop=dict(error='reference_expired', code='reference_expired'))
+    js("""OrreryMobileTerminal.close();
+       window.savedKey='orrery.mobile.pins.v1:'+'a'.repeat(32)+':42';
+       localStorage[savedKey]=JSON.stringify({version:'saved',notes:[
+         {id:'one',path:'/example/chart.png',text:'Frame',comment:'Check units',imageVersion:'a'.repeat(64),
+          source:{ref:'b'.repeat(32)},box:[10,20,1000,2000]},
+         {id:'two',path:'separate.md',text:'Other file',comment:'Keep this'}]});
+       window.confirm=value=>{window.confirmation=value;return true};
+       OrreryMobileTerminal.open('SampleAgent',"""+json.dumps(identity)+")")
+    wait("!!document.querySelector('[data-id=question]') && !!document.querySelector('.pin-card') && "
+         "!!document.querySelector('#terminal-text:enabled') && !!document.querySelector('#terminal-review:enabled[data-pins=\"2\"]')")
+    js("document.querySelector('#terminal-review').click()")
+    wait("!!document.querySelector('.pin-card .doc-comment-status button')")
+    assert not any(op in ('prepare','commit') for op,_ in state['calls'])
+    js("document.querySelector('.pin-card .doc-comment-status button').click()")
+    wait("!!document.querySelector('.reader-receipt.accepted')")
+    assert len(state['crops']) == 1
+    assert 'Check units' in state['draft'] and '10, 20, 1000, 2000' in state['draft']
+    assert 'chart.png' not in state['draft'] and 'Keep this' not in state['draft']
+    assert js("confirmation.includes('SampleAgent')&&confirmation.includes('Check units')")
+    assert js("JSON.parse(localStorage[savedKey]).notes.map(n=>n.id)") == ['two']
+    assert sum(op == 'commit' for op,_ in state['calls']) == 1

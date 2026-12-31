@@ -13,8 +13,33 @@ function noteIcon(d){
  svg.setAttribute('stroke-linejoin','round');svg.setAttribute('stroke-linecap','round');
  path.setAttribute('d',d);svg.append(path);return svg;
 }
+// Early mobile builds interleaved one marker per note. Accept only their exact
+// pasted-image grammar. Keep raw unchanged for Original and never open paths.
+function legacyPaste(source){
+ const marker=/\[image: '[^'\n]+\/\.orrery-input-images\/[a-f0-9]{32}\.\w+'\]/y;
+ const note=/Note 1: File: "Image (\d+)" \| Heading: "(Image area|Ink · 1)" \| Quote: "(\d{1,5}, \d{1,5}, \d{1,5}, \d{1,5}|Annotated image)"(?: \| Instruction: ("(?:[^"\\\n]|\\.)*"))?/y;
+ let pos=source.indexOf("[image: '");
+ if(pos<0||pos>0&&source[pos-1]!==' ')return;
+ const summary=source.slice(0,pos).trim(),files=[],parts=[];
+ const take=re=>{re.lastIndex=pos;const m=re.exec(source);if(m)pos=re.lastIndex+(source[re.lastIndex]===' '?1:0);return m;};
+ while(take(marker))files.push('"Image '+(files.length+1)+'"');
+ while(pos<source.length&&parts.length<10){
+  const m=take(note);
+  // A recorded caption can omit the final verified attachment trailer.
+  if(!m||!files[m[1]-1]||pos<source.length&&!take(marker))return;
+  const ink=m[2]==='Ink · 1';
+  if(ink!==(m[3]==='Annotated image'))return;
+  const [x,y,r,b]=m[3].split(', ').map(Number);
+  const label=ink?'Annotated image':r-x===1&&b-y===1?'Image point':'Image comment';
+  parts.push('Note '+(parts.length+1)+': File: "Image '+m[1]+'" | Quote: "'+label+'"'+(m[4]?' | Instruction: '+m[4]:''));
+ }
+ if(parts.length&&pos===source.length)return [...(summary?['Overall: '+JSON.stringify(summary)]:[]),'Overall attachments: '+files.join(', '),...parts].join(' | ');
+}
 function sentNotes(source,raw=source,expanded=null,identity=null,layout=change=>change(),onParts=null){
- if(typeof source!=='string'||!/^(?:Document notes[:\r\n]|Overall(?: attachments)?: "|(?:\r?\n)?Note 1: File: ")/.test(source)||source.length>65536)return null;
+ if(typeof source!=='string'||source.length>65536)return null;
+ const legacy=source.includes('] Note 1: File: "Image ')&&legacyPaste(source);
+ if(legacy)source=legacy;
+ if(!/^(?:Document notes[:\r\n]|Overall(?: attachments)?: "|(?:\r?\n)?Note 1: File: ")/.test(source))return null;
  const multiline=/^(?:Document notes\r?\n|\r?\n|Overall: "(?:[^"\\]|\\.)*"\r?\n|Note 1: File: "(?:[^"\\]|\\.)*"\r?\n)/.test(source);
  let s=source.replace(/\r\n/g,'\n').trimStart();
  if(pinsTrailer(s))s=s.slice(0,s.lastIndexOf('\n\n'));
@@ -88,6 +113,20 @@ function sentNotes(source,raw=source,expanded=null,identity=null,layout=change=>
  }
  const base=p=>p.split(/[\\/]/).pop();
  const attachmentName=value=>base(value.replace(/ \([^()\n]+\)$/u,''));
+ // Image N indexes all overall attachments. The Reader only supplies image
+ // tiles, ordered as originals, then each note's attachments and crop.
+ const imageFile=file=>/\.(?:png|jpe?g|webp|gif)\)$/i.test(file);
+ const originals=new Map();
+ overall.forEach((file,index)=>{
+  if(legacy||imageFile(file))originals.set(index,originals.size);
+ });
+ for(const r of rows){
+  if(!/^Image [1-9]\d*$/.test(r.path)||!(legacy||r.ink||r.quote.startsWith('Image area: pixels ')))continue;
+  const index=Number(r.path.slice(6))-1;
+  if(originals.has(index))r.original=index;
+ }
+ const pasted=rows.some(r=>r.original!==undefined);
+ if(pasted&&reply)add(box,'div',reply,'white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:8px');
  let previous='',group=box;
  for(const [i,r] of rows.entries()){
   if(i===3){
@@ -110,13 +149,13 @@ function sentNotes(source,raw=source,expanded=null,identity=null,layout=change=>
     layout(()=>box.setExpanded(group.hidden),false);
    };
   }
-  if(previous!==r.path)add(group,'small',base(r.path),'opacity:.76');
+  if(r.original===undefined&&previous!==r.path)add(group,'small',base(r.path),'opacity:.76');
   previous=r.path;
   const card=add(group,'div','','display:flex;gap:9px;margin:6px 0;padding:9px;border-radius:12px;background:color-mix(in srgb,currentColor 7%,transparent)');
   add(card,'b',i+1,'border-radius:50%;background:color-mix(in srgb,currentColor 12%,transparent);text-align:center;width:24px;height:24px;line-height:24px;flex:none');
   const crop=/^(Image area: pixels x0,y0,x1,y1=|Video frame at \d+\.\d+ s, top-left |Model XYZ \()/.test(r.quote);
   const body=add(card,'div','','min-width:0;white-space:pre-wrap;overflow-wrap:anywhere');
-  if(crop){
+  if(crop||legacy){
    card.dataset.crop='';
    if(r.quote.startsWith('Video'))add(body,'small',r.quote.split(',')[0],'opacity:.75');
   }else if(/^PDF area: physical page \d+; rotated CropBox /.test(r.quote)){
@@ -129,21 +168,34 @@ function sentNotes(source,raw=source,expanded=null,identity=null,layout=change=>
   if(r.comment)add(body,'div',r.comment);
   for(const f of r.files)add(body,'small',attachmentName(f),'display:block');
   // Leave the original card intact until the image count agrees with the notes.
-  const ink=r.ink;
+  const ink=r.ink||(legacy&&r.quote==='Annotated image'?{words:r.comment,ratio:'4/3'}:null);
   if(ink){
    card.dataset.crop='';
    card.showInk=()=>{
     card.style.cssText+=';display:grid;grid-template-columns:24px minmax(0,1fr);align-items:center;gap:8px';
     if(ink.time)card.insertBefore(add(card,'small',ink.time,'opacity:.75'),body);
     body.style.gridColumn='1/-1';
-    body.textContent=ink.words;body.hidden=!ink.words;
+    let words=ink.words;
+    if(r.original!==undefined){
+     const pins=rows.filter(p=>p.path===r.path&&p.quote.includes('; point x,y=')&&p.comment);
+     const labels=pins.map((p,i)=>'#'+(i+1)+' '+p.comment).join('\n');
+     if(labels&&(words===labels||words.startsWith(labels+'\n')))words=words.slice(labels.length+1);
+    }
+    body.textContent=words;body.hidden=!words;
     card.showInk=null;
    };
    card.inkRatio=ink.ratio;
+   if(r.original!==undefined){
+    card.showInk();
+    card.placeholder=add(card,'small','Annotated image','grid-column:1/-1;opacity:.75');
+   }
   }
+  r.crop=card.dataset.crop!==undefined;
  }
- if(reply)add(box,'div',reply,'margin-top:12px;padding-top:8px;border-top:1px solid color-mix(in srgb,currentColor 20%,transparent);white-space:pre-wrap;overflow-wrap:anywhere');
- for(const file of overall)add(box,'small',attachmentName(file),'display:block');
+ if(!pasted&&reply)add(box,'div',reply,'margin-top:12px;padding-top:8px;border-top:1px solid color-mix(in srgb,currentColor 20%,transparent);white-space:pre-wrap;overflow-wrap:anywhere');
+ overall.forEach((file,i)=>{
+  if(!pasted||!originals.has(i))add(box,'small',attachmentName(file),'display:block');
+ });
  const originalKey='original:'+JSON.stringify(identity);
  const details=add(box,'details','');
  const toggle=add(details,'summary','');
@@ -161,7 +213,25 @@ function sentNotes(source,raw=source,expanded=null,identity=null,layout=change=>
  const label=add(copy,'span','Copy');
  copy.onclick=async()=>{try{await navigator.clipboard.writeText(raw);label.textContent='Copied';}catch{label.textContent='Select text below';}};
  add(details,'div',raw,'white-space:pre-wrap;overflow-wrap:anywhere;user-select:text');
- box.placeCrops=tiles=>{if(!overall.length&&!rows.some(r=>r.files.length))placeCrops(box,tiles);};
+ box.placeCrops=tiles=>{
+  if(pasted){
+   let slot=originals.size;
+   const crops=[];
+   for(const r of rows){
+    slot+=r.files.filter(imageFile).length;
+    if(r.crop)crops.push(tiles[slot++]);
+   }
+   if(slot!==tiles.length){
+    if(legacy&&tiles.length===1&&rows.at(-1).quote==='Image point')tiles[0].style.display='none';
+    return;
+   }
+   for(const [index,i] of originals)if(rows.some(r=>r.original===index))details.append(tiles[i]);
+   placeCrops(box,crops);
+   if(legacy)crops.forEach((tile,i)=>{
+    if(rows[i].quote==='Image point')tile.style.display='none';
+   });
+  }else if(!overall.length&&!rows.some(r=>r.files.length))placeCrops(box,tiles);
+ };
  return box;
 }
 // Match the complete generated line AND the annotated page or full-frame receipt.
@@ -217,6 +287,7 @@ function placeCrops(box,tiles){
  if(!cards?.length||cards.length!==tiles.length)return;
  cards.forEach((card,i)=>{
   const tile=tiles[i];
+  card.placeholder?.remove();
   const previous=card.querySelector('.sent-crop');
   previous?.remove();
   tile.classList.add('sent-crop');
@@ -399,6 +470,7 @@ const messages={
 };
 const previewMessages={
  preview_expired:'This preview link expired. Reopen the conversation and tap the file again.',
+ preview_pixel_limit:'Preview exceeds the 8-megapixel limit.',
  preview_too_large:'Too large to preview on the phone. Open it on the computer.',
  office_missing:'Install LibreOffice on the computer that holds this file.',
  office_timeout:'Conversion timed out. Open LibreOffice once on that computer, then try again.',
@@ -444,16 +516,16 @@ async function fetch(url,options){
  return response;
 }
 const temporaryFailure=code=>['history_slow','history_unavailable','dashboard_unavailable','peer_relay_unavailable'].includes(code);
-async function request(token,slot){
+async function request(token,slot,external){
  controllers[slot]?.abort();const c=new AbortController();controllers[slot]=c;let late=false;const t=setTimeout(()=>{late=true;c.abort();},WAIT);
  try{
-  const from=slot==='poll'?{prefix:relayPrefix,key:baseName}:source();
+  const from=slot==='poll'||slot==='imageRenew'?{prefix:relayPrefix,key:baseName}:source();
   const r=await fetch(from.prefix+'/view/conversation?name='+encodeURIComponent(from.key)+(token?'&page='+token:''),
-   {credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer',signal:c.signal});
+   {credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer',signal:external?AbortSignal.any([external,c.signal]):c.signal});
   if(r.status===401||r.status===403)return {ok:false,error:'denied'};
   const raw=await r.text();if(new TextEncoder().encode(raw).length>MAX_BYTES)throw Error('unavailable');
   const v=JSON.parse(raw);if(r.status===410)return {ok:false,error:'page_expired'};
-  if(relayPrefix&&r.status===404&&v?.error==='not_found'){
+  if(slot!=='imageRenew'&&relayPrefix&&r.status===404&&v?.error==='not_found'){
    try{
     const hr=await fetch(relayPrefix+'/view/history',{credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer',signal:c.signal});
     const hv=hr.ok?await hr.json():null;
@@ -974,7 +1046,11 @@ function mailCard(raw,ts,images){
 }
 // The cockpit puts file references on the file tool calls (Read, Write,
 // Edit, apply_patch, SendUserFile...), so a tool row carries chips too.
-function fileIdentity(x){return (x.kind==='image'?'image':'file')+'\0'+String(x.label??'');}
+function fileIdentity(x,e){
+ // Several originals and crops may all be labelled "Image" in one user turn.
+ if(e.role==='user'&&e.shown&&x.kind==='image'&&typeof x.ref==='string'&&REF.test(x.ref))return 'input\0'+x.ref;
+ return (x.kind==='image'?'image':'file')+'\0'+String(x.label??'');
+}
 function fileRank(x,e){return (typeof x.ref==='string'&&REF.test(x.ref)?2:0)+(e.shown===true?1:0);}
 function eventTurns(list){
  const turns=new Map();let implicit=0,implicitKey='implicit:0',explicitKey=null;
@@ -1005,7 +1081,7 @@ function dedupeFiles(list){
   const side=turns.get(e.id)+'\0'+(e.role==='user'?'user':'assistant');
   e.files.forEach((x,index)=>{
    if(!x||typeof x!=='object')return;
-   const id=side+'\0'+fileIdentity(x),rank=fileRank(x,e),prior=best.get(id);
+   const id=side+'\0'+fileIdentity(x,e),rank=fileRank(x,e),prior=best.get(id);
    if(!prior||rank>prior.rank)best.set(id,{event:e.id,index,rank});
   });
  }
@@ -1015,7 +1091,7 @@ function dedupeFiles(list){
   const side=turns.get(e.id)+'\0'+(e.role==='user'?'user':'assistant'),out=[];
   e.files.forEach((x,index)=>{
    if(!x||typeof x!=='object')return;
-   const id=side+'\0'+fileIdentity(x),chosen=best.get(id);
+   const id=side+'\0'+fileIdentity(x,e),chosen=best.get(id);
    if(chosen&&chosen.event===e.id&&chosen.index===index)out.push(x);
   });
   visible.set(e.id,out);
@@ -1403,10 +1479,10 @@ function forgetThumbnails(node){
 }
 function clearImage(img){img.src='';}
 function paintImage(img,v){img.src=pngSource(v);}
-function thumbnailFailed(item){
+function thumbnailFailed(item,reason){
  if(!item.image.hidden){clearImage(item.image);item.image.hidden=true;}
  item.label.textContent=item.fallback;item.hint.hidden=false;
- item.hint.textContent=item.x.markdown?'Image unavailable':'画像を取得できません。タップして開く';
+ item.hint.textContent=reason|| (item.x.markdown?'Image unavailable':'画像を取得できません。タップして開く');
  item.state='failed';
 }
 function loadThumbnails(){
@@ -1426,7 +1502,7 @@ async function loadThumbnail(item){
   const response=await fetch(source().prefix+'/view/conversation/preview?name='+encodeURIComponent(source().key)+'&ref='+item.x.ref+'&thumbnail=1',
    {credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer',signal:c.signal});
   const raw=await response.text();if(raw.length>MAX_PREVIEW_BYTES)throw Error('unavailable');
-  if(response.ok)value=JSON.parse(raw);
+  if(response.ok||response.status===400)value=JSON.parse(raw);
  }catch(_){}finally{clearTimeout(t);item.controller=null;}
  if(!thumbnails.has(item.button)||item.state!=='loading')return;
  if(g!==gen||document.hidden){item.state='waiting';loadThumbnails();return;}
@@ -1437,7 +1513,7 @@ async function loadThumbnail(item){
   if(item.x.markdown)item.hint.hidden=true;
   else item.hint.textContent='タップして拡大';
   item.state='done';
- }else thumbnailFailed(item);
+ }else thumbnailFailed(item,(pixelLimit(value)||value?.error==='preview_pixel_limit')&&previewMessages.preview_pixel_limit);
  // Keep only a small number of decoded thumbnails as the reader scrolls.
  const loaded=[...thumbnails.values()].filter(x=>x.state==='done');
  for(const old of loaded){if(loaded.filter(x=>x.state==='done').length<=24)break;if(!old.visible){clearImage(old.image);old.image.hidden=true;old.state='waiting';}}
@@ -1446,10 +1522,117 @@ async function loadThumbnail(item){
 }
 /* Checked again here: a PNG data URL from strict base64 within the relay's
    side and pixel limits. */
-function pngSource(v){
+function validImage(v){
  return v&&v.kind==='image'&&(v.mime===undefined||v.mime==='image/png')&&typeof v.data==='string'&&v.data.length<=MAX_PREVIEW_BYTES&&v.data.length%4===0&&BASE64.test(v.data)&&v.data.startsWith('iVBORw0KGgo')
-  &&Number.isInteger(v.width)&&Number.isInteger(v.height)&&v.width>0&&v.height>0&&v.width<=MAX_SIDE&&v.height<=MAX_SIDE&&v.width*v.height<=MAX_PIXELS
+  &&Number.isInteger(v.width)&&Number.isInteger(v.height)&&v.width>0&&v.height>0&&v.width<=MAX_SIDE&&v.height<=MAX_SIDE;
+}
+function pixelLimit(v){
+ if(!validImage(v)||v.width*v.height<=MAX_PIXELS)return false;
+ const bytes=atob(v.data.slice(0,44));
+ if(bytes.length<33||bytes.slice(12,16)!=='IHDR')return false;
+ const view=new DataView(Uint8Array.from(bytes,c=>c.charCodeAt(0)).buffer);
+ let crc=-1;
+ for(let i=12;i<29;i++){
+  crc^=view.getUint8(i);
+  for(let j=0;j<8;j++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);
+ }
+ return (~crc>>>0)===view.getUint32(29)&&view.getUint32(8)===13&&view.getUint32(16)===v.width&&view.getUint32(20)===v.height;
+}
+function pngSource(v){
+ return validImage(v)&&v.width*v.height<=MAX_PIXELS
   ?'data:image/png;base64,'+v.data:null;
+}
+function imageDelivery(event,ref){
+ const groups={files:event.files,markdown_images:event.markdown_images,step:[event.step?.image]};
+ for(const [group,items] of Object.entries(groups)){
+  const index=items?.findIndex(f=>f?.ref===ref);
+  if(!(index>=0))continue;
+  const digest=items[index].image_origin;
+  if(typeof digest!=='string'||!/^[a-f0-9]{64}$/.test(digest))return;
+  return {id:event.id,ts:event.ts,role:event.role,kind:event.kind,step:event.step?.id||'',group,index,count:items.length,digest};
+ }
+}
+function deliveryFor(ref){
+ if(!REF.test(ref))return;
+ for(const event of events){
+  const proof=imageDelivery(event,ref);
+  if(proof)return proof;
+ }
+}
+function imageOwner(){
+ return {prefix:relayPrefix,name:baseName,owner:window.OrreryMobileTerminal?.pinKey?.()||''};
+}
+function ownsImage(origin){
+ const here=imageOwner();
+ return !!here.owner&&here.owner===origin?.owner&&here.prefix===origin.prefix&&here.name===origin.name&&!record;
+}
+async function pendingImage(origin,signal){
+ signal=AbortSignal.any([signal,AbortSignal.timeout(WAIT)]);
+ const sticker=origin.sticker;
+ if(!ownsImage(origin)||!REF.test(sticker.key)||!REF.test(sticker.instance)||
+    typeof sticker.digest!=='string'||!/^[a-f0-9]{64}$/.test(sticker.digest))return;
+ let before;
+ for(let i=0;i<MAX_KEPT/PAGE_EVENTS&&ownsImage(origin);i++){
+  const response=await fetch(origin.prefix+'/view/stickers'+(before?'?before='+before:''),{cache:'no-store',signal});
+  if(!response.ok)throw Error('unavailable');
+  const page=await response.json();
+  if(page.origin_instance!==sticker.instance||!Array.isArray(page.items)||page.items.length>50)return;
+  const row=page.items.find(r=>r.key===sticker.key);
+  if(row)return row.origin_instance===sticker.instance&&row.name===origin.name&&row.revision===sticker.revision&&row.image_origin===sticker.digest&&
+    REF.test(row.file?.ref)?row.file.ref:null;
+  if(!Number.isSafeInteger(page.before)||page.before<=0||page.before===before)return;
+  before=page.before;
+ }
+}
+async function renewImage(origin,signal){
+ if(!ownsImage(origin))return;
+ signal=AbortSignal.any([signal,AbortSignal.timeout(WAIT)]);
+ const preview=async ref=>{
+  if(!ownsImage(origin)||!REF.test(ref))return;
+  const r=await fetch(origin.prefix+'/view/conversation/preview?name='+encodeURIComponent(origin.name)+'&ref='+ref,
+   {cache:'no-store',referrerPolicy:'no-referrer',signal});
+  const value=await r.json();
+  if(!r.ok||!value.ok)throw Error(value.error||'unavailable');
+  return value;
+ };
+ if(origin.sticker){
+  const ticket=await pendingImage(origin,signal);
+  if(!ticket)throw Error('sticker_closed');
+  const file=await preview(ticket);
+  const grant=await preview(file?.expand);
+  if(grant?.image_origin!==origin.sticker.digest||!REF.test(grant.ref)||
+     'orrery.mobile.pins.v1:'+grant.mail_instance_id?.replaceAll('-','')+':'+grant.mail_agent_id!==origin.owner.replaceAll('-',''))
+    throw Error('sticker_closed');
+  return {name:origin.name,ref:grant.ref};
+ }
+ const d=origin.delivery;
+ if(!d?.id||!d.ts||!d.role||!d.digest||!['step','files','markdown_images'].includes(d.group))return;
+ let cursor=null;
+ for(let i=0;i<MAX_KEPT/PAGE_EVENTS&&ownsImage(origin)&&!signal.aborted;i++){
+  const page=await request(cursor,'imageRenew',signal);
+  if(!page.ok)throw Error(page.error);
+  if(!ownsImage(origin)||signal.aborted)return;
+  const rows=page.events.filter(e=>e.id===d.id);
+  if(rows.length){
+   if(rows.length!==1)return;
+   const e=rows[0],items=d.group==='step'?[e.step?.image]:e[d.group];
+   const ref=items?.[d.index]?.ref;
+   if(!REF.test(ref))return;
+   const actual=imageDelivery(e,ref);
+   if(!actual||!Object.keys(actual).every(k=>actual[k]===d[k]))return;
+   if(!origin.document)return {name:origin.name,ref};
+   const doc=await preview(ref), {target,wiki,hash}=origin.document;
+   if(!REF.test(doc?.document)||doc.truncated||!target||await documentHash(doc.text)!==hash)return;
+   return {name:origin.name,document:doc.document,target,wiki};
+  }
+  if(!REF.test(page.older)||page.older===cursor)return;
+  cursor=page.older;
+ }
+}
+async function documentHash(text){
+ if(typeof text!=='string'||!crypto.subtle)return '';
+ return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))),
+   b=>b.toString(16).padStart(2,'0')).join('');
 }
 function stopPreviewMedia(host){
  for(const img of host.querySelectorAll('img'))clearImage(img);
@@ -1459,12 +1642,12 @@ function stopPreviewMedia(host){
  for(const pdf of host.querySelectorAll('.conversation-pdf-viewer'))pdf.close?.();
 }
 let docCommentSession=null,docCommentsPromise=null,pinJump=null;
-function openDocCommentSession({agent,path,source,storagePath=path,host,head,getScrollHost,getDocEl,getMarksHost,getPageMarksHost,getPageDocEl,onQuote,onJump,onChange,visible,meshVersion,isCurrent,onError,imageRegionTarget,pngBytesFn}){
+function openDocCommentSession({paste,agent,path,source,storagePath=path,host,head,getScrollHost,getDocEl,getMarksHost,getPageMarksHost,getPageDocEl,onQuote,onJump,onChange,visible,meshVersion,isCurrent,onError,imageRegionTarget,pngBytesFn}){
  return loadDocComments().then(api=>{
   if(!host?.isConnected)return null;
   if(!docCommentSession){
-   docCommentSession=api.createSession({
-    agent,source:source&&{label:source.label,path:source.path,ref:source.ref,expand:source.expand,note:source.note,format:source.format},incarnation:window.OrreryMobileTerminal?.currentIncarnation?.()||'',path,storagePath,
+   docCommentSession=api.createSession({paste,
+    agent,source:source&&{origin:source.origin,imageVersion:source.imageVersion,label:source.label,path:source.path,ref:source.ref,expand:source.expand,note:source.note,format:source.format},incarnation:window.OrreryMobileTerminal?.currentIncarnation?.()||'',path,storagePath,
     host,head,getScrollHost,getDocEl,getMarksHost,getPageMarksHost,getPageDocEl,
     terminal:window.OrreryMobileTerminal,onQuote,onJump,onChange,visible,meshVersion,
     onSend:(notes,meta)=>window.OrreryMobileTerminal?.sendDocNotes?.(notes,{agent,path,storageKey:meta?.storageKey,unchanged:meta?.unchanged,isCurrent,imageRegionTarget,pngBytes:pngBytesFn,onError:meta?.onError||onError}),
@@ -1525,17 +1708,18 @@ function refreshPins(reveal=false){
   if(owner!==list||key!==terminal.pinKey()||owner.querySelector('.pin-card'))return;
   const card=api.renderCard({key,list,terminal,refresh:()=>refreshPins(true),
    open:note=>{
+    if(note.imageVersion&&(!note.source||note.source.origin?.owner&&!ownsImage(note.source.origin)))return;
     const source=note.source||{label:note.path.split('/').pop(),path:note.path};
-    openPreview(source,{pin:note.id,pinPath:note.path,scene:note.htmlScene,heading:note.page?'page='+note.page:undefined});
+    openPreview(source,{pin:note.id,pinImage:note.imageVersion,pinPath:note.path,scene:note.htmlScene,heading:note.page?'page='+note.page:undefined});
    },
    thumbnail:async(button,note)=>{
     const source=note.source;
-    if(!source&&!note.ink?.shot)return;
+    if(!source&&!note.ink?.shot||source?.origin?.owner&&!ownsImage(source.origin))return;
     try{
      let value=note.ink?.shot?null:source.ref?await fetch(relayPrefix+'/view/conversation/preview?name='+encodeURIComponent(baseName)+'&ref='+encodeURIComponent(source.ref)+'&thumbnail=1',
       {credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer'}).then(r=>r.json()):
       source.path?await pathRequest({path:source.path}):null;
-     if(!source?.expand&&source?.ref&&value?.error==='preview_expired'&&button.isConnected)value=await pathRequest({path:note.path});
+     if(note.imageVersion&&value?.image_version!==note.imageVersion)return;
      if(!note.ink?.shot&&!pngSource(value))return;
      const img=make('img');img.alt='';
      if(note.ink){
@@ -1551,17 +1735,17 @@ function refreshPins(reveal=false){
      if(following)restore();
     }catch(_){}
    },
-   send:(batch,onError)=>{
+   send:(batch,onError,mode)=>{
     batch=JSON.parse(JSON.stringify(batch));
     const version=recordVersion,revision=batch.version;
     const isCurrent=()=>owner===list&&key===terminal.pinKey()&&recordConfirmed&&version===recordVersion&&
      api.readDraft(key).version===revision;
     const notes=batch.notes.map(n=>{
      const x=n.source||{},body=x.ref?{name:baseName,ref:x.ref}:x.note?
-      {name:baseName,document:x.note.reference,target:x.note.target,wiki:x.note.wiki!==false}:{name:baseName,path:x.path||n.path};
-     return {...n,region:{prefix:relayPrefix,body,documentPath:!x.expand&&n.path.startsWith('/')?n.path:null}};
+      {name:baseName,document:x.note.reference,target:x.note.target,wiki:x.note.wiki!==false}:x.path?{name:baseName,path:x.path}:null;
+     return {...n,region:{prefix:relayPrefix,body}};
     });
-    return terminal.sendDocNotes(notes,{agent:name,storageKey:key,pins:batch,isCurrent,pngBytes,onError});
+    return terminal.sendDocNotes(notes,{agent:name,storageKey:key,pins:batch,isCurrent,pngBytes,onError,mode});
    }});
   if(card)window.OrreryStickers?.avoidDraft?.(card);
   update();
@@ -1817,10 +2001,10 @@ function showDocumentImages(doc,reference,signal){
      content.width=value.width;content.height=value.height;paintImage(content,value);
      enableDocumentZoom(content,signal);
     }else content=nativeDocumentMedia(value,embed.alt,embed.page,{signal});
-    if(!content)throw Error('preview_unavailable');
+    if(!content)throw Error(pixelLimit(value)?'preview_pixel_limit':'preview_unavailable');
     documentView.sizeMedia(content,embed);
     node.replaceChildren(content);node.style.minHeight='';
-   }).catch(()=>{if(!signal.aborted)node.textContent=embed.alt+' · Preview unavailable';})
+   }).catch(error=>{if(!signal.aborted)node.textContent=error.message==='preview_pixel_limit'?previewMessages.preview_pixel_limit:embed.alt+' · Preview unavailable';})
      .finally(()=>{active--;pump();});
   }
  }
@@ -2176,7 +2360,7 @@ async function openPreview(x,options={},renewed=null){
     const found=renewed??await card(c.signal);
     v=found.data;
     if(v?.ok&&!c.signal.aborted&&panel===box)x.ref=found.ref;
-    if(!x.expand&&options.pinPath&&v?.error==='preview_expired'){
+    if(!x.expand&&!options.pinImage&&options.pinPath&&v?.error==='preview_expired'){
      expiredRef=x.ref;
      x={label:x.label,path:options.pinPath};v=null;
     }
@@ -2217,6 +2401,7 @@ async function openPreview(x,options={},renewed=null){
  if(offline)v=recent.data;
  else if(!saved&&(v?.ok===true||recent?.key===key))forgetPreview();
  if(!saved&&!offline&&v?.ok===true)recent={key,data:v};
+ if(options.pinImage&&v?.ok&&v.image_version!==options.pinImage)v={ok:false,error:'preview_changed'};
  const cache=saved?null:recent;
  if(renewed&&cache)cache.bytes=renewed.bytes;
  const label=(x.note||x.path)&&v?.label?v.label:x.label;
@@ -2290,7 +2475,11 @@ async function openPreview(x,options={},renewed=null){
    const follow=(link,source,layout)=>{
     const previous={ref:x,data:{...v,text:source,document_path:source===v.text?v.document_path:undefined},...layout};
     const next={trail:[...trail,previous].slice(-32),heading:link.heading,wiki:link.wiki,focus};
-    if(link.target)openPreview({label:link.label,note:{reference:v.document,target:link.target,wiki:link.wiki}},next);
+    if(link.target){
+     const child={label:link.label,note:{reference:v.document,target:link.target,wiki:link.wiki}};
+     if(!v.truncated&&source===v.text)child.parentImage={delivery:deliveryFor(x.ref),text:source};
+     openPreview(child,next);
+    }
     else openPreview(x,{...next,saved:{data:previous.data,...layout}});
    };
    read=markdownPreview(text,head,close,view,{source:x,reference:v.document,follow,saved,heading,wiki,documentPath:v.document_path,status:state,updated:data=>{v=data;if(cache)cache.data=data;}});
@@ -2307,14 +2496,22 @@ async function openPreview(x,options={},renewed=null){
    const heldAgent=name,heldRoot=root,heldVersion=recordVersion;
    // Keep internal ref tokens out of outgoing File: headers; isolate drafts by storagePath.
    const imgPath=v.document_path||x.path||v.label||x.label||label;
-   const imgStorage=v.document_path||x.path||(x.ref?'ref:'+x.ref:label);
+   const origin=x.origin||{...imageOwner(),delivery:x.parentImage?.delivery||deliveryFor(x.ref),sticker:x.sticker,
+    width:v.orig_width||v.width,height:v.orig_height||v.height};
+   if(x.parentImage&&origin.delivery){
+    const hash=await documentHash(x.parentImage.text);
+    if(panel!==box||c.signal.aborted)return;
+    if(hash)origin.document={hash,target:x.note.target,wiki:x.note.wiki!==false};
+    else delete origin.delivery;
+   }
+   const imgStorage=options.paste?.id||v.document_path||x.path||(x.ref?'ref:'+x.ref:label);
    const origW=v.orig_width||v.width,origH=v.orig_height||v.height;
-   const currentImg=()=>root===heldRoot&&recordConfirmed&&recordVersion===heldVersion&&name===heldAgent;
+   const currentImg=()=>root===heldRoot&&(options.paste?options.paste.current():recordConfirmed)&&recordVersion===heldVersion&&name===heldAgent;
    const imgSha=typeof v.image_version==='string'&&/^[0-9a-f]{64}$/.test(v.image_version)?v.image_version:'';
    const regionBody=x.ref&&REF.test(x.ref)?{name:baseName,ref:x.ref}:
     x.note?.reference&&x.note?.target?{name:baseName,document:x.note.reference,target:x.note.target,wiki:x.note.wiki!==false}:
     x.path?{name:baseName,path:x.path}:null;
-   const imageRegionTarget=regionBody?{prefix:relayPrefix,body:regionBody,documentPath:x.expand?null:v.document_path}:null;
+   const imageRegionTarget=regionBody?{prefix:relayPrefix,body:regionBody}:null;
    let imgFraming=false,regionBound=false;
    const marksLayer=make('div','doc-comment-marks'),regionLayer=make('div','doc-region-layer');
    stageWrap.append(marksLayer,regionLayer);
@@ -2329,17 +2526,17 @@ async function openPreview(x,options={},renewed=null){
     state.textContent=imgFraming?'Drag one finger across the image to frame a region.':'';
    };
    const ensureSession=()=>openDocCommentSession({
-    agent:heldAgent,source:x,path:imgPath,storagePath:imgStorage,host:panel,head,
+    paste:options.paste,agent:heldAgent,source:{...x,origin,imageVersion:imgSha},path:imgPath,storagePath:imgStorage,host:panel,head,
     getScrollHost:()=>view,getDocEl:()=>stageWrap,getMarksHost:()=>marksLayer,
     isCurrent:currentImg,imageRegionTarget,pngBytesFn:pngBytes,onError:reason=>{state.textContent=reason;},
    }).then(s=>{
     if(!s||!panel||panel!==box)return null;
     if(!regionBound&&window.OrreryMobileDocComments){
      regionBound=true;
-     if(imgSha&&regionBody){
+     if(imgSha&&(options.paste||regionBody)){
       let scale=1;
       s.inkPage(stageWrap,1,760*origH/origW);
-      s.enableInk({share:!relayPrefix&&!source().prefix&&!regionBody.document&&regionBody,
+      s.enableInk({share:!options.paste&&!relayPrefix&&!source().prefix&&!regionBody.document&&regionBody,
        version:imgSha,current:currentImg,active:imgFraming,zoom(ratio){
        scale=Math.min(5,Math.max(1,scale*ratio));
        stageWrap.style.maxWidth='none';stageWrap.style.width=scale*100+'%';img.style.width='100%';
@@ -2477,7 +2674,7 @@ async function openPreview(x,options={},renewed=null){
   if(x.markdown)for(const item of thumbnails.values())if(item.x.markdown&&item.x.ref===x.ref){
    item.controller?.abort();thumbnailFailed(item);
   }
-  state.textContent=previewMessages[v?.error]||messages[v?.error]||'Preview unavailable right now.';return;
+  state.textContent=previewMessages[pixelLimit(v)?'preview_pixel_limit':v?.error]||messages[v?.error]||'Preview unavailable right now.';return;
  }
  if(typeof v.notice==='string'&&v.notice)box.append(make('small','conversation-preview-notice',v.notice));
 }
@@ -2598,6 +2795,7 @@ function paintQueueAction(p,row,anchor){
     p.queueHint=button.hidden;
     const label=row.querySelector('.conversation-time');
     const text=p.queueHint?'Queued · check in Terminal':'Queued';
+    if(label)label.title=p.queueHint?"Can't verify which message will be sent.":'';
     if(label&&label.textContent!==text)label.textContent=text;
    }
   }
@@ -3265,5 +3463,9 @@ function stickerPreview(x,data){
  void openPreview(x,{saved:{data}});
  return true;
 }
-window.OrreryMobileConversation={stickerPreview,find:()=>finder?.show(),reading:()=>Boolean(record),follow:asked=>finder?.follow(asked),findBox:()=>finder?.box,refreshPins,syncPinOwner,pngSource,pngBytes,nativeDocumentMedia,zoomImage:enableDocumentZoom,previewError:code=>previewMessages[code]||messages[code]||'Preview unavailable right now.',enabled,mount,element,unmount,addPending,beginPending,finishPending,voiceRecord,voiceReply,voiceTyped,voiceHistoryAt:()=>lastRecordPoll,setVoicePlayback,restore,showLatest,dismissPreview,closePreview,refreshActivity:activity,refreshProfiles,dismissReferenceSelection,refresh:()=>{if(timer)void poll();}};
+function pastedPreview(paste,data){
+ if(!root?.isConnected||record||!paste.current())return;
+ return openPreview({label:'Pasted image'},{saved:{data},paste});
+}
+window.OrreryMobileConversation={pastedPreview,pixelLimit,renewImage,pendingImage,ownsImage,stickerPreview,find:()=>finder?.show(),reading:()=>Boolean(record),follow:asked=>finder?.follow(asked),findBox:()=>finder?.box,refreshPins,syncPinOwner,pngSource,pngBytes,nativeDocumentMedia,zoomImage:enableDocumentZoom,previewError:code=>previewMessages[code]||messages[code]||'Preview unavailable right now.',enabled,mount,element,unmount,addPending,beginPending,finishPending,voiceRecord,voiceReply,voiceTyped,voiceHistoryAt:()=>lastRecordPoll,setVoicePlayback,restore,showLatest,dismissPreview,closePreview,refreshActivity:activity,refreshProfiles,dismissReferenceSelection,refresh:()=>{if(timer)void poll();}};
 })();

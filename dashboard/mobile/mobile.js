@@ -17,7 +17,7 @@ if(location.pathname==='/reader-pane'){
 }
 window.AGENTSTACK_DSH_ENABLED=true;
 const $=s=>document.querySelector(s),node=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;};
-const graphToolFocus=()=>($('.goo-trigger')||$('#graph-search-toggle')).focus({preventScroll:true});
+const graphToolFocus=()=>($('#home-more').offsetWidth?$('#home-more'):$('.goo-trigger')||$('#graph-search-toggle')).focus({preventScroll:true});
 function icon(name){
  const namespace='http://www.w3.org/2000/svg';
  const svg=document.createElementNS(namespace,'svg'),use=document.createElementNS(namespace,'use');
@@ -52,7 +52,8 @@ window.OrreryComputers={state:computerState,bind(){
  const button=node('button','icon-button');button.id='switch-computer';button.type='button';
  button.innerHTML='<svg class="mobile-icon" aria-hidden="true"><use href="#icon-launch-computer"/></svg>';
  button.onclick=()=>{
-  const r=button.getBoundingClientRect();
+  const anchor=document.querySelector('[data-home=computer]');
+  const r=(anchor?.offsetWidth?anchor:button).getBoundingClientRect();
   window.prompt('orrery:computers',JSON.stringify({right:(innerWidth-r.x-r.width/2)/innerWidth,
    top:r.bottom/innerHeight,theme:document.documentElement.dataset.colorTheme}));
  };
@@ -126,9 +127,9 @@ function noteUiVersion(version){
  if(!readUiGuard()&&isSafeAutoReload()&&writeUiGuard(version)){window.location.reload();return;}
  showUpdateBar(version);
 }
-const mailRef=a=>a&&typeof a.mail_instance_id==='string'&&/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.test(a.mail_instance_id)&&Number.isSafeInteger(a.mail_agent_id)&&a.mail_agent_id>0?{mail_instance_id:a.mail_instance_id,mail_agent_id:a.mail_agent_id}:null;
+const mailRef=a=>a&&typeof a.mail_instance_id==='string'&&/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.test(a.mail_instance_id)&&Number.isSafeInteger(a.mail_agent_id)&&a.mail_agent_id>0?{mail_instance_id:a.mail_instance_id.replaceAll('-',''),mail_agent_id:a.mail_agent_id}:null;
 function markRef(element,value){
- if(typeof value?.name==='string')element.dataset.agentName=value.name;
+ if(typeof value?.name==='string')OrreryPeople.identify(element,value.name);
  if(value?.node_kind==='external_mcp'){
   element.dataset.nodeKind=value.node_kind;
   if(typeof value.mail_instance_id==='string')element.dataset.mailInstanceId=value.mail_instance_id;
@@ -312,6 +313,7 @@ function syncModelHosts(){
 }
 network=new window.OrreryMobileNetwork(null,(a,b)=>openPair(a,b),openGraphAgent,()=>{
  if(snapshot)renderGraphCounts(snapshot,lastRosterObserved,lastRosterFresh);
+ window.OrreryMobileWorkspace?.refresh();
  syncModelHosts();
  window.OrreryStickers?.peers(remoteMailMachines().map(m=>({name:remoteMailKey(m),stats:m.stickers,online:remoteMailConnected(m)&&!m.connection?.directory_stale})));
  if(readingView==='activity'||tabletLayout){renderActivity();remoteMailLoad('latest');}
@@ -322,9 +324,44 @@ network=new window.OrreryMobileNetwork(null,(a,b)=>openPair(a,b),openGraphAgent,
  for(const box of document.querySelectorAll('.reader-permissions[data-agent]'))paintPermissions(box);
  for(const box of document.querySelectorAll('.reader-summary[data-agent]'))paintRuntime(box);
 });
+const treesView=window.OrreryWorktrees?.mount({
+ host:$('#graph-panel'),toolbar:$('#graph-panel .graph-toolbar'),phone:true,
+ portrait:(a,historical)=>{
+  if(!historical)return face(a,2,localPortraitURL);
+  // Retired names have no roster permission. Use only bundled scientist portraits.
+  const key=window.OrreryNetworkNode.scientistOf(a.name);
+  return key?face(a,2,()=>'/portraits/'+key+'.png'):node('span','face');
+ },
+ jump:(name,control,machine)=>{
+  if(machine){
+   // Worktrees uses the peer ID. The Reader routes by the public slug.
+   const rows=(network.peerSnap?.agents||[]).filter(a=>a.isLocal===false&&
+    a.name===name&&(a.peer_id||a.machine_slug)===machine);
+   const a=rows[0];
+   if(rows.length!==1||a.shareable===false||a.synthetic||!a.running||!a.presence_observed||
+      a.directory_stale||a.stale||!a.machine_slug)return false;
+   const qualified=name+'@'+a.machine_slug,peer=findRemotePeerAgent(qualified);
+   const c=peer?.machine.connection;
+   if(peer?.machineSlug!==a.machine_slug||peer.baseName!==name||
+      peer.agent.machine_id!==a.machine_id||peer.agent.agent_id!==a.agent_id||
+      peer.agent.created!==a.created||(c?.state||peer.machine.state)!=='connected'||c?.directory_stale)return false;
+   name=qualified;
+  }
+  openGraphAgent(name,control);
+ },
+ visible:()=>!network.covered&&!document.body.matches('.tablet-layout.tablet-folded'),
+ change:on=>{
+  setGraphSearch(false);
+  syncHome();
+  if(network.worktrees)network.pause();else if(network.snapshot)network.update(network.snapshot);
+ }
+});
+window.addEventListener('toggle',e=>{
+ if(e.target.matches?.('#terminal-sheet,.sticker-deck'))treesView?.sync();
+},true);
 window.OrreryMobileGraph={
  agents:()=>[...(snapshot?.agents||[]),...(network?.agents||[]).filter(a=>a.isRemote)],
- show(){graphFullscreen?.exit();setGraphSearch(false);if(!$('#settings').hidden)settings(false);showView('graph',false);},
+ show(){treesView?.orbit();graphFullscreen?.exit();setGraphSearch(false);if(!$('#settings').hidden)settings(false);showView('graph',false);},
  pickWith(callback){network.pickNode=callback;},
  resize(){if(network.svg.clientHeight&&network.svg.clientWidth){if(network.userView)network.applyView();else network.fit();}},
 };
@@ -346,6 +383,8 @@ function openGraphAgent(name,returnFocus,mailNode){
   nodeReader?.choose(name,mailNode.choices,returnFocus,row=>openGraphAgent(name,returnFocus,row));
   return;
  }
+ const identity=mailRef(mailNode)||window.OrreryMobileIdentity?.forName(name);
+ if(terminal?.keepGraphReader?.(name,identity))return;
  if(mailNode?.node_kind==='external_mcp'){
   status.hidden=true;
   if($('#terminal-sheet')?.open)terminal?.close();
@@ -359,7 +398,7 @@ function openGraphAgent(name,returnFocus,mailNode){
  }
  status.hidden=terminal?.available()===true;
  if(!status.hidden){status.textContent='Reader is unavailable. Check Phone access on the desktop.';return;}
- terminal.open(name,mailRef(mailNode)||window.OrreryMobileIdentity?.forName(name),null,closedName=>{
+ terminal.open(name,identity,null,closedName=>{
   network.focus(closedName);
   if(network.svg.contains(document.activeElement))document.activeElement.blur();
   returnFocus?.focus({preventScroll:true});
@@ -372,18 +411,16 @@ window.OrreryMobileNodeMail={open:openGraphAgent,forIdentity(instance,id){
 let graphFullscreen=null;
 const timeFormat=new Intl.DateTimeFormat('en-GB',{hour:'2-digit',minute:'2-digit'});
 const time=ts=>typeof ts==='number'?timeFormat.format(new Date(ts*1000)):'Unknown';
-function face(a,initialLength=2){
+function face(a,initialLength=2,url=window.AGENTSTACK_DEMO.portraitURL){
  const label=a.displayName||a.baseName||a.name;
  const targetName=a.qualified_name||a.name;
- const wrap=node('span','face'),img=node('img');img.loading='lazy';img.decoding='async';img.src=window.AGENTSTACK_DEMO.portraitURL(targetName);img.alt='';
- attachPortraitFallback(img,targetName,()=>{img.remove();wrap.prepend(node('span','initials',label.slice(0,initialLength)));});wrap.appendChild(img);
- const badge=providerMark(a);if(badge)wrap.appendChild(badge);
+ const wrap=node('span','face'),img=node('img');img.loading='lazy';img.decoding='async';img.src=url(targetName);img.alt='';
+ const missing=()=>{img.remove();wrap.prepend(node('span','initials',label.slice(0,initialLength)));};
+ if((img.getAttribute('src')||img.src||'').startsWith('/portraits/'))img.onerror=missing;
+ else attachPortraitFallback(img,targetName,missing);
+ wrap.appendChild(img);
+ const badge=window.OrreryNetworkNode.providerMark(a);if(badge)wrap.appendChild(badge);
  return wrap;
-}
-function providerMark(a,size=18){
- const provider=window.OrreryNetworkNode.providerKeyFor(a);if(!provider)return null;
- const badge=window.OrreryNetworkNode.providerBadge(provider,0,0,size);if(!badge)return null;
- const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('class','badge node');svg.setAttribute('viewBox','-10 -10 20 20');svg.setAttribute('aria-hidden','true');svg.append(badge);return svg;
 }
 function readerProfile(name,recordedModel=''){
  const entry=findAgentEntry(name);if(!entry)return null;
@@ -542,13 +579,31 @@ window.OrreryMobileProfile={forName:readerProfile,offHelp,paintPermissions,paint
  harness:value=>HARNESS_LABELS[value]||'',browser:value=>BROWSER_LABELS[value]||'',
  agent:name=>findAgentEntry(name)?.agent||null,
  target:name=>findAgentEntry(name),
- mailOnly,showAgentActivity,
+ mailOnly,showAgentActivity,graphToolFocus,
+ closeReaderSources(){
+  if($('#message-sheet').open)clearDetail();
+  if($('#pair-sheet').open)clearPair();
+  for(const id of ['period-sheet','usage-sheet','model-sheet']){
+   const dialog=$('#'+id);
+   if(dialog?.open)dialog.close();
+  }
+  closeGraphMenus();
+  if(inline)endInline();
+  closeHome(false);
+  if(!$('#settings').hidden)settings(false);
+  if(!$('#graph-search').hidden)setGraphSearch(false);
+ },
  localMachine:()=>localPeerMachine(),
  machines:()=>remoteMailMachines().map(m=>({prefix:'/view/peer-relay/'+encodeURIComponent(m.slug||m.peer_id),machine:m.name||remoteMailKey(m),offline:String(m.connection?.state||'').toLowerCase()==='offline'})),
  snapshotRefreshing:()=>snapshot?.refreshing===true,
  rosterObservation:()=>snapshot?.sources?.agents,
  refreshPermissions:refreshNow,face(name,model){const e=face(readerProfile(name,model)||findAgentEntry(name)?.agent||{name},1);e.setAttribute('aria-hidden','true');return e;}};
-function person(name){const a=findAgentEntry(name)?.agent||rosterLookup().localByName.get(name)||{name,provider:'',model:'',locality:null};const e=node('div','person');e.append(face(a),node('span','name',name));return e;}
+function person(name,party){
+ const agent=party&&findAgentEntry(party)?.agent;
+ const e=node('div','person');
+ e.append(face(agent||{name}),node('span','name',name));
+ return e;
+}
 let deferredSnapshot,deferredActivity;
 // Keep the graph at its home size. Only the grip and the existing sidebar
 // translate; neither list contents nor the network depend on drag progress.
@@ -682,6 +737,11 @@ function syncView(){
   if(controls.contains(focus)&&!activity.hidden)focus.focus({preventScroll:true});
  }
  graphPanel.hidden=!showGraph;
+ const pausedForTrees=network.worktrees;
+ syncHome();
+ if(network.worktrees)network.pause();
+ else if(pausedForTrees&&network.snapshot)network.update(network.snapshot);
+ treesView?.sync();
  $('[data-view="activity"]').hidden=split||readingView==='activity';
  $('[data-view="graph"]').hidden=split||readingView==='graph';
  if(!showGraph){
@@ -698,13 +758,26 @@ function syncView(){
 }
 function showView(view,animate=true){
  clearDetail();clearPair();
+ if(view==='activity'&&document.body.classList.contains('tablet-layout')){
+  if(document.body.classList.contains('tablet-folded'))fold.click();
+  treesView?.orbit();
+ }
  const move=animate&&activitySlide.enabled()&&(view!==readingView||$('#mobile-main').classList.contains('view-sliding'));
  if(move)activitySlide.start();
  readingView=view;syncView();
  activitySlide.finish(move);
  if(view==='activity'){renderActivity();remoteMailLoad('latest');}
 }
+let searchOrigin='';
+function dismissSearch(){
+ const tab=searchOrigin;
+ setGraphSearch(false);
+ if(tab==='activity')showView('activity',false);
+ if(tab==='trees')treesView.switchTo(true);
+ graphToolFocus();
+}
 function setGraphSearch(open){
+ if(!open)searchOrigin='';
  const search=$('#graph-search'),toggle=$('#graph-search-toggle');
  search.hidden=!open;toggle.setAttribute('aria-expanded',String(open));
  if(open)$('#agent-search').focus({preventScroll:true});
@@ -821,7 +894,8 @@ function activityRow(e,merged,repeat,messages){
  }else{
   article.appendChild(stamp);
   const row=node('div','status-line'+(e.to==='ask'||e.to==='question'?' review':''));
-  const displayName=e._agentName||shortAgentName(e.name);
+  const masked=OrreryPeople.masked();
+  const displayName=masked?'Agent':e._agentName||shortAgentName(e.name);
   const targetName=e._targetName||e.name;
   markRef(row,targetName===e.name?e:{...e,name:targetName});
   const status=messages[e.to]||'Status changed',who=findAgentEntry(targetName)?.agent||rosterLookup().localByName.get(targetName)||{name:displayName,qualified_name:targetName};
@@ -829,19 +903,19 @@ function activityRow(e,merged,repeat,messages){
   state.append(icon(stateIcons[e.to]||'info'),node('span','sr-only',status));
   const nameEl=node('span','name',displayName);
   if(e._machineColor)nameEl.style.setProperty('color',String(e._machineColor));
-  if(e._machineName){
+  if(!masked&&e._machineName){
    row.title=displayName+' · '+e._machineName+' · '+status;
    nameEl.title=displayName+' · '+e._machineName;
    nameEl.setAttribute('aria-label',displayName+' ('+e._machineName+')');
   }
-  row.append(face(who),nameEl,state);article.appendChild(row);
+  row.append(face(masked?{name:displayName}:who),nameEl,state);article.appendChild(row);
  }
  return article;
 }
 let activityRows=new Map();
-function renderActivity(){
- if(activitySlide.dragging()){deferredActivity=true;return;}
- if(!snapshot||(!tabletLayout&&readingView!=='activity'&&!$('#mobile-main').classList.contains('view-sliding')))return;
+function renderActivity(privacyChange=false){
+ if(!privacyChange&&activitySlide.dragging()){deferredActivity=true;return;}
+ if(!snapshot||(!privacyChange&&!tabletLayout&&readingView!=='activity'&&!$('#mobile-main').classList.contains('view-sliding')))return;
  const merged=remoteMail.active;
  const mail=merged?remoteMail.events:(mailPage?.events||snapshot.timeline.mail);
  const ownMachine=merged?localPeerMachine():null;
@@ -852,7 +926,7 @@ function renderActivity(){
  const container=$('#events');
  const messages={work:'Started working',wait:'Now waiting',ask:'Awaiting review',question:'Needs an answer',finished:'Finished',gone:'Stopped',retired:'Retired',idle:'Idle'};
  const down=merged?remoteMail.sources.filter(s=>s.machine&&remoteMail.errors[s.key]).map(s=>String(s.machine.name||s.machine.slug||s.key)):[];
- const mergedNote=merged?[down.length?'Other machine unavailable: '+down.join(', '):'',remoteMail.errors.local?'This machine’s Mail unavailable':''].filter(Boolean).join(' · '):'';
+ const mergedNote=merged?[down.length?'Other machine unavailable: '+(OrreryPeople.masked()?'Computer':down.join(', ')):'',remoteMail.errors.local?'This machine’s Mail unavailable':''].filter(Boolean).join(' · '):'';
  // Rows keep their element while their event and the agents it names stay
  // the same, so an unchanged poll touches no list DOM and a new Mail event
  // only builds one row.
@@ -863,7 +937,7 @@ function renderActivity(){
  for(const a of snapshot.agents)visuals.set(a.name,
   [a.displayName||'',a.provider||'',a.model||'',a.isRemote?1:0,a.machineSlug||'',a.machineName||'',a.machineColor||'',a.qualified_name||''].join('\u0000'));
  const visual=name=>visuals.get(name)||'';
- const base=JSON.stringify([merged,snapshot.window,mailPage?.window||'',kind,agentFilter,mergedNote]);
+ const base=JSON.stringify([OrreryPeople.masked(),merged,snapshot.window,mailPage?.window||'',kind,agentFilter,mergedNote]);
  // The roster can drop a past agent while its Mail filter is still active.
  const exactMail=agentFilter&&mailParty(agentFilter);
  const rows=[];let previousMailMinute=null;const seenKeys=new Set(),duplicateCounts=new Map();
@@ -883,7 +957,7 @@ function renderActivity(){
    previousMailMinute=minute;
   }else previousMailMinute=null;
   const sig=base+'|'+(e.type==='mail'
-   ?[e.key,e.sort,e.source,e.target,e.kind,e._from||'',e._to||'',e._fromMachine||'',e._toMachine||'',e._fromColor||'',e._toColor||'',visual(e._from||e.source),visual(e._to||e.target)].join('\u0000')
+   ?[e.key,e.sort,e.source,e.target,e.kind,e._from||'',e._to||'',e._fromMachine||'',e._toMachine||'',e._fromColor||'',e._toColor||'',visual(e._parties?.[0]||e.source),visual(e._parties?.[1]||e.target)].join('\u0000')
    :[e.sort,e._source||'',e._targetName||e.name||'',e.to||'',e._machineName||'',e._machineColor||'',visual(e._targetName||e.name)].join('\u0000'))+'|'+(repeat?1:0);
   let key=e.type==='mail'?'m:'+e.key:'s:'+[e._source||'local',e.name,e.observed_at,e.to].join(':');
   if(seenKeys.has(key)){const baseKey=key;let n=duplicateCounts.get(baseKey)||2;while(seenKeys.has(baseKey+'#'+n))n++;duplicateCounts.set(baseKey,n+1);key=baseKey+'#'+n;}
@@ -928,7 +1002,7 @@ function renderActivity(){
  const cacheNote=$('#mail-cache-note');
  cacheNote.hidden=!cache;
  cacheNote.textContent=cache?'Mac 24h cache: '+cache.status+' · '+cache.messages+' messages. Cache coverage does not limit older message viewing.':'';
- $('#agent-filter').hidden=!agentFilter;$('#agent-filter').textContent=agentFilter+' ×';
+ $('#agent-filter').hidden=!agentFilter;$('#agent-filter').textContent=(OrreryPeople.masked()?'Agent':agentFilter)+' ×';
 }
 function showNotices(notices,data,label){
  lastNotices=notices;
@@ -948,6 +1022,8 @@ function showNotices(notices,data,label){
   notice.classList.toggle('has-warning',Boolean(notices.length));
  }
  const healthLabel=$('#health-label'),warning=notices.length?label:'';
+ homeAction('info').title=notices.join(' ');
+ extras.classList.toggle('has-warning',!!notices.length);
  if(healthLabel.textContent!==warning)healthLabel.textContent=warning;
  for(const id of ['health','activity-health']){
   const health=$('#'+id);
@@ -990,7 +1066,7 @@ new ResizeObserver(()=>{
 
 function paintGroupMeters(group,remainingByName){
  for(const button of group.menu.querySelectorAll('.graph-status-agent')){
-  const remaining=remainingByName.get(button.dataset.name);
+  const remaining=remainingByName.get(OrreryPeople.target(button));
   let meter=button.querySelector('.agent-context-meter');
   if(remaining===null||remaining===undefined){
    if(meter){meter.remove();button.removeAttribute('aria-description');}
@@ -1054,7 +1130,7 @@ function renderGraphCounts(data,observed,fresh){
    counts.multiMachine,
    groupedItems.map(({mg,agents})=>[
     mg.machineId,mg.machineName,mg.glyph,mg.emoji||'',mg.color,mg.tone_token,mg.isLocal?1:0,
-    agents.map(a=>[a.name,a.displayName||'',a.provider,a.model,a.locality,a.act_state,a.access_mode]),
+    agents.map(a=>[OrreryPeople.describe(a),a.name,a.displayName||'',a.provider,a.model,a.locality,a.act_state,a.access_mode]),
    ]),
   ]);
   // Context remaining moves on almost every poll. Building the rows again for
@@ -1067,13 +1143,12 @@ function renderGraphCounts(data,observed,fresh){
    continue;
   }
   group.signature=signature;group.meterKey=meterKey;
-  const focus=group.menu.contains(document.activeElement)?document.activeElement.dataset.name:'';
+  const focus=group.menu.contains(document.activeElement)?OrreryPeople.target(document.activeElement):'';
   group.menu.replaceChildren();
   const buildRow=a=>{
-   const displayLabel=a.displayName||a.name;
-   const button=node('button','graph-status-agent');button.type='button';button.dataset.name=a.name;
-   const portrait=face(a);portrait.setAttribute('aria-hidden','true');
-   button.append(portrait,node('span','graph-status-name',displayLabel));
+   const displayLabel=OrreryPeople.describe(a).label;
+   const button=node('button','graph-status-agent');button.type='button';OrreryPeople.identify(button,a.name,'name');
+   OrreryPeople.draw(button,a);
    if(a.running===true&&a.access_mode==='full')button.querySelector('.graph-status-name').append(accessMark());
    const meter=contextMeter(a);
    if(meter){
@@ -1093,7 +1168,8 @@ function renderGraphCounts(data,observed,fresh){
   if(counts.multiMachine){
    for(const {mg,agents} of groupedItems){
     const header=node('div','graph-status-machine');
-    if(core?.machineBadgeNode){
+    if(OrreryPeople.masked())header.append(node('span','machine-badge','•••'));
+    else if(core?.machineBadgeNode){
      header.append(core.machineBadgeNode(mg,mg.isLocal));
     }else{
      const badge=node('span','machine-badge',(mg.emoji?mg.emoji+' ':'')+mg.machineName);
@@ -1109,7 +1185,7 @@ function renderGraphCounts(data,observed,fresh){
    for(const {agents} of groupedItems)for(const a of agents)group.menu.append(buildRow(a));
   }
   if(!groupedItems.length)group.menu.append(node('p','',observed?'No '+label.toLowerCase()+' agents':'Agent observations unavailable'));
-  if(focus)(Array.from(group.menu.querySelectorAll('.graph-status-agent')).find(item=>item.dataset.name===focus)||group.trigger).focus({preventScroll:true});
+  if(focus)(Array.from(group.menu.querySelectorAll('.graph-status-agent')).find(item=>OrreryPeople.target(item)===focus)||group.trigger).focus({preventScroll:true});
  }
  const label=observed?(fresh?'':'Last known: ')+labels.join(', '):'Agent counts unavailable';
  const status=$('#graph-count-label');
@@ -1146,23 +1222,35 @@ function render(data){
  if(rosterObserved&&data.graph.unrepresented_edges)notices.push('Some Mail endpoints are outside the current roster.');
  if(data.period?.activity_unknown){const n=data.period.activity_unknown;notices.push(n+(n===1?' agent has an unknown activity time':' agents have unknown activity times')+(data.period.seconds===null?'.':n===1?' and is excluded from this period.':' and are excluded from this period.'));}
  showNotices(notices,data);
+ renderAttention(data,rosterObserved,rosterFresh);
+ network.update(data);renderActivity();
+ if(readingView==='activity'||tabletLayout)remoteMailLoad('latest');
+ window.OrreryMobileWorkspace?.refresh();
+ window.OrreryMobileConversation?.refreshProfiles?.();
+ window.OrreryMobileConversation?.refreshActivity?.();
+ for(const box of document.querySelectorAll('.reader-permissions[data-agent]'))paintPermissions(box);
+ for(const box of document.querySelectorAll('.reader-summary[data-agent]'))paintRuntime(box);
+ $('#snapshot-note').textContent='Snapshot observed '+time(data.observed_at)+'. Graph arcs show agent context remaining.';
+}
+function renderAttention(data,rosterObserved,rosterFresh){
  const attention=$('#attention');
  const needs=data.agents.filter(a=>needsReview(a)||a.state==='unknown');
+ renderHomeNotice(needs);
  const attentionCount=$('#attention-count');
  attentionCount.querySelector('b').textContent=rosterObserved?String(needs.length):'–';
  attentionCount.title=rosterObserved?'Needs attention: '+(rosterFresh?'':'last known ')+needs.length:'Attention count unavailable';
  attentionCount.querySelector('.sr-only').textContent=attentionCount.title;
- const attentionKey=JSON.stringify([needs.length,...needs.slice(0,3).map(a=>[a.name,a.act_state,a.state,a.last_active,a.provider,a.model,a.locality,a.mail_instance_id,a.mail_agent_id,a.node_kind])]);
- if(attention.dataset.renderKey!==attentionKey){
- attention.dataset.renderKey=attentionKey;attention.replaceChildren();
+ const attentionKey=JSON.stringify([OrreryPeople.masked(),needs.length,...needs.slice(0,3).map(a=>[a.name,OrreryPeople.describe(a).label,a.act_state,a.state,a.last_active,a.provider,a.model,a.locality,a.mail_instance_id,a.mail_agent_id,a.node_kind])]);
+ if(attention._renderKey!==attentionKey){
+ attention._renderKey=attentionKey;attention.replaceChildren();
  for(const a of needs.slice(0,3)){
   const review=needsReview(a);
   const row=node('button','attention-row '+(review?'review':'unknown'));row.type='button';
   markRef(row,a);
   const reason=review?attentionReasons[a.act_state]:a.last_active?'Unknown · last active '+time(a.last_active):'Observation unavailable';
-  row.title=reason;row.setAttribute('aria-label',a.name+' · '+reason);
+  row.title=reason;row.setAttribute('aria-label',OrreryPeople.describe(a).label+' · '+reason);
   const status=node('span','attention-status');status.append(icon(review?'review':'unknown'));
-  row.append(face(a),node('span','name',a.name),status);
+  OrreryPeople.draw(row,a,'',reason);row.append(status);
   row.onclick=()=>{
    showAgentActivity(a.name,mailOnly(a)?'mail':'all');
   };
@@ -1174,14 +1262,6 @@ function render(data){
   attention.append(more);
  }
  }
- network.update(data);renderActivity();
- if(readingView==='activity'||tabletLayout)remoteMailLoad('latest');
- window.OrreryMobileWorkspace?.refresh();
- window.OrreryMobileConversation?.refreshProfiles?.();
- window.OrreryMobileConversation?.refreshActivity?.();
- for(const box of document.querySelectorAll('.reader-permissions[data-agent]'))paintPermissions(box);
- for(const box of document.querySelectorAll('.reader-summary[data-agent]'))paintRuntime(box);
- $('#snapshot-note').textContent='Snapshot observed '+time(data.observed_at)+'. Graph arcs show agent context remaining.';
 }
 function syncFilters(){
  document.querySelectorAll('[data-kind]').forEach(b=>{
@@ -1338,7 +1418,7 @@ document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>{
 $('#graph-search-toggle').onclick=()=>setGraphSearch($('#graph-search').hidden);
 $('#graph-search').addEventListener('keydown',event=>{
  if(event.key==='Escape'){
-  setGraphSearch(false);graphToolFocus();
+  dismissSearch();
  }
 });
 document.querySelectorAll('[data-kind]').forEach(b=>b.onclick=()=>{kind=b.dataset.kind;syncFilters();renderActivity();});
@@ -1414,21 +1494,24 @@ window.addEventListener('pagehide',()=>{clearDetail();clearPair();cancelMail();a
 
 function mailButton(event,period,stamp=null,relay=''){
  const route=node('button','mail-route'+(stamp?' activity-mail':''));route.type='button';route.dataset.event=event.key;
- const fromName=event._from||event.source,toName=event._to||event.target;
- const from=person(fromName),to=person(toName),recipient=event.kind==='cc'?'Cc':'To';
+ const masked=OrreryPeople.masked();
+ const fromName=masked?'Agent':event._from||event.source,toName=masked?'Agent':event._to||event.target;
+ const fromMachine=masked?'':event._fromMachine,toMachine=masked?'':event._toMachine;
+ const [sender,receiver]=masked?[]:event._parties||[event.source,event.target];
+ const from=person(fromName,sender),to=person(toName,receiver),recipient=event.kind==='cc'?'Cc':'To';
  const paint=(el,nm,color)=>{
   const target=el.querySelector?.('.name')||el,resolved=color||(machineForAgentName(nm)?.color||'');
   if(resolved)target.style.setProperty('color',String(resolved));
  };
- paint(from,fromName,event._fromColor);paint(to,toName,event._toColor);
- for(const [el,nm,machine] of [[from,fromName,event._fromMachine],[to,toName,event._toMachine]]){
+ if(!masked){paint(from,sender,event._fromColor);paint(to,receiver,event._toColor);}
+ for(const [el,nm,machine] of [[from,fromName,fromMachine],[to,toName,toMachine]]){
   if(machine){el.title=nm+' · '+machine;el.setAttribute('aria-label',nm+' ('+machine+')');}
  }
  const routeName=(nm,machine)=>machine?nm+' · '+machine:nm;
  to.classList.add('route-to');
  if(stamp){
-  route.title=routeName(fromName,event._fromMachine)+' → '+routeName(toName,event._toMachine)+' · '+recipient;
-  route.setAttribute('aria-label','Read Mail from '+routeName(fromName,event._fromMachine)+' · '+recipient+' '+routeName(toName,event._toMachine)+' · '+stamp.textContent);
+  route.title=routeName(fromName,fromMachine)+' → '+routeName(toName,toMachine)+' · '+recipient;
+  route.setAttribute('aria-label','Read Mail from '+routeName(fromName,fromMachine)+' · '+recipient+' '+routeName(toName,toMachine)+' · '+stamp.textContent);
   const forward=icon('forward');forward.classList.add('mail-forward');
   from.append(forward);to.prepend(icon('recipient'));
   route.append(from,stamp,to,icon('mail'));
@@ -1619,10 +1702,13 @@ setInterval(()=>{
 },5000);
 /* How to close each open roster panel, front first. */
 const openMenus=()=>[
+ inline&&endInline,
+ ...homeParents.map(()=>homeBack),
+ (!controls.hidden||!more.hidden)&&(()=>closeHome()),
  !$('#settings').hidden&&(()=>settings(false)),
  graphMenus.some(details=>details.open)&&(()=>closeGraphMenus()),
- !$('#graph-search').hidden&&(()=>{setGraphSearch(false);graphToolFocus();}),
- readingView==='activity'&&!tabletLayout&&!$('#mobile-main').matches('.workspace-active,.workspace-picking')&&(()=>showView('graph')),
+ !$('#graph-search').hidden&&dismissSearch,
+ (readingView==='activity'||searchOrigin==='activity')&&!tabletLayout&&!$('#mobile-main').matches('.workspace-active,.workspace-picking')&&(()=>showView('graph')),
 ].filter(Boolean);
 window.OrreryMobileMenus=openMenus;
 // Fullscreen the body, not the SVG/panel: modal sheets must remain descendants
@@ -1714,6 +1800,522 @@ function initGraphFullscreen(){
  return {exit};
 }
 graphFullscreen=initGraphFullscreen();
+// The dock mirrors the existing routes; the graph and Reader keep their own state.
+const home=$('#phone-home'),controls=$('#orbit-controls'),more=$('#home-menu'),detail=$('#orbit-detail');
+const orbit=$('#home-orbit'),extras=$('#home-more'),slider=$('#orbit-range');
+const homeAction=name=>home.querySelector('[data-home="'+name+'"]');
+let homeParents=[],activeRoster=null,rosterVersion='';
+const entry=$('#orbit-entry'),direct=$('#orbit-inline'),axis=$('#entry-range'),sentence=$('#orbit-sentence');
+let inline=false,origin=null,directRoster=false;
+try{localStorage.removeItem('orrery.mobile.orbitTrial');}catch{}
+function updateEntry(){
+ const on=orbit.getAttribute('aria-pressed')==='true';
+ entry.hidden=!on||home.hidden;
+ if(entry.hidden)inline=false;
+ const period=range.disabled?'All history':$('.graph-period span').textContent;
+ const work=$('#working-count').textContent||'—',wait=$('#waiting-count').textContent||'—';
+ $('#entry-time').textContent=period;
+ $('#entry-work b').textContent=work;
+ $('#entry-wait b').textContent=wait;
+ sentence.hidden=inline;
+ direct.hidden=!sentence.hidden;
+ axis.value=range.value;axis.disabled=range.disabled;
+ axis.setAttribute('aria-valuetext',period);
+ direct.querySelector('output').textContent=period;
+ direct.style.setProperty('--at',axis.value/10+'%');
+}
+function endInline(){
+ inline=false;updateEntry();window.OrreryMobileBack?.sync();
+}
+$('#entry-time').onclick=()=>{
+ if(range.disabled){showOrbit();return;}
+ inline=true;updateEntry();axis.focus({preventScroll:true});window.OrreryMobileBack?.sync();
+};
+$('#entry-done').onclick=endInline;
+$('#entry-open').onclick=()=>showOrbit();
+for(const key of ['work','wait'])$('#entry-'+key).onclick=()=>{
+ showOrbit(key==='work');
+};
+let priorRange;
+axis.onpointerdown=()=>{priorRange=axis.value;};
+axis.onpointercancel=()=>{
+ if(priorRange!=null){axis.value=priorRange;axis.oninput();priorRange=null;}
+};
+axis.oninput=()=>{slider.value=axis.value;slider.oninput();};
+direct.querySelector('label').onclick=()=>{if(range.disabled)showOrbit();};
+document.addEventListener('pointerdown',e=>{if(inline&&!entry.contains(e.target))endInline();},true);
+swipe(sentence,-1,()=>showOrbit());
+new ResizeObserver(()=>{
+ home.style.setProperty('--entry-height',entry.offsetHeight+'px');
+ if(!home.hidden&&more.hidden)fitPanel();
+}).observe(entry);
+new MutationObserver(updateEntry).observe($('#period-label'),{childList:true});
+$('#orbit-usage').onclick=e=>window.OrreryUsage?.open(e.currentTarget);
+
+function homeBack(){
+ if(inline){endInline();return;}
+ const parent=homeParents.at(-1);
+ if(parent)parent();else closeHome();
+}
+for(const tab of $('#home-tabs').children){
+ tab.insertAdjacentHTML('afterbegin','<svg aria-hidden="true" viewBox="0 0 16 12"><ellipse cx="8" cy="6" rx="7" ry="3.2" transform="rotate(-24 8 6)" fill="none" stroke="currentColor"/><circle cx="13" cy="2.4" r="1.5" fill="currentColor"/></svg>');
+}
+new MutationObserver(()=>{
+ const items=[...$('#usage-readings').children];
+ const low=items.filter(e=>e.textContent.includes('%')).sort((a,b)=>parseFloat(a.textContent)-parseFloat(b.textContent))[0];
+ for(const e of items)e.classList.toggle('low',e===low);
+}).observe($('#usage-readings'),{childList:true});
+function fitPanel(){
+ network.panelTop=controls.hidden?null:home.getBoundingClientRect().bottom-controls.offsetHeight-10;
+ network.labelBottom=network.panelTop==null?null:network.panelTop-12;
+ if(!network.userView&&!network.worktrees&&readingView==='graph'&&!home.hidden)network.fit();
+ else network.placeFocusNames();
+ syncLabelLimit();
+}
+function syncLabelLimit(){
+ const notice=$('#home-notice');
+ const bottom=network.panelTop!=null?network.panelTop-12:
+  notice.offsetHeight?notice.getBoundingClientRect().top-8:!tabletLayout&&entry.offsetHeight?entry.getBoundingClientRect().top-8:null;
+ if(bottom!==network.labelBottom){
+  network.labelBottom=bottom;
+  network.placeFocusNames();
+ }
+}
+new ResizeObserver(()=>{
+ if(!home.hidden&&more.hidden)fitPanel();else syncLabelLimit();
+}).observe($('#home-notice'));
+new ResizeObserver(()=>{if(!controls.hidden)fitPanel();}).observe(controls);
+function renderHomeNotice(needs){
+ const notice=$('#home-notice'),first=needs[0];
+ for(const container of [more,controls]){
+  let button=container.querySelector('.home-needs');
+  if(!first){button?.remove();continue;}
+  if(!button){
+   button=node('button','home-needs');
+   button.onclick=()=>{closeHome();showView('activity',false);};
+   (container===more?homeAction('info'):$('#orbit-usage')).after(button);
+  }
+  button.textContent='Needs attention · '+needs.length;
+ }
+ notice.replaceChildren();
+ $('#home-activity').classList.toggle('has-notice',!!first);
+ notice.hidden=!first||readingView==='activity';
+ if(!first)return;
+ const row=node('button');
+ OrreryPeople.draw(row,first,'',attentionReasons[first.act_state]||'Observation unavailable');
+ row.onclick=()=>showAgentActivity(first.name,mailOnly(first)?'mail':'all');
+ notice.append(row);
+ if(needs.length>1){
+  const count=node('button','','+'+(needs.length-1));
+  count.onclick=()=>showView('activity',false);notice.append(count);
+ }
+}
+const fold=$('#tablet-fold');
+// A split Reader still owns its dialog, draft and scroll position. Move only the divider.
+function tabletDivider(){
+ const body=document.body,main=$('#mobile-main'),reader=$('#terminal-sheet');
+ const stacked=matchMedia('(orientation:portrait),(max-width:915px)');
+ const grip=node('button','tablet-grip'),restore=node('button','tablet-restore'),hint=node('span','tablet-snap');
+ grip.type=restore.type='button';
+ grip.setAttribute('role','separator');
+ grip.setAttribute('aria-label','Resize Orbit and side panel');
+ restore.setAttribute('aria-label','Restore split view');
+ const ratios=new Map();
+ let layout=null,drag=null,frame=0,edge=0,animation;
+ function keyboard(){
+  const v=window.visualViewport;
+  return reader.open&&(reader.hasAttribute('data-reader-keyboard')||v&&v.height*v.scale<innerHeight-100);
+ }
+ function size(value){
+  const {length,min,max,y,reading}=layout;
+  const pane=Math.round(Math.max(min,Math.min(max,value)));
+  body.style.setProperty('--split-pane',pane+'px');
+  body.classList.toggle('tablet-narrow',!y&&!edge&&length-pane<564);
+  body.classList.toggle('tablet-short-name',reading&&!y&&!edge&&pane<485);
+  grip.setAttribute('aria-valuenow',Math.round(100*(length-pane)/length));
+  return pane;
+ }
+ function paint(next,animate=false){
+  edge=next;
+  const orbit=edge===1;
+  body.classList.toggle('tablet-folded',orbit);
+  body.classList.toggle('tablet-panel-only',edge===-1);
+  fold.setAttribute('aria-expanded',String(!orbit));
+  fold.setAttribute('aria-label',orbit?'Expand panel':'Collapse panel');
+  fold.textContent=orbit?'‹':'›';
+  grip.hidden=!layout||!!edge||!!keyboard();
+  restore.hidden=!layout||!edge||!!keyboard();
+  hint.hidden=true;
+  if(!layout){
+   body.style.removeProperty('--split-pane');
+   body.classList.remove('tablet-narrow','tablet-short-name');
+   return;
+  }
+  if(animate){
+   body.classList.add('tablet-snapping');
+   clearTimeout(animation);
+   animation=setTimeout(()=>body.classList.remove('tablet-snapping'),260);
+  }
+  size(layout.saved);
+  treesView?.sync();
+ }
+ function commit(next){
+  paint(next,true);
+  (next?restore:grip).focus({preventScroll:true});
+ }
+ function cancel(){
+  cancelAnimationFrame(frame);frame=0;
+  const id=drag?.id;drag=null;
+  if(id!=null&&grip.hasPointerCapture(id))grip.releasePointerCapture(id);
+  hint.hidden=true;
+ }
+ function sync(){
+  const reading=reader.open&&reader.classList.contains('reader-fullscreen');
+  const enabled=body.classList.contains('tablet-layout')&&(!reader.open||reading);
+  const y=stacked.matches,host=reading?reader:body;
+  const length=y?main.clientHeight:main.clientWidth;
+  const key=(y?'y':'x')+(reading?'reader':'list');
+  if(!enabled&&!layout)return;
+  if(enabled&&layout?.key===key&&layout.length===length&&layout.keyboard===!!keyboard()&&grip.parentNode===host)return;
+  cancel();
+  body.classList.remove('tablet-snapping');
+  if(!enabled){layout=null;paint(0);return;}
+  // Native modal and non-modal Readers both keep the grip in their own focus tree.
+  if(grip.parentNode!==host)host.append(grip,restore,hint);
+  const initial=y?(reading?innerHeight*.6:Math.min(420,innerHeight*.36)):
+   reading?Math.min(640,innerWidth*.52):Math.min(400,innerWidth*.3);
+  const same=layout?.reading===reading;
+  layout={key,y,reading,length,keyboard:!!keyboard(),min:y?270:354,max:length-(y?265:340),
+   saved:ratios.has(key)?length*ratios.get(key):initial};
+  grip.setAttribute('aria-orientation',y?'horizontal':'vertical');
+  // A rebuilt Reader can detach the controls while keeping the same conversation.
+  paint(same?edge:0);
+ }
+ function update(){
+  frame=0;
+  const {pos,end,limit}=drag;
+  const next=pos<limit?-1:pos>end-limit?1:0;
+  if(next!==drag.edge){
+   hint.hidden=!next;
+   const title=layout.reading?'Reader':$('#tablet-trees').getAttribute('aria-pressed')==='true'?'Worktrees':'Activity';
+   hint.textContent=(next===1?'Orbit':title)+' · Full screen';
+   drag.edge=next;
+  }
+  drag.pane=size(end-pos+drag.offset);
+ }
+ function save(value){
+  layout.saved=size(value);
+  ratios.set(layout.key,layout.saved/layout.length);
+ }
+ grip.onpointerdown=e=>{
+  if(!layout||edge||!e.isPrimary||e.button!==0||drag||keyboard())return;
+  e.preventDefault();
+  body.classList.remove('tablet-snapping');
+  const y=layout.y,end=y?innerHeight:innerWidth,pos=y?e.clientY:e.clientX;
+  const rect=(layout.reading?reader:$('.mobile-sidebar')).getBoundingClientRect();
+  drag={id:e.pointerId,pos,end,offset:(y?rect.height:rect.width)-(end-pos),limit:Math.min(100,end*.085),edge:0};
+  grip.setPointerCapture(e.pointerId);
+ };
+ grip.onpointermove=e=>{
+  if(drag?.id!==e.pointerId)return;
+  drag.pos=layout.y?e.clientY:e.clientX;
+  if(!frame)frame=requestAnimationFrame(update);
+ };
+ grip.onpointerup=e=>{
+  if(drag?.id!==e.pointerId)return;
+  cancelAnimationFrame(frame);
+  drag.pos=layout.y?e.clientY:e.clientX;
+  update();
+  const {edge:next,pane}=drag;cancel();
+  if(keyboard()){paint(0);return;}
+  if(!next)save(pane);
+  else commit(next);
+ };
+ grip.onpointercancel=grip.onlostpointercapture=e=>{
+  if(drag?.id===e.pointerId){cancel();size(layout.saved);}
+ };
+ grip.onkeydown=e=>{
+  if(!layout||drag||keyboard())return;
+  const keys=layout.y?['ArrowUp','ArrowDown']:['ArrowLeft','ArrowRight'];
+  if(e.key==='Home'||e.key==='End')commit(e.key==='Home'?-1:1);
+  else if(keys.includes(e.key))save(size(layout.saved)+(e.key===keys[0]?24:-24));
+  else return;
+  e.preventDefault();
+ };
+ restore.onclick=()=>commit(0);
+ fold.onclick=()=>commit(edge===1?0:1);
+ const watcher=new MutationObserver(sync);
+ watcher.observe(body,{attributes:true,attributeFilter:['class']});
+ watcher.observe(reader,{attributes:true,attributeFilter:['open','class','data-reader-keyboard'],childList:true});
+ window.addEventListener('resize',()=>{
+  if(drag){cancel();size(layout.saved);}
+  sync();
+ });
+ window.visualViewport?.addEventListener('resize',sync);
+ new ResizeObserver(sync).observe(main);
+ sync();
+}
+tabletDivider();
+$('#tablet-activity').onclick=()=>treesView?.switchTo(false);
+$('#tablet-trees').onclick=()=>treesView?.switchTo(true);
+function syncHome(){
+ document.body.toggleAttribute('data-phone-shell',!tabletView.matches);
+ const enabled=!$('#mobile-main').matches('.workspace-active,.workspace-picking')
+  &&!document.documentElement.matches('[data-reader-pane],.graph-fullscreen');
+ const tablet=enabled&&tabletView.matches;
+ document.body.classList.toggle('phone-layout',enabled&&!tablet);
+ document.body.classList.toggle('tablet-layout',tablet);
+ const pane=$('.wt-view'),parent=$(tablet?'.mobile-sidebar':'#graph-panel');
+ if(pane&&pane.parentElement!==parent)parent.append(pane);
+ const trees=!!pane&&!pane.hidden;
+ network.worktrees=trees&&!tablet;
+ $('#tablet-trees').setAttribute('aria-pressed',String(trees));
+ $('#tablet-activity').setAttribute('aria-pressed',String(!trees));
+ home.hidden=!enabled;
+ if(!enabled)closeHome(false);
+ const tab=tablet?'orbit':readingView==='activity'?'activity':network.worktrees?'trees':'orbit';
+ for(const b of $('#home-tabs').children)b.setAttribute('aria-pressed',String(b.id==='home-'+tab));
+ updateEntry();
+ $('#home-notice').hidden=!$('#home-notice').childElementCount||tab==='activity';
+ if(!controls.hidden&&tab!=='orbit'&&detail.hidden)closeHome(false);
+}
+function closeHome(restore=true){
+ if(controls.hidden&&more.hidden)return;
+ const opener=origin||extras;
+ origin=null;directRoster=false;
+ extras.setAttribute('aria-expanded','false');orbit.setAttribute('aria-expanded','false');
+ homeParents=[];activeRoster=null;
+ controls.hidden=more.hidden=$('#home-shade').hidden=true;
+ opener.setAttribute('aria-expanded','false');
+ detail.replaceChildren();
+ if(network.panelTop!=null)fitPanel();
+ if(restore)opener.focus({preventScroll:true});
+}
+function syncOrbit(){
+ updateEntry();
+ if(controls.hidden)return;
+ slider.value=range.value;
+ slider.disabled=range.disabled;
+ slider.setAttribute('aria-valuetext',$('#period-label').textContent);
+ $('#orbit-history').setAttribute('aria-pressed',String(range.disabled));
+ $('#orbit-value').textContent=$('.graph-period span').textContent;
+ $('#orbit-work b').textContent=$('#working-count').textContent;
+ $('#orbit-wait b').textContent=$('#waiting-count').textContent;
+ $('#orbit-focus').setAttribute('aria-pressed',String(network.mode==='focus'));
+ $('#orbit-all').setAttribute('aria-pressed',String(network.mode==='all'));
+ $('#orbit-all').textContent=network.showPast?'All incl. exited':'All active';
+}
+function panelPage(title='',parents=title?[()=>showOrbit()]:[]){
+ controls.scrollTop=0;
+ homeParents=parents;activeRoster=null;
+ detail.replaceChildren();detail.hidden=!title;
+ $('#orbit-main').hidden=!!title;
+ $('#orbit-back').textContent=title||parents.length?'‹ Back':'Orbit';
+ if(title)detail.append(node('strong','',title));
+ syncOrbit();
+}
+function showOrbit(list=null){
+ if(controls.hidden)origin=entry.contains(document.activeElement)?document.activeElement:orbit;
+ inline=false;more.hidden=$('#home-shade').hidden=true;
+ controls.hidden=false;orbit.setAttribute('aria-expanded','true');
+ directRoster=list!==null;
+ if(directRoster)roster(list);
+ else{panelPage();window.OrreryUsage?.acknowledge();}
+ fitPanel();$('#orbit-done').focus({preventScroll:true});
+}
+function homeTab(trees){
+ setGraphSearch(false);
+ if(readingView!=='graph')showView('graph',false);
+ if(network.worktrees!==trees)treesView?.switchTo(trees);
+}
+orbit.onclick=()=>{
+ if(orbit.getAttribute('aria-pressed')!=='true')homeTab(false);
+ else if(controls.hidden)showOrbit();else closeHome();
+};
+$('#home-trees').onclick=()=>homeTab(true);
+$('#home-activity').onclick=()=>{if(readingView!=='activity')showView('activity',false);};
+$('#orbit-back').onclick=homeBack;
+$('#orbit-done').onclick=$('#home-shade').onclick=()=>closeHome();
+network.onEmptyTap=()=>{
+ if(!$('#graph-search').hidden)dismissSearch();
+ closeHome(false);
+};
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'&&!document.querySelector('dialog[open]'))homeBack();
+});
+function swipe(el,sign,action){
+ let start;
+ el.onpointerdown=e=>{
+  if(!e.isPrimary||e.button!==0)return;
+  start=e; e.target.setPointerCapture(e.pointerId);
+ };
+ el.onpointercancel=()=>{start=null;};
+ el.onpointerup=e=>{
+  if(start?.pointerId!==e.pointerId)return;
+  const dy=sign*(e.clientY-start.clientY),dx=Math.abs(e.clientX-start.clientX);
+  start=null;
+  if(dy>=24&&dy>1.5*dx){
+   // A captured touch may synthesize a click on the tab after pointerup.
+   const suppress=ev=>{ev.preventDefault();ev.stopImmediatePropagation();};
+   el.addEventListener('click',suppress,{once:true,capture:true});
+   setTimeout(()=>el.removeEventListener('click',suppress,true),350);
+   action();
+  }
+ };
+}
+swipe($('#home-tabs'),-1,()=>{if(orbit.getAttribute('aria-pressed')==='true')showOrbit();});
+for(const handle of home.querySelectorAll('.home-handle')){
+ handle.onclick=()=>closeHome();swipe(handle,1,()=>closeHome());
+}
+slider.oninput=()=>{
+ range.value=slider.value;
+ range.dispatchEvent(new Event('input',{bubbles:true}));syncOrbit();
+};
+$('#orbit-history').onclick=()=>{$('#all-history').click();syncOrbit();};
+$('#orbit-focus').onclick=()=>{$('[data-mode=focus]').click();syncOrbit();};
+$('#orbit-all').onclick=()=>{
+ if(network.showPast)$('#graph-past').click();
+ $('[data-mode=all]').click();syncOrbit();
+};
+function homeButton(text,action){
+ const b=node('button','',text);b.onclick=action;detail.append(b);return b;
+}
+function roster(working,refresh=false){
+ const exited=network.showPast?network.agents.filter(window.OrreryMobileNetwork.isPast):[];
+ const group=statusAgentMenus.find(g=>g.state===(working?'work':'wait'));
+ const version=JSON.stringify([group.signature,$('#graph-past').title,exited.map(a=>[a.name,OrreryPeople.describe(a)])]);
+ if(refresh&&version===rosterVersion)return;
+ rosterVersion=version;
+ const focused=detail.contains(document.activeElement)?OrreryPeople.target(document.activeElement):null;
+ const scroll=controls.scrollTop;
+ panelPage(working?'Working':'Waiting',directRoster?[]:undefined);
+ activeRoster=working;
+ for(const item of group.menu.children){
+  if(!OrreryPeople.target(item)){detail.append(item.cloneNode(true));continue;}
+  const b=homeButton('',()=>{
+   closeHome();
+   const name=OrreryPeople.target(item);
+   if(tabletLayout||mailOnly(findAgentEntry(name)?.agent))openGraphAgent(name,tabletLayout?$('#entry-open'):orbit);
+   else network.focus(name);
+  });
+  b.classList.add('person-row');
+  b.append(...Array.from(item.children,e=>e.cloneNode(true)));
+  OrreryPeople.fitNames.observe(b.querySelector('.graph-status-name'));
+  OrreryPeople.identify(b,OrreryPeople.target(item),'name');
+  b.setAttribute('aria-label',item.getAttribute('aria-label')||item.textContent);
+ }
+ homeButton($('#graph-past').title,()=>{$('#graph-past').click();roster(working);});
+ if(exited.length)detail.append(node('strong','','Exited'));
+ for(const a of exited){
+  const b=homeButton('',()=>{closeHome();network.focus(a.name);});
+  OrreryPeople.draw(b,a);
+  OrreryPeople.identify(b,a.name,'name');
+ }
+ if(focused)([...detail.children].find(e=>OrreryPeople.target(e)===focused)||$('#orbit-back')).focus({preventScroll:true});
+ controls.scrollTop=scroll;
+}
+// Membership changes need not change the totals. The source lists are
+// rebuilt on identity changes; also track the exited-agents toggle.
+const rosterChanges=new MutationObserver(()=>{
+ if(activeRoster!==null)roster(activeRoster,true);
+});
+for(const group of statusAgentMenus)rosterChanges.observe(group.menu,{childList:true});
+rosterChanges.observe($('#graph-past-count'),{childList:true});
+$('#orbit-work').onclick=()=>roster(true);
+$('#orbit-wait').onclick=()=>roster(false);
+$('#orbit-adjust').onclick=()=>{
+ panelPage('Graph parameters');
+ for(const key of ['LWMUL','MCOHESION']){
+  const source=$('#net-'+key);
+  if(source.closest('.st-row').hidden)continue;
+  const label=node('label'),value=node('output'),input=node('input');
+  input.type='range';
+  for(const prop of ['min','max','step','value'])input[prop]=source[prop];
+  value.textContent=input.value;
+  input.oninput=()=>{
+   value.textContent=source.value=input.value;
+   source.dispatchEvent(new Event('input',{bubbles:true}));
+  };
+  label.append(source.getAttribute('aria-label')+' ',value,input);detail.append(label);
+ }
+ homeButton('Graph details',()=>{
+  panelPage('Graph details',[...homeParents,()=>$('#orbit-adjust').click()]);
+  for(const item of $('.observation-content').children){
+   if(item.hidden)continue;
+   const text=item.id==='peer-machines-legend'?[...item.children].map(el=>el.textContent).join(' · '):item.textContent;
+   detail.append(node('p','',text));
+  }
+ });
+ homeButton('More settings',()=>{closeHome();settings(true);});
+ const select=$('[aria-label="Select agents on the graph"]');
+ if(select&&!select.hidden)homeButton('Select agents',()=>{closeHome();select.click();});
+ homeButton('Full screen',()=>{closeHome();$('#graph-fullscreen').click();});
+};
+extras.onclick=()=>{
+ origin=extras;updateEntry();more.scrollTop=0;
+ more.hidden=$('#home-shade').hidden=false;extras.setAttribute('aria-expanded','true');
+ window.OrreryUsage?.acknowledge();
+ syncTheme();
+ syncComputer();
+ for(const [key,selector] of Object.entries({new:'#mobile-new-agent',split:'.workspace-tools button',resources:'#model-open'})){
+  const target=$(selector);homeAction(key).disabled=!target||target.hidden||target.disabled;
+ }
+ more.querySelector('.home-handle').focus({preventScroll:true});
+};
+function computerLabel(){
+ const html=document.documentElement;
+ return window.OrreryDemo?.on||html.dataset.demo==='on'||['pending','failed'].includes(html.dataset.demoSync)
+  ?'•••':location.hostname.replace(/\.tail[a-z0-9]+\.ts\.net$/i,'');
+}
+function syncTheme(){
+ homeAction('theme').querySelector('small').textContent=document.documentElement.dataset.colorTheme==='light'?'☀ Light':'☾ Dark';
+}
+function syncComputer(){
+ const label=computerLabel();
+ homeAction('computer').querySelector('small').textContent=label;
+ const address=detail.querySelector('.home-address');
+ if(address)address.textContent=label==='•••'?label:location.host;
+}
+OrreryPeople.onDemoChange(()=>{
+ syncComputer();
+ if(!snapshot)return;
+ renderActivity(true);
+ renderGraphCounts(snapshot,lastRosterObserved,lastRosterFresh);
+ renderAttention(snapshot,lastRosterObserved,lastRosterFresh);
+ if(activeRoster!==null)roster(activeRoster);
+});
+function returnToMore(){
+ closeHome(false);extras.onclick();
+}
+function morePage(title,parents=[returnToMore]){
+ more.hidden=true;controls.hidden=false;
+ panelPage(title,parents);
+ $('#orbit-back').focus({preventScroll:true});
+}
+more.onclick=e=>{
+ const key=e.target.closest('button')?.dataset.home;
+ if(!key)return;
+ if(key==='theme'){$('#mobile-theme').click();syncTheme();return;}
+ if(key==='computer'&&$('#switch-computer')){$('#switch-computer').click();closeHome();return;}
+ if(key==='computer'){
+  morePage('Computer');detail.append(node('p','home-address'));syncComputer();return;
+ }
+
+ if(key==='info'){
+  closeHome(false);window.OrreryUsage.open(extras);
+  return;
+ }
+ closeHome();
+ if(key==='find'){
+  const tab=readingView==='activity'?'activity':network.worktrees?'trees':'';
+  homeTab(false);
+  searchOrigin=tab;setGraphSearch(true);
+ }
+ else $(({new:'#mobile-new-agent',split:'.workspace-tools button',resources:'#model-open'})[key])?.click();
+};
+new MutationObserver(syncHome).observe($('#mobile-main'),{attributes:true,attributeFilter:['class']});
+new MutationObserver(syncHome).observe(document.documentElement,{attributes:true,attributeFilter:['class','data-reader-pane']});
+new MutationObserver(syncOrbit).observe($('#graph-count-label'),{childList:true});
 syncView();
 poll();
 })();
@@ -1793,6 +2395,14 @@ const standaloneViewport=!pane&&window.navigator?.standalone===true&&window.visu
 const READER_VIEWPORT_MAX_FRAMES=30;
 const q=s=>document.querySelector(s),make=(t,c,txt)=>{const e=document.createElement(t);if(c)e.className=c;if(txt!==undefined)e.textContent=txt;return e;};
 const sheet=q('#terminal-sheet'),contract='orrery-mobile-pane-v1';
+// A split Reader draws in its own document, while the sticker belongs to the parent.
+if(pane&&window.frameElement){
+ const frame=window.frameElement;
+ new MutationObserver(changes=>{
+  if(changes.some(({target})=>target.matches?.('.conversation-preview,.conversation,#terminal-sheet')))
+   frame.toggleAttribute('data-inking',!!sheet.querySelector('.conversation-preview.inking'));
+ }).observe(sheet,{childList:true,subtree:true,attributes:true,attributeFilter:['class']});
+}
 const MAX_TERMINAL_LINES=200,MAX_TERMINAL_BYTES=16384,TERMINAL_ROW_BUFFER=24,MAX_TERMINAL_RESPONSE=65536;
 const steerHeader='X-ORRERY-Mobile-Steer',steerHarnesses=new Set(['claude','codex','dsh','hermes','antigravity','agy']);
 const nativeQueueHarnesses=new Set(['codex','dsh','antigravity','agy']);
@@ -1808,7 +2418,8 @@ readerToast.addEventListener('click',()=>{clearTimeout(readerToast._hide);reader
 const sessionControls=window.OrreryMobileSessionControls?.create(request);
 const busy=()=>['sending','preparing'].includes(phase);
 const canSwitchModel=()=>identityVerified()&&enabled&&capability?.session_controls===true&&!!window.OrreryMobileModelPicker&&
- window.OrreryMobileProfile?.agent?.(name)?.running===true;
+ (window.OrreryMobileProfile?.agent?.(name)?.running===true||
+  (!relayPrefix&&capability.session_resume===true&&window.OrreryMobileProfile?.agent?.(name)?.running===false));
 const modelSwitch=window.OrreryMobileModelSwitch?.create({
  request,agentOf:key=>window.OrreryMobileProfile?.agent?.(key),
  current:()=>name&&capability?.epoch?{key:name,name:baseName||name,relay:relayPrefix,identity:mailIdentity(),viewIdentity:sessionIdentity(),pane:phase==='changed'?null:choice,epoch:capability.epoch,asking:!!(preview?.question||preview?.approval)}:null,
@@ -1917,6 +2528,7 @@ function pickModel(){
      google:'gemini',gemini:'gemini',antigravity:'gemini',
      dsh:'deepseek','dsh-tui':'deepseek'})[provider]||provider;
  window.OrreryMobileModelPicker.open({machine:remoteMachine?.slug||'',anchor:q('.reader-summary')||sheet,
+  permissions:()=>modelSwitch.permissions(),targetLabel:q('.reader-summary')?.innerText,stopped:agent.running===false,
   family,model:agent.model_raw||agent.model||agent.model_display||'',effort:agent.effort,harness:agent.harness||agent.harness_kind,choose:value=>modelSwitch.choose(value)});
 }
 const identityVerified=()=>!pendingSavedIdentity&&!conversation()?.reading?.();
@@ -1927,7 +2539,8 @@ const hasPanePicker=()=>choices.length>1;
 const ref=value=>value&&typeof value.mail_instance_id==='string'&&/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.test(value.mail_instance_id)&&Number.isSafeInteger(value.mail_agent_id)&&value.mail_agent_id>0?{mail_instance_id:value.mail_instance_id.replaceAll('-',''),mail_agent_id:value.mail_agent_id}:null;
 const rowRef=row=>ref({mail_instance_id:row.dataset.mailInstanceId,mail_agent_id:Number(row.dataset.mailAgentId)});
 function rowMailNode(row){
- const {agentName:name,nodeKind:node_kind,mailInstanceId:mail_instance_id,mailAgentId}=row.dataset;
+ const name=OrreryPeople.target(row);
+ const {nodeKind:node_kind,mailInstanceId:mail_instance_id,mailAgentId}=row.dataset;
  const mail_agent_id=Number(mailAgentId);
  return node_kind==='external_mcp'?{name,node_kind,mail_instance_id,mail_agent_id}:
   window.OrreryMobileNodeMail?.forIdentity(mail_instance_id,mail_agent_id);
@@ -1988,6 +2601,32 @@ function startCommentDictation(write,onEnd,onStatus,taskOpen=null){
  return Boolean(commentDictation);
 }
 let activePicker=null;
+let pasteLoader,pasteSync;
+function syncPastedImages(){
+ if(!history||!enabled||pane?.sticker||!sheet.open){pasteSync?.stop();pasteSync=null;return;}
+ if(!window.OrreryPastedImageSync){
+  if(!pasteLoader&&typeof document.createElement==='function'){
+   pasteLoader=import('/pasted_image_sync.js').then(()=>{
+    if(sheet.open){syncPastedImages();if(attachments.some(a=>a.paste))render();}
+   }).catch(()=>{});
+  }
+  return;
+ }
+ pasteSync??=window.OrreryPastedImageSync.create({
+  list:()=>attachments,remote:()=>!!relayPrefix,
+  identity(){
+   const id=sessionIdentity();
+   if(!id||relayPrefix||!enabled||!sheet.open||!target||!previewOK||!identityVerified()||!attachmentRecipient().matches||
+      window.OrreryMobileAgent?.forName(name)?.running===false)return;
+   return {name,target:{pasted:1,...ref(id)},binding:JSON.stringify([name,id,capability.epoch,target.choice])};
+  },
+  refresh(){if(sheet.open)render();},warn(reason){message=reason;render();},
+  close:()=>conversation()?.closePreview(),preview:(p,data)=>conversation()?.pastedPreview(p,data),
+  remove(a){attachments=attachments.filter(x=>x!==a);if(a.url)URL.revokeObjectURL(a.url);}
+ });
+ pasteSync.sync();
+ for(const a of attachments)if(a.pasteEligible&&!a.paste)pasteSync.add(a);
+}
 function attachmentRecipient(){
  // Legacy terminal previews omit Mail fields. Capture the Reader identity and live roster too.
  const live=relayPrefix?window.OrreryMobileProfile?.agent?.(name):window.OrreryMobileIdentity?.forName(name);
@@ -2124,39 +2763,72 @@ function addReference(value,beforeFocus){
  field?.focus({preventScroll:true});field?.setSelectionRange(field.value.length,field.value.length);
  return true;
 }
-async function cropRegion({prefix,body,documentPath},note,signal,current){
- // Retry only the read. Never repeat an upload or a send.
+async function cropRegion({prefix='',body},note,signal,current,renewals=new Map()){
+ const origin=note.source?.origin;
+ const changed='Image changed since framing. Draft and ink kept.';
+ const expired='Image link expired. Could not verify the original. Draft kept.';
+ const offline='Cannot reach the agent. Check the connection and try again.';
+ const failure=code=>({
+  preview_changed:changed,preview_pixel_limit:'Preview exceeds the 8-megapixel limit.',
+  preview_too_large:'Image too large. Try a smaller region.',image_animated:'Animated images cannot be framed.',
+  preview_not_found:'Original image missing. Draft kept.',sticker_closed:'Sticker closed or changed. Draft kept.',
+  denied:'Image access denied. Draft kept.',preview_permission_denied:'Image access denied. Draft kept.',
+  preview_path_denied:'Image access denied. Draft kept.',history_slow:'Image request timed out. Draft kept.',
+  peer_relay_unavailable:offline,unavailable:offline
+ })[code]||'Could not verify or crop this image region. Nothing was sent.';
+ if(origin&&(origin.owner&&!conversation()?.ownsImage(origin)||origin.prefix!==prefix||origin.name!==body.name))return {error:expired};
+ const key=JSON.stringify([origin,note.imageVersion]);
  for(let attempt=0;attempt<2;attempt++){
   if(signal.aborted||!current())throw Error('cancelled');
-  let status=0,value;
+  let response,value;
   try{
-   const response=await fetch((prefix||'')+'/view/conversation/image-region',{
+   response=await fetch(prefix+'/view/conversation/image-region',{
     method:'POST',credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer',signal,
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({...body,image_version:note.imageVersion,box:note.box}),
    });
-   status=response.status;
    value=await response.json();
-   if(response.ok&&value?.ok===true&&value.kind==='image-crop'&&typeof value.data==='string')return value;
-  }catch(error){if(signal.aborted)throw error;}
-  const code=value?.error;
-  if(prefix&&status===404&&code==='not_found')return {error:'Update ORRERY on the other computer to send image regions.'};
-  if(code==='preview_changed')return {error:'Image changed since framing. Redraw the box and try again.'};
-  if(code==='image_animated')return {error:'Animated images cannot be framed.'};
-  if(status===410||code==='reference_expired'){
-   // Only use a path supplied by the preview. The server checks the original SHA again.
-   if(!attempt&&body.ref&&documentPath){body={name:body.name,path:documentPath};continue;}
-   return {error:'Image link expired. Reopen the image and try again.'};
+  }catch(error){if(signal.aborted)throw error;return {error:offline};}
+  if(signal.aborted||!current())throw Error('cancelled');
+  if(response.ok&&value?.ok===true&&value.kind==='image-crop'&&typeof value.data==='string'){
+   if(value.image_version!==note.imageVersion||origin&&
+     (origin.width!==value.orig_width||origin.height!==value.orig_height))return {error:changed};
+   return value;
   }
-  const slow=status===504||status===408||code==='history_slow'||code==='timeout';
-  if(!attempt&&(slow||!status||status>=500))continue;
-  if(slow)return {error:'Image request timed out. Try again.'};
-  if(!status||code==='peer_relay_unavailable'||status===503)return {error:'Cannot reach the agent. Check the connection and try again.'};
-  if(code==='preview_too_large')return {error:'Image too large. Try a smaller region.'};
-  return {error:'Could not verify or crop this image region. Nothing was sent.'};
+  const status=response.status,code=value?.error;
+  if(prefix&&status===404&&code==='not_found')return {error:'Update ORRERY on the other computer to send image regions.'};
+  if((status===400||status===410)&&value?.code==='reference_expired'){
+   if(attempt||!origin||!(body.ref||body.document))return {error:expired};
+   if(!renewals.has(key))renewals.set(key,conversation().renewImage(origin,signal));
+   try{body=await renewals.get(key);}catch(err){return {error:failure(err.message)};}
+   if(!body||body.name!==origin.name||!(body.ref||body.document)||body.path)return {error:expired};
+   continue;
+  }
+  if(status===401||status===403)return {error:failure('denied')};
+  if(status===408||status===504)return {error:failure('history_slow')};
+  return {error:failure(code)};
  }
 }
-async function sendDocNotes(notes,{agent,path,storageKey,unchanged,isCurrent,imageRegionTarget,pngBytes,onError,pins}){
+function positionNotes(notes){
+ const numbers=new Map();
+ return notes.map(n=>{
+  const key=JSON.stringify([n.source?.origin||n.source||n.path,n.imageVersion]);
+  if(!numbers.has(key))numbers.set(key,numbers.size+1);
+  return {path:'Image '+numbers.get(key),text:'Original position (top left, 0–10000): '+n.box.join(', '),
+   comment:n.comment};
+ });
+}
+async function encodeNotes({body,markers},reply,save){
+ let wire=[body,...markers].join(' '),bundleMarker='';
+ const candidate=()=>[wire,reply].filter(Boolean).join(' ');
+ if(inputError(candidate())){
+  const file=new File([body],'orrery-document-notes.txt',{type:'text/plain;charset=utf-8'});
+  bundleMarker=await save(file);
+  wire=['Document notes:',bundleMarker,...markers].join(' ');
+ }
+ return {wire,bundleMarker,error:inputError(candidate())};
+}
+async function sendDocNotes(notes,{agent,path,storageKey,unchanged,isCurrent,imageRegionTarget,pngBytes,onError,pins,mode=null,withoutImages=false}){
  if(!Array.isArray(notes)||(!notes.length&&!pins))return false;
  if(pane?.sticker&&pinKey()!==pane.sticker){
   onError?.('Sender unavailable. Draft kept.');return false;
@@ -2172,29 +2844,78 @@ async function sendDocNotes(notes,{agent,path,storageKey,unchanged,isCurrent,ima
  if(attachmentController||pendingAttachmentSelection){onError?.('Another upload is in progress. Wait and try again.');return false;}
  const quoteApi=window.OrreryDocumentQuote;
  if(!quoteApi){onError?.('Note formatter unavailable.');return false;}
- const cropCount=notes.filter(n=>n.ink||n.visual||n.imageVersion&&Array.isArray(n.box)&&(n.region||imageRegionTarget)?.body).length;
+ const cropCount=withoutImages?0:notes.filter(n=>n.ink||n.visual||n.imageVersion&&Array.isArray(n.box)&&(n.region||imageRegionTarget)?.body).length;
  const held=draftText(),destination=replyDestination();
  if(pins){
   const stale=window.OrreryMobileDocComments.expiredAttachment({notes,attachments});
   if(stale){onError(stale);return false;}
  }
  const totalFiles=attachments.length+notes.reduce((sum,n)=>sum+(n.attachments?.length||0),0)+cropCount;
- if(totalFiles>MAX_ATTACHMENTS){onError?.('Up to '+MAX_ATTACHMENTS+' attachments per batch. Remove one first.');return false;}
- const g=generation,controller=new AbortController(),stillOk=()=>g===generation&&sheet.open&&!document.hidden&&agent===name&&destination===replyDestination()&&held===draftText()&&(!pins||!!pinCard())&&(!isCurrent||isCurrent());
+ if(!withoutImages&&totalFiles>MAX_ATTACHMENTS){onError?.('Up to '+MAX_ATTACHMENTS+' attachments per batch. Remove one first.');return false;}
+ const g=generation,start=target,controller=new AbortController();
+ const stillOk=()=>g===generation&&!controller.signal.aborted&&start.choice===target?.choice&&
+  start.revision===target?.revision&&sheet.open&&!document.hidden&&identityVerified()&&previewOK&&
+  agent===name&&destination===replyDestination()&&(!unchanged||unchanged())&&held===draftText()&&
+  (!pins||!!pinCard())&&(!isCurrent||isCurrent());
  attachmentController=controller;
  const prepared=notes.map(n=>({...n,agent,path:n.path||path,attachments:Array.isArray(n.attachments)?n.attachments.map(({kind,marker,label})=>({kind,marker,label})):[]}));
  const cropPreviews=[];
  const sentIds=prepared.map(n=>n.id).filter(Boolean);
- const pdfCache={};
+ const pdfCache={},renewals=new Map(),crops=[];
+ let bytes=0;
+ const imageNotes=notes.filter(n=>n.imageVersion&&Array.isArray(n.box)&&n.box.length===4&&
+   n.box.every(v=>Number.isInteger(v)&&v>=0&&v<=10000)&&n.box[0]<n.box[2]&&n.box[1]<n.box[3]);
+ const checkStickers=async signal=>{
+  const seen=new Set();
+  for(const n of imageNotes){
+   const origin=n.source?.origin;
+   if(origin?.owner&&!conversation()?.ownsImage(origin))return false;
+   if(!origin?.sticker){if(n.source?.expand)return false;continue;}
+   if(seen.has(origin.sticker.digest))continue;
+   if(!await conversation().pendingImage(origin,signal))return false;
+   seen.add(origin.sticker.digest);
+  }
+  return true;
+ };
+ const failed=reason=>{
+  onError?.(reason,pins&&imageNotes.length&&stillOk()?()=>{
+   if(!stillOk())return onError('Draft or recipient changed. Check again.');
+   return sendDocNotes(notes,{agent,path,storageKey,unchanged,isCurrent,imageRegionTarget,pngBytes,onError,pins,mode,withoutImages:true});
+  }:null);
+  return false;
+ };
+ const where=()=>{
+  if(!stillOk())throw Error('cancelled');
+  return {epoch:capability.epoch,choice:target.choice,revision:target.revision};
+ };
  try{
   if(pins){
    const same=await stillAgent(sessionIdentity(),controller).catch(()=>false);
    if(!same||!stillOk()){onError('Could not verify recipient. Reopen the conversation.');return false;}
   }
-  // Re-verify SHA-256 and crop+upload once right before sending (handles reopen & stale images).
+  if(withoutImages){
+   if(!pins||!imageNotes.length||attachments.length||(!canSubmit()&&phase!=='accepted')){
+    onError('Remove composer attachments and check the recipient first. Draft kept.');return false;
+   }
+   const {body}=quoteApi.formatPins({notes:positionNotes(imageNotes),summary:text});
+   if(inputError(body)){onError(inputError(body));return false;}
+   if(!await checkStickers(controller.signal)||!stillOk()){onError('Sticker or recipient changed. Draft kept.');return false;}
+   const demo=window.OrreryDemo,flags=document.documentElement?.dataset;
+   if(['pending','failed'].includes(flags?.demoSync)||flags?.demo==='on'&&!demo?.on)return false;
+   const review='Send to '+agent+' without images? Ink and other pins stay in the draft.\n\n'+body;
+   if(!window.confirm(demo?.on?demo.mask(review):review)||!stillOk())return false;
+   attachmentController=null;
+   if(phase==='accepted'){phase='editing';receipt=null;}
+   await prepareInput(undefined,false,mode,null,body,{key:storageKey,batch:pins,isCurrent:stillOk,cropPreviews,
+    positions:imageNotes.map(n=>n.id),checkStickers});
+   return phase==='accepted';
+  }
+  // Finish all bounded reads before the first upload.
   for(const note of prepared){
    const region=note.region||imageRegionTarget;
-   if(!note.ink&&!note.visual&&(!note.imageVersion||!Array.isArray(note.box)||!region?.body))continue;
+   if(!note.ink&&!note.visual&&!note.imageVersion)continue;
+   if(note.imageVersion&&(!region?.body||!imageNotes.some(n=>n.id===note.id)||note.ink?.shot))
+    return failed('Could not verify the original image. Draft kept.');
    if(!stillOk()){onError?.('Target changed before sending.');return false;}
    let cropped;
    if(note.ink){
@@ -2222,16 +2943,23 @@ async function sendDocNotes(notes,{agent,path,storageKey,unchanged,isCurrent,ima
      if(!page){onError?.('PDF changed. Check the notes before sending.');return false;}
      cropped=await window.OrreryInk.compose(note.ink,page);
     }else{
-     const base=await cropRegion(region,note,controller.signal,stillOk);
-     if(base.error){onError?.(base.error);return false;}
+     const base=await cropRegion(region,note,controller.signal,stillOk,renewals);
+     if(base.error)return failed(base.error);
      cropped=await window.OrreryInk.compose(note.ink,base.data);
     }
     note.comment=window.OrreryInk.instruction(note.ink,note.comment);
-   }else cropped=note.visual?await window.OrreryMobileVisual.prepare({...note,region},controller.signal):await cropRegion(region,note,controller.signal,stillOk);
-   if(!stillOk())return false;
-   if(cropped.error){onError?.(cropped.error);return false;}
+   }else cropped=note.visual?await window.OrreryMobileVisual.prepare({...note,region},controller.signal):await cropRegion(region,note,controller.signal,stillOk,renewals);
+   if(!stillOk()){onError?.('Draft or recipient changed. Nothing sent.');return false;}
+   if(cropped.error)return failed(cropped.error);
    const cropFile=new File([pngBytes(cropped.data)],note.visual?'frame.png':'crop.png',{type:'image/png'});
-   const marker=await storeAttachment(cropFile,{kind:'image'},()=>({epoch:capability.epoch,choice:target.choice,revision:target.revision}),controller);
+   bytes+=cropFile.size;
+   if(cropFile.size>10*1024*1024||bytes>MAX_ATTACHMENTS*10*1024*1024)return failed('Image batch too large. Draft kept.');
+   const {data,...geometry}=cropped;
+   crops.push({note,cropFile,cropped:geometry});
+  }
+  for(const {note,cropFile,cropped} of crops){
+   if(!stillOk()){onError?.('Draft or recipient changed. Nothing sent.');return false;}
+   const marker=await storeAttachment(cropFile,{kind:'image'},where,controller);
    if(!stillOk()){onError?.('Target changed before sending.');return false;}
    const px=Array.isArray(cropped.pixels)&&cropped.pixels.length===4?cropped.pixels:null;
    if(px&&cropped.orig_width>0&&cropped.orig_height>0){
@@ -2243,25 +2971,22 @@ async function sendDocNotes(notes,{agent,path,storageKey,unchanged,isCurrent,ima
    note.cropRef=marker;
    if(pins)cropPreviews.push({kind:'image',file:cropFile,label:'Crop'});
   }
-  const {body,markers}=quoteApi.formatPins({notes:prepared,...(pins?{summary:text,attachments}:{})});
-  const reply=pins?'':draftText();
-  let wire=[body,...markers].join(' '),bundleMarker='';
-  const candidate=()=>[wire,reply].filter(Boolean).join(' ');
-  if(inputError(candidate())){
-   const file=new File([body],'orrery-document-notes.txt',{type:'text/plain;charset=utf-8'});
-   bundleMarker=await storeAttachment(file,{kind:'file',format:'txt'},()=>({epoch:capability.epoch,choice:target.choice,revision:target.revision}),controller);
-   wire=['Document notes:',bundleMarker,...markers].join(' ');
-  }
-  if(inputError(candidate())||!stillOk()){onError?.(inputError(candidate())||'Draft changed. Try again.');return false;}
+  // Paste preparation must add its notes and resolve original markers before
+  // deciding whether the entire message needs a text attachment.
+  const bundle=pins&&attachments.some(a=>a.paste)?{notes:prepared,summary:text}:null;
+  const {wire,bundleMarker,error}=bundle?{wire:''}:await encodeNotes(
+   quoteApi.formatPins({notes:prepared,...(pins?{summary:text,attachments}:{})}),pins?'':draftText(),
+   file=>storeAttachment(file,{kind:'file',format:'txt'},where,controller));
+  if(error||!stillOk()){onError?.(error||'Draft changed. Try again.');return false;}
   let inkTicket;
-  if(prepared.some(n=>n.ink)&&typeof window.OrreryInk?.claim==='function'){
+  if(!attachments.some(a=>a.paste&&!a.paste.local)&&prepared.some(n=>n.ink)&&typeof window.OrreryInk?.claim==='function'){
    inkTicket=await window.OrreryInk.claim(prepared.map(n=>n.ink),agent);
-   if(!stillOk())return false;
+   if(!stillOk()){onError?.('Draft or recipient changed. Nothing sent.');return false;}
   }
   if(pins){
    attachmentController=null;
    if(phase==='accepted'){phase='editing';receipt=null;}
-   await prepareInput(undefined,false,null,null,wire,{inkTicket,key:storageKey,batch:pins,isCurrent:()=>isCurrent()&&held===draftText()&&!!pinCard(),cropPreviews});
+   await prepareInput(undefined,false,mode,null,wire,{inkTicket,key:storageKey,batch:pins,isCurrent:stillOk,cropPreviews,checkStickers,bundle});
    return phase==='accepted';
   }
   const refValue={kind:'document-notes',agent,path,storageKey,sentIds,wire,inkTicket,bundleMarker,notes:prepared,isCurrent:isCurrent||(()=>true)};
@@ -2487,7 +3212,7 @@ async function request(operation,payload,controller,timeout=8000,steer=false,rel
    throw Object.assign(Error('Request too large. Nothing was sent.'),{session:true});
   const url=relay+'/view/terminal'+(operation?'/'+operation:'');
   const response=upload?await postAttachment(url,body,controller.signal,timeout,controller.progress):await fetch(url,{method:operation?'POST':'GET',
-   headers:{...(operation?{'Content-Type':'application/json'}:{}),...(steer?{[steerHeader]:'1'}:{})},body,
+   headers:{...(operation?{'Content-Type':'application/json'}:{}),...(steer?{[steerHeader]:steer===2?'2':'1'}:{})},body,
    credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal});
   const raw=await response.text();if(new TextEncoder().encode(raw).length>MAX_TERMINAL_RESPONSE)throw Error('unavailable');
   let value=null;
@@ -2540,27 +3265,56 @@ function cancelIntent(){
  // Best effort cancellation never retries commit, and keeps no text or preview.
  request('cancel',{epoch:old.epoch,intent:old.intent},controller,2000,old.mode==='steer').catch(()=>{});
 }
-function stop(why='reader'){activePicker=null;stopCommentDictation();moved=null;clearTimeout(movedTimer);if(voice?.active())voice.close('Recipient changed',why);sendOptions?.close();keyOperation++;keyBusy='';clearTimeout(pollTimer);pollTimer=0;previewController?.abort();previewController=null;olderController?.abort();olderController=null;historyView=false;historyPossible=false;pagingSupported=true;historySnapshot=null;historyOffset=0;historyAtTop=true;historyClipped=false;historyText='';historyPreview=null;forceTail=false;operationController?.abort();operationController=null;attachmentController?.abort();attachmentController=null;attachmentProbeController?.abort();attachmentProbeController=null;attachmentAccess={image:false,file:false};attachmentProbe='';pendingAttachmentSelection?.batch.cancel();pendingAttachmentSelection?.comment?.progress(null);pendingAttachmentSelection?.comment?.onError('Recipient changed.');pendingAttachmentSelection=null;paused=false;checkingView=false;generation++;}
+function stop(why='reader'){pasteSync?.stop();pasteSync=null;activePicker=null;stopCommentDictation();moved=null;clearTimeout(movedTimer);if(voice?.active())voice.close('Recipient changed',why);sendOptions?.close();keyOperation++;keyBusy='';clearTimeout(pollTimer);pollTimer=0;previewController?.abort();previewController=null;olderController?.abort();olderController=null;historyView=false;historyPossible=false;pagingSupported=true;historySnapshot=null;historyOffset=0;historyAtTop=true;historyClipped=false;historyText='';historyPreview=null;forceTail=false;operationController?.abort();operationController=null;attachmentController?.abort();attachmentController=null;attachmentProbeController?.abort();attachmentProbeController=null;attachmentAccess={image:false,file:false};attachmentProbe='';pendingAttachmentSelection?.batch.cancel();pendingAttachmentSelection?.comment?.progress(null);pendingAttachmentSelection?.comment?.onError('Recipient changed.');pendingAttachmentSelection=null;paused=false;checkingView=false;generation++;}
 function clear(){
  checkedPinIntent=null;
  questionSelection={token:null,choices:new Set()};
  effortTurn=permissionTurn=null;stopCommentDictation();if(!voice?.active())voice?.close();keyOperation++;keyBusy='';sessionControls?.close(true);window.OrreryMobilePush?.close();sendFeedback?.reset();replyReference=preparedReference=null;inputObserver?.disconnect();inputObserver=null;readerSwipe=null;composer=false;fastIdentityController?.abort();fastIdentityController=null;fastIdentityAttempted=null;pendingSavedIdentity=null;verifiedByLive=null;stop();cancelIntent();conversation()?.unmount();tab='terminal';name='';baseName='';relayPrefix='';remoteMachine=null;capability=localCapability;selector=null;choices=[];choice=null;target=null;dropDraft();output='';preview=null;previewOK=false;message='';phase='loading';failures=0;closeDetailAtRest=null;closeAnyOpenDetail();clearTimeout(readerToast._hide);readerToast.classList.remove('on');readerToast.textContent='';sheet.replaceChildren();}
+// Only the tablet's side-by-side Reader leaves Orbit interactive.
+let alongside=false;
+function presentReader(){
+ const next=history&&!pane&&Boolean(document.body?.classList?.contains?.('tablet-layout'));
+ if(sheet.open&&next===alongside)return;
+ const focus=sheet.contains?.(document.activeElement)?document.activeElement:null;
+ // Changing modality requires closing the native dialog, not the session.
+ if(sheet.open)sheet.close();
+ alongside=next;
+ if(alongside)sheet.show();else sheet.showModal();
+ focus?.focus({preventScroll:true});
+}
+function syncReaderMode(){
+ // A sticker or another modal above the Reader must stay on top during rotation.
+ if(sheet.open&&!document.querySelector('dialog[open]:not(#terminal-sheet)'))presentReader();
+}
+new MutationObserver(syncReaderMode).observe(document.body,{attributes:true,attributeFilter:['class']});
+document.addEventListener('close',syncReaderMode,true);
+document.addEventListener('keydown',event=>{
+ if(event.key!=='Escape'||event.defaultPrevented||!alongside||!sheet.open||
+    sheet.contains(event.target)||document.querySelector('dialog[open]:not(#terminal-sheet)'))return;
+ event.preventDefault();
+ if(!dismissLayer())close();
+});
 function close(fromBack=false,keepView=false){
  if(pane&&fromBack!==true){pane.close();return;}
  if(!keepView){restoreView=null;forgetView();}
  const entry=backEntry,remove=entry&&window.history.state?.orreryConversation===true,closedName=name,finished=afterClose,restore=previousFocus;
  backEntry=null;previousFocus=afterClose=null;clear();if(sheet.open)sheet.close();
  if(!document.hidden&&!keepView&&finished)finished(closedName);
- else if(!document.hidden&&restore?.isConnected)restore.focus({preventScroll:true});
+ else if(!document.hidden&&restore){
+  if(restore!==document.body&&restore.isConnected&&!restore.disabled&&typeof restore.getClientRects==='function'&&restore.getClientRects().length&&!restore.closest('dialog:not([open]),[inert]'))restore.focus({preventScroll:true});
+  else if(!pane)window.OrreryMobileProfile?.graphToolFocus?.();
+ }
  if(remove&&fromBack!==true)window.OrreryMobileBack?.leave(entry);
 }
 window.addEventListener('popstate',event=>{if(!sheet.open||!backEntry||window.history.state?.orreryEntry===backEntry.id)return;event.stopImmediatePropagation();backEntry=null;close(true);},true);
 function updateEntry(b){
  const profile=window.OrreryMobileProfile;
- const onlyMail=profile?.mailOnly?.(profile.agent(b.dataset.terminalName));
+ const target=OrreryPeople.target(b);
+ if(!target)return;
+ const onlyMail=profile?.mailOnly?.(profile.agent(target));
  const label=onlyMail?'Mail':history?'History':'Terminal';
  b.disabled=!onlyMail&&!(enabled||history);
- const actionLabel='Open '+label+' for '+b.dataset.terminalName;
+ const actionLabel='Open '+label+' for '+(OrreryPeople.masked()?'Agent':target);
  b.title=b.disabled?'Reader unavailable':actionLabel;
  b.setAttribute('aria-label',actionLabel);
  if(b.dataset.entryKind===label)return;
@@ -2570,21 +3324,21 @@ function updateEntry(b){
 }
 function entry(n,cls='',identity=null,mailNode=null){
  if(mailNode){
-  const label='Open Mail history for '+n;
+  const label='Open Mail history for '+(OrreryPeople.masked()?'Agent':n);
   const b=make('button','mail-node-entry icon-button '+cls);
   b.type='button';b.title=label;b.setAttribute('aria-label',label);
   b.innerHTML='<svg class="mobile-icon" aria-hidden="true"><use href="#icon-mail"></use></svg>';
   b.onclick=()=>window.OrreryMobileNodeMail.open(n,b,mailNode);
   return b;
  }
- const b=make('button','terminal-entry icon-button '+cls);b.type='button';b.dataset.terminalName=n;
+ const b=make('button','terminal-entry icon-button '+cls);b.type='button';OrreryPeople.identify(b,n);
  updateEntry(b);
  b.onclick=()=>open(n,identity);return b;
 }
 function entries(){
  if(pane)return;
- q('#attention').querySelectorAll(':scope > .attention-row').forEach(row=>{const n=row.dataset.agentName;if(!n)return;const wrap=make('div','terminal-attention');row.replaceWith(wrap);wrap.append(row,entry(n,'',rowRef(row),rowMailNode(row)));});
- q('#events').querySelectorAll('.status-line').forEach(row=>{const n=row.dataset.agentName;if(n&&!row.querySelector('.terminal-entry,.mail-node-entry'))row.append(entry(n,'',rowRef(row),rowMailNode(row)));});
+ q('#attention').querySelectorAll(':scope > .attention-row').forEach(row=>{const n=OrreryPeople.target(row);if(!n)return;const wrap=make('div','terminal-attention');row.replaceWith(wrap);wrap.append(row,entry(n,'',rowRef(row),rowMailNode(row)));});
+ q('#events').querySelectorAll('.status-line').forEach(row=>{const n=OrreryPeople.target(row);if(n&&!row.querySelector('.terminal-entry,.mail-node-entry'))row.append(entry(n,'',rowRef(row),rowMailNode(row)));});
  document.querySelectorAll('.terminal-entry:not(#terminal-graph-entry)').forEach(updateEntry);
  restoreSavedView();
 }
@@ -2611,19 +3365,24 @@ function livePeerKey(peer){
 async function open(n,identity=null,initialTab=null,onClose=null,verifyIdentity=null){
  if(busy()||sheet.open&&phase==='unknown'||document.hidden)return;
  const profile=window.OrreryMobileProfile,resolved=profile?.target?.(n)||null;
+ if(!verifyIdentity&&window.location?.hash!=='#notify='+n&&
+    keepGraphReader(n,identity,()=>profile?.closeReaderSources?.()))return;
  if(profile?.mailOnly?.(resolved?.agent)){
-  if(window.location.hash==='#notify='+n)consumeNotification();
+  if(window.location?.hash==='#notify='+n)consumeNotification();
   if(!pane&&sheet.open)close();
   profile.showAgentActivity(n,'mail');return;
  }
  if(!(enabled||history))return;
  if(pane&&n!==pane.name){pane.openPeer(n,identity);return;}
+ // Only the top-level Reader owns the roster. A split pane shares its parent's profile.
+ if(!pane)profile?.closeReaderSources?.();
  const opening=!sheet.open;
  const key=livePeerKey(resolved);
  if(!opening&&key&&key===peerCallKey&&n===name&&relayPrefix===resolved.relayPrefix&&
     window.location?.hash==='#notify='+n&&voice?.conversing()&&target&&target.choice===choice?.choice){
   consumeNotification();conversation()?.showLatest?.();void poll();return;
  }
+ revealFoldedReader();
  peerCallKey=key;
  // Keep the entry route while navigating to another agent within this sheet.
  if(opening){previousFocus=document.activeElement;afterClose=onClose;}
@@ -2635,12 +3394,14 @@ async function open(n,identity=null,initialTab=null,onClose=null,verifyIdentity=
  selector=remoteMachine?ref(resolved.agent):ref(identity);
  pendingSavedIdentity=verifyIdentity;
  window.scrollTo({top:0,behavior:'instant'});
- if(opening){readerViewportFramesLeft=READER_VIEWPORT_MAX_FRAMES;sheet.showModal();}
+ if(opening)readerViewportFramesLeft=READER_VIEWPORT_MAX_FRAMES;
+ presentReader();
  // Consume only after the Reader accepts the target, before adding its Back
  // entry so Back cannot resurrect the same notification link.
  if(/^#notify=/.test(window.location?.hash||''))consumeNotification();
  if(opening&&history&&!pane)backEntry=window.OrreryMobileBack?.enter({orreryConversation:true})||{};
  if(history){tab=initialTab==='terminal'&&enabled&&!noTerminal()?'terminal':'conversation';conversation().mount(n,{baseName,relayPrefix,machine:remoteMachine});}
+ syncPastedImages();
  if(pendingSavedIdentity){phase='loading';message='Verifying agent identity…';render();verifyPendingIdentity();return;}
  if(!enabled){phase='history-only';render();return;}
  render();await list();
@@ -3175,6 +3936,34 @@ async function probeAttachments(){
  }
 }
 function renderAttachments(panel){
+ // The first verified preview and later reconnects refresh the same bar in place.
+ const refresh=panel.refreshPrimary;
+ if(refresh)panel.refreshPrimary=()=>{syncPastedImages();refresh();};
+ syncPastedImages();
+ pasteSync?.renderRecovery(panel,make,action);
+ panel.onpaste=event=>{
+  const field=event.target,data=event.clipboardData;
+  if(field.id!=='terminal-text'||event.defaultPrevented||!data)return;
+  const files=Array.from(data.files||[]);
+  if(!files.length)for(const item of Array.from(data.items||[])){
+   const file=item.kind==='file'&&item.getAsFile();
+   if(file)files.push(file);
+  }
+  const images=files.filter(f=>f.type.startsWith('image/')||!f.type&&/\.(png|jpe?g|webp)$/i.test(f.name));
+  if(!images.length)return;
+  event.preventDefault();
+  if(!field.isConnected||field.disabled||field.readOnly)return;
+  const picker=panel.querySelector('#terminal-image-file');
+  const canAttach=picker&&!picker.disabled&&target&&previewOK&&!document.hidden&&
+     !conversation()?.reading?.()&&pasteSync&&!pasteSync.demo();
+  // Keep the caption even when image upload is unavailable.
+  const plain=data.getData('text/plain').split(/\r\n?|\n/).filter(line=>!/^\s*file:\/\//i.test(line)).join('\n');
+  if(plain){
+   field.setRangeText(plain,field.selectionStart,field.selectionEnd,'end');
+   field.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  if(canAttach)uploadAttachments(images,'photo');
+ };
  const batch=!pendingAttachmentSelection?.comment&&pendingAttachmentSelection?.batch;
  if(!attachments.length&&!batch)return;
  const list=make('div','reader-images');list.setAttribute('aria-label','Attachments');
@@ -3183,17 +3972,23 @@ function renderAttachments(panel){
  for(const attachment of attachments){
   const box=make('div','reader-image');
   const caption=attachment.kind==='image'?'Image '+(++imageIndex)+' of '+imageTotal:attachment.label;
-  if(attachment.url){
+  if(attachment.url&&!(attachment.paste&&pasteSync?.demo())){
    const image=make('img','reader-image-thumb');image.src=attachment.url;image.alt='Attached image '+imageIndex;box.append(image);
+   if(attachment.paste)void pasteSync?.decorate(attachment,image);
   }else{
    const icon=make('span','reader-file-mark');icon.innerHTML='<svg class="mobile-icon" aria-hidden="true"><use href="#icon-file"/></svg>';box.append(icon);
   }
   const label=make('span','reader-attachment-label',caption);label.title=caption;box.append(label);
+  if(attachment.paste&&pasteSync&&!pasteSync.demo()){
+   const notice=pasteSync.label(attachment.paste);
+   if(notice){label.textContent+=' · '+notice;label.style.whiteSpace='normal';}
+  }
   const remove=action('×','reader-image-remove',()=>{
+   if(attachment.paste&&pasteSync)return void pasteSync.remove(attachment);
    attachments=attachments.filter(value=>value!==attachment);if(attachment.url)URL.revokeObjectURL(attachment.url);render();
   });
   remove.setAttribute('aria-label',attachment.kind==='image'?'Remove attached image '+imageIndex:'Remove '+caption);
-  remove.disabled=!!attachmentController;box.append(remove);
+  remove.disabled=!!attachmentController||!!attachment.paste?.removing||busy();box.append(remove);
   list.append(box);
  }
  if(batch)batch.rows(list);
@@ -3436,7 +4231,13 @@ function uploadAttachments(files,source,comment=null,held=attachmentRecipient())
    if(!validText(draft)||!validText(inputText(draft)))throw Error(type.kind+'_text_too_large');
   }
   return {kind:type.kind,marker,uploaded:Date.now(),...(comment?{}:{file})};
- },item=>{if(comment)comment.onAdded(item);else attachments.push(item);},()=>{
+ },item=>{
+  if(comment)comment.onAdded(item);
+  else{
+   attachments.push(item);
+   if(item.kind==='image'&&item.file){item.pasteEligible=true;pasteSync?.add(item);}
+  }
+ },()=>{
   if(!current())return;
   if(!batch.jobs.length){pendingAttachmentSelection=null;if(!comment)attachmentLost=false;}
   if(comment)comment.progress(current()?batch:null);
@@ -3454,18 +4255,15 @@ function currentSteerTarget(value=text){
  if(capability?.steer!==true||!sheet.open||document.hidden||agent?.running!==true||
     agent.state!=='work'||!steerHarnesses.has(agent.harness))return null;
  const key=JSON.stringify([generation,capability.epoch,name,choice?.choice,target?.revision,selector]);
- const normalized=lineEndings(value),draft=normalized.trim();
+ const draft=value.replace(/\r\n/gu,'\n');
  let reason='';
  if(agent.stale)reason='Agent status is stale. Wait for a fresh update.';
  else if(!previewOK||failures||!choice||target?.choice!==choice.choice)reason='Wait for a verified terminal preview.';
  else if(preview?.question||preview?.approval)reason='Resolve the pending question or approval first.';
- else if(attachments.length||attachmentController||pendingAttachmentSelection)reason='Remove attachments to send to the current turn.';
- else if(replyReference)reason='Remove the reference reply to send to the current turn.';
- else if(pinCard())reason='Use Queue to send comments.';
- else if(!draft)reason='Type a message first.';
- else if(/\n/u.test(normalized))reason='Use a single line for the current turn.';
- else if(/^[\/!$>]/u.test(draft))reason='Send commands using Queue.';
- else if(/[\p{Cc}\p{Cf}\p{Cs}]/u.test(draft))reason='Remove unsupported control or formatting characters.';
+ else if(attachmentController||pendingAttachmentSelection||attachmentLost)reason='Wait for attachments to finish.';
+ else if(!draft.trim()&&!attachments.length&&!replyReference&&!pinCard())reason='Type a message first.';
+ else if(/^[\/!$>]/u.test(draft.trimStart()))reason='Send commands using Queue.';
+ else if(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(draft.replace(/\n/gu,'')))reason='Remove unsupported control or formatting characters.';
  else if(new TextEncoder().encode(draft).length>4096)reason='Shorten the message to 4096 bytes or fewer.';
  return {key,draft,reason};
 }
@@ -3536,12 +4334,15 @@ function makeSendOptions(primary){
 sheet.addEventListener('pointerdown',event=>{choosing=false;if(!sendOptions?.host.contains(event.target))sendOptions?.close();});
 function canQueueNatively(draft){
  const harness=window.OrreryMobileAgent?.forName(name)?.harness;
- return agentWorking()&&nativeQueueHarnesses.has(harness)&&!attachments.length&&!replyReference&&
-  !!draft&&draft===draft.trim()&&!/^[\/!$>]|[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(draft);
+ return agentWorking()&&nativeQueueHarnesses.has(harness)&&validText(draft)&&
+  !/^[\/!$>]/u.test(draft.trimStart())&&!/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(draft.replace(/\n/gu,''));
 }
 async function nativeQueueRequest(action,p,choice,controller){
+ if(action!=='queue'&&!p.queueId)return 'refused';
  try{
-  const result=await request('queue',{epoch:p.epoch,action,choice,revision:p.target.revision,text:p.text,inkTicket:action==='queue'?p.inkTicket:undefined},controller,6000);
+  const result=await request('queue',{epoch:p.epoch,action,choice,revision:p.target.revision,text:p.text,queueId:p.queueId,inkTicket:action==='queue'?p.inkTicket:undefined},controller,6000,2);
+  if(action==='queue')p.queueId=result.queueId;
+  else if(result.state==='accepted'&&result.queueId!==p.queueId)return 'unknown';
   if(action==='queue'&&result.state==='refused')p.error=result.error;
   if(action==='queue'&&(p.voiceSend||p.converse)&&p.pending)p.pending.commitMs=result.commit_received_ms;
   return ['accepted','refused'].includes(result.state)?result.state:'unknown';
@@ -3576,7 +4377,7 @@ async function prepareInput(option,fromApproval=null,mode=null,voiceGuard=null,v
  if(pendingAttachmentSelection?.batch.explain())return;
  if(!identityVerified()||attachmentController)return;
  const card=!pins&&!fromApproval&&!voiceGuard&&option===undefined&&pinCard();
- if(card)return card.sendPins();
+ if(card)return card.sendPins(mode);
  if(!canSubmit())return;
  if(!pins&&!preview?.question&&!preview?.approval&&mode!=='steer'&&!voiceGuard&&modelSwitch?.holds()&&(draftText()||isNotesDraft()||modelSwitch.empty())){
   if(attachments.length||isNotesDraft()){message=isNotesDraft()?'Document notes cannot go with a model switch. Send them after it.':'Files cannot go with a model switch. Send them after it.';render();return;}
@@ -3587,7 +4388,7 @@ async function prepareInput(option,fromApproval=null,mode=null,voiceGuard=null,v
  // Converse goes on after a message or an answer sent by hand.
  if(!voiceGuard&&!voice?.conversing())voice?.close();
  const steer=mode==='steer';
- const steerTarget=steer?currentSteerTarget(voiceWire??text):null;
+ const steerTarget=steer?currentSteerTarget(voiceGuard?voiceWire:text):null;
  if(steer&&(!steerTarget||steerTarget.reason))return;
  if(preview?.approval&&!fromApproval)return;
  if(preview?.approval?.state==='terminal')return;
@@ -3603,25 +4404,62 @@ async function prepareInput(option,fromApproval=null,mode=null,voiceGuard=null,v
  if(phase==='refused'){cancelIntent();sendFeedback?.reset();}
  composer=false;
  clearTimeout(pollTimer);previewController?.abort();previewController=null;
- const draft=steer?steerTarget.draft:question?(selected.length?selected.map(item=>item.label).join(' · '):preview?.approval?(question.choices.find(item=>item.id===option)?.label||''):text):voiceWire??inputText();
- const destination=replyDestination(),held=inputText(),typed=text;
+ let draft=question?(selected.length?selected.map(item=>item.label).join(' · '):preview?.approval?(question.choices.find(item=>item.id===option)?.label||''):text):voiceWire??inputText();
+ const held=inputText(),typed=text,destination=replyDestination();
+ const expanded=steer&&!!(pins||attachments.length||replyReference||draft!==draft.trim()||/[\r\n]/u.test(typed));
+ if(steer){
+  draft=voiceWire??inputText([steerTarget.draft,...attachments.map(a=>a.marker)].filter(Boolean).join(' '));
+  draft=draft.replace(/\r\n/gu,'\n');
+ }
  const g=generation,t=target,reference=pins?null:replyReference,controller=new AbortController();operationController=controller;phase='preparing';render();
  let reconnect=false;
  try{
+  let pasted;
+  if(attachments.some(a=>a.paste)){
+   if(!pasteSync||pins?.positions)throw Error('changed');
+   const notes=pins?.batch?.notes||reference?.value?.notes||[];
+   const ids=notes.flatMap(n=>n.ink?.items?.map(a=>a.uid).filter(Boolean)||[]);
+   const upload=(file,type={kind:'image'})=>storeAttachment(file,type,()=>{
+    if(controller.signal.aborted||g!==generation||!identityVerified()||target!==t)throw Error('changed');
+    return {epoch:capability.epoch,choice:t.choice,revision:t.revision};
+   },controller);
+   pasted=await pasteSync.prepare(draft,upload,ids,notes.reduce((count,n)=>count+
+     (n.attachments?.length||0)+(n.ink||n.imageVersion||n.visual?1:0),0),pins?.bundle);
+   if(pasted.formatted){
+    const encoded=await encodeNotes(pasted.formatted,'',file=>upload(file,{kind:'file',format:'txt'}));
+    if(encoded.error||!pasted.unchanged())throw Error('changed');
+    pasted.wire=encoded.wire;
+   }
+   draft=pasted.wire;
+   if(!validText(draft)||g!==generation||controller.signal.aborted)throw Error('changed');
+  }
+  // A paste bundle has no wire text until its notes and original markers are resolved.
+  if(steer){
+   if(expanded&&/^[/>]/u.test(draft.trimStart()))draft='Review:\n'+draft;
+   if(!validText(draft)||/^[\/!$>]/u.test(draft.trimStart())||/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(draft.replace(/\n/gu,''))){
+    phase='editing';message='Current turn requires a safe message within 4096 bytes. Draft kept.';render();return;
+   }
+  }
   const data=await request('prepare',{epoch:capability.epoch,choice:t.choice,revision:t.revision,text:draft,
-   ...(answer?{question:answer}:{}),...(steer?{mode}:{})},controller,8000,steer);
+   ...(answer?{question:answer}:{}),...(steer?{mode}:{})},controller,8000,expanded?2:steer);
   if(g!==generation||!sheet.open||document.hidden)return;
   if(data.state!=='prepared'||data.text!==draft||data.mode!==(steer?mode:undefined)||data.expires_in!==30||data.target?.revision!==t.revision||data.target?.choice!==t.choice||data.target?.name!==(baseName||name))throw Error('unavailable');
-  const queueCapability=!pins&&!voiceGuard&&!steer&&!answer&&canQueueNatively(draft)&&
-   await request('queue',{epoch:data.epoch,action:'capability'},controller,2500).catch(()=>null);
+  // Retain the ordinary receipt for notes on readers without Steer support.
+  const queueCapability=!voiceGuard&&!steer&&!answer&&(!pins||capability?.steer===true)&&canQueueNatively(draft)&&
+   await request('queue',{epoch:data.epoch,action:'capability'},controller,2500,2).catch(()=>null);
   if(g!==generation||!sheet.open||document.hidden)return;
+  if(pins?.checkStickers&&!await pins.checkStickers(controller.signal))throw Error('changed');
+  if(g!==generation||controller.signal.aborted||!sheet.open||document.hidden)return;
   const prompt=preview?.question||preview?.approval;
   if(!previewOK||!identityVerified()||destination!==replyDestination()||data.epoch!==t.epoch||
      reference!==replyReference||!referenceCurrent(reference)||pins&&!pins.isCurrent()||
      text!==typed||inputText()!==held||question?.token!==prompt?.token||
      choice?.choice!==t.choice||data.target.pane_label!==choice.pane_label||hasPanePicker()&&!choice.pane_label)
    throw Error('changed');
-  preparedReference=reference;prepared=Object.freeze({...data,pins,retry,approvalTell:Boolean(fromApproval?.tell||fromApproval?.other),question:Boolean(answer),keepText:!!selected.length,nativeQueue:queueCapability?.native_queue===true,target:Object.freeze({...data.target})});
+  const pasteTicket=pasted&&await pasted.claim();
+  if(pasted&&(!pasted.unchanged()||g!==generation||controller.signal.aborted||!identityVerified()||
+     destination!==replyDestination()||text!==typed||held!==inputText()||pins&&!pins.isCurrent()))throw Error('changed');
+  preparedReference=reference;prepared=Object.freeze({...data,pasted,pasteTicket,pins,retry,expanded,typed,held,approvalTell:Boolean(fromApproval?.tell||fromApproval?.other),question:Boolean(answer),keepText:!!selected.length,nativeQueue:queueCapability?.native_queue===true,target:Object.freeze({...data.target})});
   reviewUntil=Date.now()+data.expires_in*1000;receipt=null;phase='review';message='';
   if(voiceGuard){
    if(voiceGuard())return prepared;
@@ -3631,7 +4469,7 @@ async function prepareInput(option,fromApproval=null,mode=null,voiceGuard=null,v
   render();
   const identity=prepared;expiryTimer=setTimeout(()=>{if(prepared!==identity||document.hidden)return;cancelIntent();phase='editing';message='Resend expired. Try again.';render();},data.expires_in*1000);
  }catch(error){if(g===generation&&sheet.open){
-  prepared=null;phase='editing';message=question?'The request could not be verified. Nothing sent.':error.message==='changed'?'Draft or recipient changed. Nothing sent.':'Could not verify the input or pane. Nothing sent.';
+  prepared=null;phase='editing';message=expanded?'Could not verify expanded Steer. Check terminal support. Draft kept.':question?'The request could not be verified. Nothing sent.':error.message==='changed'?'Draft or recipient changed. Nothing sent.':'Could not verify the input or pane. Nothing sent.';
   reconnect=!(voiceGuard&&steer);render();
  }}
  finally{if(g===generation&&operationController===controller){operationController=null;if(reconnect)poll(true,true);else schedulePoll();}}
@@ -3639,10 +4477,10 @@ async function prepareInput(option,fromApproval=null,mode=null,voiceGuard=null,v
 async function send(voiceSend=false){
  if(!identityVerified()||phase!=='review'||!prepared||!previewOK)return;
  const steer=prepared.mode==='steer',steerTarget=steer?currentSteerTarget(voiceSend===true?prepared.text:text):null;
- if(steer&&(!steerTarget||steerTarget.reason||steerTarget.draft!==prepared.text)){
+ if(steer&&(!steerTarget||steerTarget.reason||text!==prepared.typed||inputText()!==prepared.held)){
   cancelIntent();phase='editing';message='Current turn is no longer available.';render();return;
  }
- if(!referenceCurrent(preparedReference)){cancelIntent();phase='editing';message='';render();return;}
+ if(prepared.pasted&&!prepared.pasted.unchanged()||!referenceCurrent(preparedReference)){cancelIntent();phase='editing';message='';render();return;}
  if(Date.now()>=reviewUntil||prepared.epoch!==target?.epoch||
     prepared.target.choice!==target.choice||prepared.target.revision!==target.revision){
   cancelIntent();phase='editing';message='Pane changed. Check the pane and try again.';render();return;
@@ -3658,20 +4496,27 @@ async function send(voiceSend=false){
   const {key,batch}=pins;
   const api=window.OrreryMobileDocComments;
   const stale=api.expiredAttachment({notes:batch.notes,attachments});
-  const pending={epoch:prepared.epoch,intent:prepared.intent,revision:prepared.target.revision};
-  if(stale||!pins.isCurrent()||batch.pending||!api.writeDraft(key,{...batch,pending},false)){
+  const pending={epoch:prepared.epoch,intent:prepared.intent,revision:prepared.target.revision,mode:prepared.mode,nativeQueue:prepared.nativeQueue,positions:pins.positions};
+  const saved={...batch,pending};
+  if(stale||!pins.isCurrent()||batch.pending||!api.writeDraft(key,saved,false)){
    cancelIntent();phase='editing';message=stale||'Draft changed or storage unavailable. Nothing sent.';render();conversation()?.refreshPins();return;
   }
+  pins.savedVersion=saved.version;
  }
  sendFeedback?.begin(q('#terminal-review'));
  const box=q('#terminal-text')?.getBoundingClientRect();
  const origin=box&&{top:box.top,right:box.right,width:box.width};
  const plain=lineEndings(text).replace(/\n+$/u,'');
  const display=pins?{direct:true,text:prepared.text,attachments:[...attachments,...pins.cropPreviews]}:{choice:prepared.target.choice,direct:true,text:steer||voiceSend===true?attachments.reduceRight((all,{marker})=>all.slice(0,-marker.length-1),prepared.text):inputText(plain,isNotesDraft()?plain:draftText()),attachments:attachments.map(({kind,label,file,marker})=>({kind,label,file,marker}))};
+ if(prepared.pasted?.previews.length){
+  display.text=prepared.pasted.formatted?.body??prepared.text;
+  display.attachments.push(...prepared.pasted.previews);
+ }
  const draft={text,reference:replyReference,attachments:attachments.map(({url,...attachment})=>attachment)};
- const p={pins,inkTicket:pins?.inkTicket||preparedReference?.value?.inkTicket,epoch:prepared.epoch,intent:prepared.intent,confirmation:prepared.confirmation,target:prepared.target,
+ const p={pins,expanded:prepared.expanded,pasted:prepared.pasted,inkTicket:prepared.pasteTicket||pins?.inkTicket||preparedReference?.value?.inkTicket,epoch:prepared.epoch,intent:prepared.intent,confirmation:prepared.confirmation,target:prepared.target,
   text:prepared.text,mode:prepared.mode,voiceSend:voiceSend===true,converse:voiceSend!==true&&!!voice?.conversing(),nativeQueue:prepared.nativeQueue,origin,at:Date.now(),display,draft,pending:null,question:prepared.question,
   approvalTell:prepared.approvalTell};
+ prepared.pasted?.pending();
  if(!prepared.keepText)dropDraft();
  prepared=null;preparedReference=replyReference=null;receipt=p;
  clearTimeout(expiryTimer);clearTimeout(pollTimer);previewController?.abort();previewController=null;
@@ -3689,16 +4534,23 @@ async function send(voiceSend=false){
    if(g!==generation||!sheet.open||document.hidden)return;
    phase=result;showSendReceipt(p);return;
   }
-  const result=await request('commit',{epoch:p.epoch,intent:p.intent,confirmation:p.confirmation,inkTicket:p.inkTicket},controller,7000,p.mode==='steer');
+  const result=await request('commit',{epoch:p.epoch,intent:p.intent,confirmation:p.confirmation,inkTicket:p.inkTicket},controller,7000,p.expanded?2:p.mode==='steer');
   if(g!==generation||!sheet.open||document.hidden)return;
   if(result.intent!==p.intent||result.mode!==p.mode||result.target?.revision!==p.target.revision)throw Error('unavailable');
   // A status lookup must never dispatch. Only the original, pre-paste
   // refusal can switch the prepared text to the same verified pane.
   const harness=window.OrreryMobileAgent?.forName(name)?.harness;
-  if(steer&&result.state==='refused'&&(result.error==='steer-turn-ended'||
+  if(steer&&!p.expanded&&result.state==='refused'&&(result.error==='steer-turn-ended'||
      result.error==='steer-unavailable'&&steerHarnesses.has(harness)&&harness!=='hermes')&&
      result.target.choice===p.target.choice&&p.epoch===target?.epoch&&p.target.choice===target.choice&&
      p.target.revision===target.revision&&identityVerified()&&previewOK&&!preview?.question&&!preview?.approval){
+   const support=await request('queue',{epoch:p.epoch,action:'capability'},controller,2500,2).catch(()=>null);
+   if(g!==generation||!sheet.open||document.hidden)return;
+   if(!support?.native_queue||support.epoch!==p.epoch||!identityVerified()||!previewOK||
+      target?.epoch!==p.epoch||target.choice!==p.target.choice||target.revision!==p.target.revision||
+      preview?.question||preview?.approval){
+    p.error=result.error;phase='refused';showSendReceipt(p);return;
+   }
    p.fallback=result.error!=='steer-turn-ended';
    if(p.fallback)p.queueNotice=harness==='claude'?"Couldn't interrupt · Queued":"Couldn't interrupt. Queued for after this turn.";
    p.nativeQueue=true;
@@ -3709,7 +4561,7 @@ async function send(voiceSend=false){
   if((p.voiceSend||p.converse)&&p.pending){
    p.pending.commitMs=result.commit_received_ms;
   }
-  if(p.voiceSend)p.error=result.error;
+  if(p.voiceSend||p.mode==='steer')p.error=result.error;
   phase=result.state==='accepted'?'accepted':result.state==='refused'||result.state==='cancelled'||result.state==='expired'?'refused':'unknown';
   showSendReceipt(p);
  }catch(_){if(g===generation&&sheet.open){phase=commitStarted?'unknown':'refused';showSendReceipt(p);}}
@@ -3718,7 +4570,12 @@ async function send(voiceSend=false){
 function settlePins(key,intent,state,version){
  const api=window.OrreryMobileDocComments,batch=api.readDraft(key);
  if(batch.pending?.intent!==intent||version!==undefined&&batch.version!==version)return;
- if(state==='accepted')api.writeDraft(key,{...batch,notes:[],pending:undefined});
+ if(state==='accepted'){
+  const ids=batch.pending.positions;
+  const notes=ids?batch.notes.flatMap(n=>!ids.includes(n.id)?[n]:
+   n.ink||n.attachments?.length?[{...n,comment:''}]:[]):[];
+  api.writeDraft(key,{...batch,notes,pending:undefined});
+ }
  else if(['refused','cancelled','expired'].includes(state)){
   delete batch.pending;api.writeDraft(key,batch);
  }
@@ -3755,7 +4612,8 @@ async function checkPins(key,pending,report,automatic=false){
  }catch(_){if(!automatic)report('Receipt unavailable. Check the terminal.');}
 }
 function showSendReceipt(p){
- if(p.pins)settlePins(p.pins.key,p.intent,phase);
+ p.pasted?.settle(phase);
+ if(p.pins)settlePins(p.pins.key,p.intent,phase,p.pins.savedVersion);
  const accepted=phase==='accepted';
  if(accepted&&p.inkTicket)window.dispatchEvent(new CustomEvent('ink-taken',{detail:p.inkTicket}));
  const rv=p.draft?.reference?.value;
@@ -3799,7 +4657,7 @@ async function status(){
  try{const result=await request('status',{epoch:p.epoch,intent:p.intent},controller,8000,p.mode==='steer');
   if(g!==generation||!sheet.open)return;
   if(result.intent!==p.intent||result.mode!==p.mode||result.target?.revision!==p.target.revision)throw Error('unavailable');
-  if(p.voiceSend)p.error=result.error;
+  if(p.voiceSend||p.mode==='steer')p.error=result.error;
   phase=result.state==='accepted'?'accepted':result.state==='refused'||result.state==='cancelled'||result.state==='expired'?'refused':'unknown';
   showSendReceipt(p);
  }catch(_){if(g===generation&&sheet.open){message='Receipt unavailable. Input was not sent again.';render();}}
@@ -3825,10 +4683,13 @@ function checkReaderViewport(){
  });
 }
 function resizeSheet(){
- if(!sheet.open)return;
+ if(!sheet.open||document.documentElement.hasAttribute('data-workspace-compose-overlay'))return;
  const v=window.visualViewport,bounds=history&&standaloneViewport?standaloneReaderBounds():null;
  const h=bounds?.height||v?.height||innerHeight;
- sheet.style.height=(history?h:Math.min(1040,Math.max(120,h-(h<610?8:12))))+'px';sheet.style.maxHeight=(history?h:Math.max(120,h-8))+'px';
+ sheet.style.height=(history?h:Math.min(1040,Math.max(120,h-(h<610?8:12))))+'px';
+ // The tablet split can disappear before this resize handler runs. Never let
+ // the previous height temporarily expand the Reader and scroll a PDF back.
+ sheet.style.maxHeight=history?`min(100dvh, ${h}px)`:Math.max(120,h-8)+'px';
  if(bounds){
   const root=document.documentElement;
   if(root.clientWidth!==readerWidth){readerWidth=root.clientWidth;readerRestHeight=0;}
@@ -4001,7 +4862,7 @@ function checkingSettings(){
  sheet.querySelector('.reader-summary')?.refreshEffort?.();
  if(permissionTurn||effortTurn?.until)return relayPrefix?'peer':'local';
 }
-function wireRuntime(runtime,detail,toast){
+function wireRuntime(runtime,detail,toast,trigger){
  if(runtime.dataset.wired)return;
  runtime.dataset.wired='true';
  const profile=window.OrreryMobileProfile;
@@ -4292,7 +5153,7 @@ function wireRuntime(runtime,detail,toast){
   // Let the fade finish before the panel leaves the accessibility tree.
   clearTimeout(detail._hide);detail._hide=setTimeout(()=>{
    if(!detail.hasAttribute('data-open'))detail.hidden=true;},220);
-  if(focus&&runtime.isConnected)runtime.focus({preventScroll:true});
+  if(focus&&trigger.isConnected)trigger.focus({preventScroll:true});
   return true;
  };
  runtime._refreshRuntimeDetail=()=>{
@@ -4347,11 +5208,11 @@ function wireRuntime(runtime,detail,toast){
   }
  };
  let pressed=false,pressTimer=0;
- runtime.addEventListener('pointerdown',()=>{
+ trigger.addEventListener('pointerdown',()=>{
   pressed=false;clearTimeout(pressTimer);
   pressTimer=setTimeout(()=>{pressed=true;},450);
  });
- for(const type of ['pointerup','pointerleave','pointercancel'])runtime.addEventListener(type,()=>clearTimeout(pressTimer));
+ for(const type of ['pointerup','pointerleave','pointercancel'])trigger.addEventListener(type,()=>clearTimeout(pressTimer));
  runtime.addEventListener('click',()=>{
   // The release after a hold is the gesture the clipboard needs.
   if(pressed){pressed=false;void copyRaw();return;}
@@ -4423,13 +5284,28 @@ function readerBar(){
  }
  const icons={conversation:['Conversation','M3 4h6l3 2 3-2h6v15h-6l-3 2-3-2H3z M12 6v15'],terminal:['Terminal','m5 7 5 5-5 5 M13 17h6'],close:['Close Conversation','m6 6 12 12 M18 6 6 18']};
  const tools=make('div','reader-tools');
+ const owner=pane?.parent||window;
+ const phone=owner.document.body.matches('[data-phone-shell],.tablet-layout')&&!pane?.sticker&&!!tools.showPopover;
+ bar.toggleAttribute('data-compact',phone);
+ if(phone){
+  if(!pane&&!window.OrreryPeople.masked()){
+   title.setAttribute('aria-label',shortName);
+   window.OrreryPeople.fitNames.observe(title);
+  }
+  title.tabIndex=0;title.title=runtime.title;title.setAttribute('role','button');
+  title.onclick=e=>{e.stopPropagation();runtime.click();};
+  title.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();title.click();}};
+ }
  for(const value of ['conversation','terminal','close']){
   if(value==='terminal'&&(!enabled||noTerminal()))continue;
   const finds=value==='conversation'&&tab===value&&conversation()?.findBox?.();
   const [label,path]=finds?['Find in conversation','m21 21-4.3-4.3M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0']:icons[value],b=action('','reader-icon '+(value==='close'?'terminal-close':''),()=>value==='close'?(tab==='conversation'&&conversation()?.dismissPreview?.()?undefined:close()):value===tab&&finds?conversation().find():switchTab(value));b.setAttribute('aria-label',label);b.title=label;
   const svg=document.createElementNS('http://www.w3.org/2000/svg','svg'),line=document.createElementNS('http://www.w3.org/2000/svg','path');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');line.setAttribute('d',path);svg.append(line);b.append(svg);
   if(['conversation','terminal'].includes(value)){b.dataset.tab=value;b.setAttribute('aria-pressed',String(tab===value));b.disabled=busy();}
-  if(value==='terminal'&&tab==='conversation'&&tools.showPopover)tools.append(b);else bar.append(b);
+  if(phone&&value==='close'){
+   line.setAttribute('d','M15 5l-7 7 7 7');bar.prepend(b);
+  }else if(phone||value==='terminal'&&tab==='conversation'&&tools.showPopover)tools.append(b);
+  else bar.append(b);
   if(finds)bar.append(finds);
  }
  const bell=window.OrreryMobilePush?.button(name);
@@ -4440,7 +5316,13 @@ function readerBar(){
   if(unavailable)bell.title='Notifications unavailable. Check connection and sharing.';
   tools.append(bell);
  }
- if(!pane){const add=window.OrreryMobileWorkspace?.readerEntry(name,selector);if(add)tools.append(add);}
+ if(!pane){
+  const add=window.OrreryMobileWorkspace?.readerEntry(name,selector);
+  if(add)(phone?bar:tools).append(add);
+ }else if(phone&&pane.add){
+  const add=action('＋','reader-icon reader-add',pane.add);
+  add.setAttribute('aria-label','Add agents');bar.append(add);
+ }
  if(!tools.showPopover){
   for(const tool of Array.from(tools.children))bar.insertBefore(tool,bar.lastElementChild);
  }else if(tools.childElementCount||tab==='conversation'){
@@ -4449,9 +5331,19 @@ function readerBar(){
   tools.id='reader-tools';tools.setAttribute('popover','auto');
   more.setAttribute('popovertarget',tools.id);
   for(const tool of tools.children){
-   const label=tool===bell?'Notifications':tool.dataset.tab?'Terminal':'Workspace';
+   const label=tool===bell?'Notifications':tool.dataset.tab?tool.title:'Workspace';
    tool.append(make('span','',label));
    if(!tool.title)tool.title=label;
+  }
+  if(phone){
+   const usage=action('Usage','reader-icon usage-card',()=>owner.OrreryUsage.open(more));
+   usage.append(make('span','provider-grid'));
+   tools.append(usage);
+   for(const [id,text] of [['model-open','Machine resources'],['mobile-theme','Theme']]){
+    const target=owner.document.getElementById(id);
+    if(target)tools.append(action(text,'reader-icon',()=>target.click()));
+   }
+   if(pane?.alongside)tools.append(action('Graph and agent panes','reader-icon',pane.alongside));
   }
   const sound=make('input');
   if(tab==='conversation'){
@@ -4461,14 +5353,18 @@ function readerBar(){
    label.append(sound,make('span','','Pen wheel sound'));tools.append(label);
   }
   tools.ontoggle=()=>{
+   if(phone&&tools.matches(':popover-open')){
+    owner.OrreryUsage?.summary(tools.querySelector('.provider-grid'));
+    owner.OrreryUsage?.acknowledge();
+   }
    try{sound.checked=localStorage.getItem('orrery.pen.sound')!=='0';}catch{}
    window.OrreryMobileBack?.sync();
   };
   tools.addEventListener('click',e=>{if(e.target.closest('button')&&tools.matches(':popover-open'))tools.hidePopover();},true);
-  bar.insertBefore(more,bar.lastElementChild);bar.append(tools);
+  if(phone)bar.append(more);else bar.insertBefore(more,bar.lastElementChild);bar.append(tools);
  }
  // The summary is a pressable line under the name; its detail hangs from it.
- bar.append(runtime);sheet.prepend(bar,detail,toast);wireRuntime(runtime,detail,toast);
+ bar.append(runtime);sheet.prepend(bar,detail,toast);wireRuntime(runtime,detail,toast,phone?title:runtime);
  // Paint after the bar is in the dialog so the sheet learns it has a second line.
  window.OrreryMobileProfile?.paintRuntime?.(runtime);
  queueMicrotask(()=>{conversation()?.refreshActivity?.();refreshOutput();});
@@ -4751,6 +5647,7 @@ function readerInputBar(){
  if(typeof ResizeObserver!=='undefined'){inputObserver=new ResizeObserver(()=>layoutInputBar(panel));inputObserver.observe(panel);}
 }
 function queueRefusal(fallback){
+ if(receipt?.error==='steer-reopen')return 'Reopen this agent to enable Steer.';
  if(!receipt?.nativeQueue)return fallback;
  switch(receipt.error){
   case 'editor-not-empty':return 'The terminal message box already contains a draft.';
@@ -4781,7 +5678,10 @@ function render({restoreFocus=true}={}){
  inputObserver?.disconnect();inputObserver=null;
  const active=conversation()?.element();
  const kept=history&&tab==='conversation'&&sheet.contains(active)&&active?.querySelector('.conversation-preview')&&active.parentElement;
- const focus=document.activeElement,hadFocus=restoreFocus&&focus&&sheet.contains?.(focus)&&!(kept&&active.contains(focus));if(hadFocus){sheet.tabIndex=-1;sheet.focus({preventScroll:true});}
+ const focus=document.activeElement,hadFocus=restoreFocus&&focus&&sheet.contains?.(focus)&&!(kept&&active.contains(focus));
+ // A photo can finish registering while the user is replacing the caption.
+ const selection=hadFocus&&focus.id==='terminal-text'&&[focus.selectionStart,focus.selectionEnd,focus.selectionDirection];
+ if(hadFocus){sheet.tabIndex=-1;sheet.focus({preventScroll:true});}
  const previous=q('#terminal-output');
  // Sending and editing rebuild the sheet for the same pane. Choosing a pane and
  // reopening clear output first, so their new preview still opens at its tail.
@@ -4795,7 +5695,12 @@ function render({restoreFocus=true}={}){
   for(const child of [...sheet.children])if(child!==kept)child.remove();
   for(const child of [...kept.children])if(child!==active)child.remove();
  }else sheet.replaceChildren();
- if(hadFocus)queueMicrotask(()=>{if(focus.isConnected)focus.focus({preventScroll:true});else if(focus.id)q('#'+focus.id)?.focus({preventScroll:true});});
+ if(hadFocus)queueMicrotask(()=>{
+  const next=focus.isConnected?focus:focus.id&&q('#'+focus.id);
+  if(!next)return;
+  next.focus({preventScroll:true});
+  if(selection&&next!==focus&&next.value===focus.value)next.setSelectionRange(...selection);
+ });
  const reading=tab==='conversation';
  sheet.classList.toggle('reader-fullscreen',history);
  if(history)readerBar();else{
@@ -4813,8 +5718,17 @@ function render({restoreFocus=true}={}){
  }
  const scroll=kept||make('div','terminal-scroll'+(reading?' conversation-mode':history?' reader-terminal':''));
  if(!kept)sheet.append(scroll);
+ if(!reading&&pane?.ready&&!pane.sticker){
+  // Terminal states render synchronously below, including the initial pane search.
+  const ready=pane.ready;pane.ready=null;
+  queueMicrotask(ready);
+ }
  if(reading){
   const view=active||conversation()?.mount(name,{baseName,relayPrefix,machine:remoteMachine});if(view){if(!kept)scroll.append(view);queueMicrotask(()=>{conversation()?.restore();if(focus?.isConnected&&hadFocus)focus.focus({preventScroll:true});});}
+  if(view&&pane&&!pane.sticker&&pane.ready){
+   const ready=pane.ready;pane.ready=null;
+   ready();
+  }
   if(pane?.sticker&&pane.ready){
    const ready=pane.ready;pane.ready=null;
    queueMicrotask(()=>ready(conversation(),baseName,relayPrefix));
@@ -4954,6 +5868,7 @@ function invalidateDocNotes(storageKey){
 }
 function hasPins(key){
  if(!key||key!==pinKey())return false;
+ if(window.OrreryMobileDocComments?.hasUnsavedPins?.(key))return true;
  try{
   if(localStorage.getItem(key))return true;
   // Drafts saved before instance IDs were normalized may use a dashed UUID.
@@ -4978,16 +5893,43 @@ function currentIncarnation(){
  if(inst&&id)return inst+':'+id;
  return (relayPrefix||remoteMachine?.slug||'')+':'+(target?.epoch||'');
 }
-window.OrreryMobileTerminal={bindView,restoringPeer:()=>!document.hidden&&restoreView?.agent.includes('@'),checkingSettings,permissionRow:pendingPermissions,open,close,store,uploadBatch,dismissLayer,handlesBack:()=>sheet.open&&backEntry,layers,current:()=>name,currentIncarnation,pinKey,hasPins,canCheckPins,restorePins,checkPins,composerAttachmentCount:()=>attachments.length,invalidateDocNotes,switchingModel:key=>modelSwitch?.switching(key)===true,switchPending:()=>modelSwitch?.pending?.()===true,mail,refreshRuntime:()=>{const box=sheet.querySelector('.reader-summary');if(box)window.OrreryMobileProfile?.paintRuntime?.(box);},restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,sendDocNotes,isInCall:()=>!!voice?.conversing?.(),startCommentDictation,stopCommentDictation,pickCommentAttachment,refreshReference,refreshAgent:()=>{conversation()?.syncPinOwner?.();q('.reader-input-bar')?.refreshPrimary?.();sendOptions?.refresh();modelSwitch?.refresh();},canReference:()=>['editing','accepted','refused'].includes(phase)&&tab==='conversation'&&previewOK&&!!target&&!conversation()?.reading?.(),
+// Orbit stays interactive alongside the tablet Reader. Resolve before any
+// activity routing or Reader teardown, including a tap on a mail-only node.
+function revealFoldedReader(){
+ if(alongside&&sheet.open&&!pane&&document.body.classList.contains('tablet-folded'))
+  sheet.querySelector('.tablet-restore')?.click();
+}
+function keepGraphReader(next,identity,onSameTarget){
+ if(!alongside||!sheet.open||pane)return false;
+ revealFoldedReader();
+ const resolved=window.OrreryMobileProfile?.target?.(next);
+ const wanted=ref(resolved?.isRemote?resolved.agent:identity);
+ if(next===name&&relayPrefix===(resolved?.isRemote ? resolved.relayPrefix : '')&&
+    wanted?.mail_instance_id===selector?.mail_instance_id&&wanted?.mail_agent_id===selector?.mail_agent_id){
+  onSameTarget?.();
+  return true;
+ }
+ if(window.OrreryMobileTerminal.computerState()==='clear'&&!hasPins(pinKey())&&
+    !window.OrreryMobileDocComments?.hasUnsentDraft?.()&&
+    !sheet.querySelector('.doc-comment-popover:not([hidden]),.conversation-ink-layer canvas,.pin-group'))return false;
+ settingsWarning('Finish or clear the current draft before switching agents.');
+ readerToast._hide=setTimeout(()=>readerToast.classList.remove('on'),3500);
+ return true;
+}
+window.OrreryMobileTerminal={keepGraphReader,bindView,restoringPeer:()=>!document.hidden&&restoreView?.agent.includes('@'),checkingSettings,permissionRow:pendingPermissions,open,close,store,uploadBatch,dismissLayer,handlesBack:()=>sheet.open&&backEntry,layers,current:()=>name,currentIncarnation,pinKey,hasPins,canCheckPins,restorePins,checkPins,composerAttachmentCount:()=>attachments.length,invalidateDocNotes,switchingModel:key=>modelSwitch?.switching(key)===true,switchPending:()=>modelSwitch?.pending?.()===true,mail,refreshRuntime:()=>{const box=sheet.querySelector('.reader-summary');if(box)window.OrreryMobileProfile?.paintRuntime?.(box);},restore:restoreSavedView,available:()=>enabled||history,inputAvailable:()=>enabled,reference:addReference,sendDocNotes,isInCall:()=>!!voice?.conversing?.(),startCommentDictation,stopCommentDictation,pickCommentAttachment,refreshReference,refreshAgent:()=>{conversation()?.syncPinOwner?.();q('.reader-input-bar')?.refreshPrimary?.();sendOptions?.refresh();modelSwitch?.refresh();},canReference:()=>['editing','accepted','refused'].includes(phase)&&tab==='conversation'&&previewOK&&!!target&&!conversation()?.reading?.(),
  computerState:()=>['preparing','sending'].includes(phase)||modelSwitch?.pending?.()?'sending':
   voice?.active()||window.OrreryReading?.state?'voice':hasDraft()||attachmentController||pendingAttachmentSelection||phase==='unknown'?'draft':'clear',
  finishTaskDictation:()=>{if(commentDictation?.taskOpen)voice.finishDictation();},
  keepStickerDraft(){
   const state=this.computerState();
-  if(this.canLeave()&&state!=='draft'&&state!=='sending')return false;
-  if(!pendingAttachmentSelection?.comment&&q('.conversation-preview-close'))conversation().closePreview(false);
+  // Saved pins survive closing Reader. Memory-only pins belong to this iframe.
+  const preview=q('.conversation-preview-close');
+  const unsaved=window.OrreryMobileDocComments?.hasUnsavedPins?.(pane?.sticker);
+  if(!unsaved&&this.canLeave()&&state!=='draft'&&state!=='sending'&&!(preview&&hasPins(pinKey())))return false;
+  if(!pendingAttachmentSelection?.comment&&preview)conversation().closePreview(false);
   else if(!pendingAttachmentSelection?.batch.explain()){
-   settingsWarning(state==='sending'?'Sending…':state==='draft'?'Send or clear your draft before closing.':'Please wait before closing.');
+   settingsWarning(unsaved?'Draft not saved. Keep this window open and check device storage.':
+    state==='sending'?'Sending…':state==='draft'?'Send or clear your draft before closing.':'Please wait before closing.');
    readerToast._hide=setTimeout(()=>readerToast.classList.remove('on'),3500);
   }
   return true;

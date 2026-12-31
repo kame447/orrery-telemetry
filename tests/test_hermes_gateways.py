@@ -188,6 +188,9 @@ def test_the_phone_opens_a_resident_as_conversation_only(phone):
         row = dict(state["snapshot"]["agents"][0], **({} if terminal is None else {"terminal": terminal}))
         js("OrreryMobileTerminal.close();OrreryMobileProfile.agent=()=>(" + json.dumps(row) + ");"
            "OrreryMobileTerminal.open('SampleAgent',null,'terminal')")
+        wait("!!document.querySelector('#terminal-sheet .reader-more')?.offsetWidth")
+        js("document.querySelector('#terminal-sheet .reader-more').click()")
+        wait("!!document.querySelector('#terminal-sheet .reader-tools:popover-open')")
         shown = "Boolean(document.querySelector('#terminal-sheet [aria-label=\"Terminal\"]')?.getClientRects().length)"
         if terminal is False:
             wait("document.querySelector('[data-id=question]')!==null")

@@ -56,9 +56,24 @@ DONE = {"type": "PLANNER_RESPONSE", "status": "DONE"}
 @pytest.mark.parametrize("activity", ["work", "wait"])
 def test_a_turn_the_limit_ended_is_a_stop_at_the_menu(roster, activity):
     row, mails = roster("quota", activity, LIMIT)
-    assert (row["act_state"], row["stall_reason_code"]) == ("ask", "usage_limit")
-    assert mails == []  # The notice about the open menu already tells the parent.
+    assert (row["act_state"], row["stall_reason_code"]) == ("stalled", "usage_limit")
+    assert [mail["reason_code"] for mail in mails] == ["usage_limit"]
+
+
+@pytest.mark.parametrize("activity", ["work", "wait"])
+@pytest.mark.parametrize("last", [
+    {"type": "USER_INPUT", "status": "DONE"}, {"type": "GENERIC", "status": "DONE"}, DONE], ids=["asked", "tool", "done"])
+def test_the_menu_gives_the_reason_when_no_failure_is_recorded(roster, activity, last):
+    row, mails = roster("quota", activity, last)
+    assert (row["act_state"], row["stall_reason_code"], mails) == ("ask", "usage_limit", [])
     assert project_agent(row)["usage_limit"] is True
+
+
+def test_the_menu_keeps_a_recorded_reason(roster):
+    error = {"type": "PLANNER_RESPONSE", "status": "ERROR", "error": "UNAVAILABLE (code 503): the service is overloaded"}
+    row, mails = roster("quota", "wait", error)
+    assert (row["act_state"], row["stall_reason_code"]) == ("stalled", "api_error")
+    assert [mail["reason_code"] for mail in mails] == ["api_error"]
 
 
 @pytest.mark.parametrize("shown, last, state", [

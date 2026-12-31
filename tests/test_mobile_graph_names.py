@@ -17,7 +17,8 @@ def named_graph(js,wait,state,scope='all',selected_running=True):
     changed['agents'][0].update(running=selected_running,state='run' if selected_running else 'finished')
     changed['graph']['edges']=[dict(source='Agent0',target='Agent'+str(i),kind='to',count=2) for i in [1,2]]
     # Run the real adapter's rebuild/metadata path in either display mode.
-    js("testNetwork.selected='Agent0';testNetwork.mode="+json.dumps(scope)+";testNetwork.renderKey='';testNetwork.update("+json.dumps(changed)+");testNetwork.pause();testNetwork.view.k=1;testNetwork.applyView()")
+    # Showing exited agents resets auto-fit. Treat explicit zooms as a pinch.
+    js("testNetwork.selected='Agent0';testNetwork.mode="+json.dumps(scope)+";testNetwork.renderKey='';testNetwork.update("+json.dumps(changed)+");testNetwork.pause();testNetwork.userView=true;testNetwork.view.k=1;testNetwork.applyView()")
 
 
 @pytest.mark.parametrize('scope',['focus','all'])
@@ -95,10 +96,19 @@ def test_overview_retains_the_selected_peer_name(phone):
     _,js,wait,state=phone
     named_graph(js,wait,state,'focus')
     js("testNetwork.view.k=.45;testNetwork.applyView();testNetwork.highlightLinks('Agent1')")
+    # The selected label can move below or beside a face near the top edge.
     assert js("""[...document.querySelectorAll('.focus-name-badges foreignObject')].map(label=>[
-      label.dataset.name,Math.sign(Number(label.getAttribute('y'))),
-      getComputedStyle(label.querySelector('span')).backgroundColor!=='rgba(0, 0, 0, 0)',
-    ])""")==[['Agent0',-1,True],['Agent1',1,True]]
+      label.dataset.name,getComputedStyle(label.querySelector('span')).backgroundColor!=='rgba(0, 0, 0, 0)',
+    ])""")==[['Agent0',True],['Agent1',True]]
+    assert js("""(()=>{
+      const selected=document.querySelector('.focus-name-badges [data-name=Agent0] span');
+      const box=selected.getBoundingClientRect();
+      return getComputedStyle(selected).visibility==='visible'&&box.top>=60&&
+        [...document.querySelectorAll('#gsvg .node .ring')].every(e=>{
+          const face=e.getBoundingClientRect();
+          return face.bottom<box.top||face.top>box.bottom||face.right<box.left||face.left>box.right;
+        });
+    })()""")
 
 
 def test_mobile_name_rule_does_not_change_desktop_node_styles(phone):
@@ -128,7 +138,7 @@ def test_role_pills_measure_each_final_label_once_without_replacing_text_nodes(p
       const n=testNetwork,d=structuredClone(n.snapshot);
       d.agents.forEach((a,i)=>a.role=i+' 日本語と英語の長い役割を確認する Test');
       n.update(d);n.pause();n.view.k=1;n.applyView();
-      const labels=[...n.svg.querySelectorAll('.annot-lab')];
+      const labels=[...n.svg.querySelectorAll('text.annot-lab')];
       let reads=0;
       const nodes=labels.map(label=>{
         const measure=label.getBBox.bind(label);
@@ -230,3 +240,47 @@ def test_demo_masks_each_name_without_changing_the_reader_target(phone,scope):
     wait("document.querySelector('#terminal-sheet').open&&document.querySelector('[data-id=result]')!==null")
     assert any('/view/conversation?name=Agent1' in p for p in state['get_calls'])
     assert not any('name=%2A' in p for p in state['get_calls'])
+
+
+def test_zoom_role_layer_and_spacing_restore_on_overview(phone):
+    _,js,wait,state=phone
+    graph(js,wait,state,2)
+    assert js('''(()=>{
+      const n=testNetwork,core=OrreryNetworkCore;
+      n.view.k=.5;n.applyView();
+      const [a,b]=n.map.values();
+      Object.assign(a,{x:110,y:100,roleLabel:'日本語の担当者を確認'});
+      Object.assign(b,{x:110,y:145,roleLabel:'Review'});
+      n.drawElements();
+      const o=n.elements.node.get('Agent0'),layer=n.elements.roles;
+      const metrics=a._labelMetrics;
+      if(a._labelHeight||!(layer.compareDocumentPosition(o.grp)&Node.DOCUMENT_POSITION_FOLLOWING))return false;
+      n.view.k=1;n.applyView();n.fitRolePills();
+      const [plate,text]=o.role.children;
+      if(plate.href.baseVal!=='#'+o.grp.querySelector('.annot-pill').id||
+         text.href.baseVal!=='#'+o.grp.querySelector('.annot-lab').id||
+         getComputedStyle(plate).fillOpacity>=1||getComputedStyle(o.grp.querySelector('.annot-lab')).opacity!=='0')return false;
+      if(b.y-a.y<69||a._labelWidth<90||o.role.getAttribute('transform')!==o.grp.getAttribute('transform'))return false;
+      const y=a.y;
+      n.view.k=1.2;n.applyView();n.fitRolePills();
+      if(a.y!==y||metrics!==a._labelMetrics)return false;
+      core.paint(n.map,n.elements,26);
+      if(a._labelHeight!==140||a._labelMetrics!==metrics)return false;
+      n.view.k=.5;n.applyView();
+      return a.y===100&&b.y===145&&!a._labelHeight&&getComputedStyle(plate).display==='none';
+    })()''')
+
+
+def test_role_layer_follows_metadata_replacement(phone):
+    _,js,wait,state=phone
+    graph(js,wait,state)
+    assert js('''(()=>{
+      const n=testNetwork,d=structuredClone(n.snapshot);
+      const change=role=>{d.agents[0].role=role;n.update(structuredClone(d));n.pause()};
+      change('検証');
+      const entry=n.elements.node.get('Agent0'),first=entry.role;
+      change('実装');
+      if(first.isConnected||!entry.role.isConnected||entry.roleSource.textContent!=='実装')return false;
+      change('');
+      return !entry.role&&n.elements.roles.childElementCount===0;
+    })()''')

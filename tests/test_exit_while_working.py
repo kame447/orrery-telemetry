@@ -191,9 +191,8 @@ def test_an_input_that_cannot_be_read_again_is_reported_as_unconfirmed(monkeypat
 AGY_TOOL_ROW = "  ● [15:09:01] sleep 50 running"
 
 
-@pytest.mark.parametrize("row", [AGY_NOTICE, AGY_TOOL_ROW], ids=["timer", "command"])
-def test_exit_reaches_an_agy_that_only_lists_background_work(monkeypatch, row):
-    screen = wait_screen("agy").replace(AGY_NOTICE, row)
+def test_exit_reaches_an_agy_that_only_lists_a_timer(monkeypatch):
+    screen = wait_screen("agy")
     assert server._runtime_activity(screen)[0] == "wait"
     fake = terminal(monkeypatch, "agy", screen)
 
@@ -201,6 +200,16 @@ def test_exit_reaches_an_agy_that_only_lists_background_work(monkeypatch, row):
 
     assert result["ok"] is True, result
     assert fake.mutations == [("paste", "/exit"), ("send-keys", "-t", "%41", "C-m")]
+
+
+def test_exit_requires_idle_proof_for_an_agy_command(monkeypatch):
+    # A tool row alone cannot prove the command is in the background.
+    # test_agy_background_task covers the matching, live idle record.
+    screen = wait_screen("agy").replace(AGY_NOTICE, AGY_TOOL_ROW)
+    assert server._runtime_activity(screen)[0] == "wait"
+    fake = terminal(monkeypatch, "agy", screen)
+    assert server.do_exit(NAME) == {"ok": False, "error": BUSY}
+    assert fake.mutations == []
 
 
 def test_exit_refuses_an_agy_whose_turn_goes_on_above_background_work(monkeypatch):

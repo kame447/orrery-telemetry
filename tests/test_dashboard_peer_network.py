@@ -126,6 +126,7 @@ def test_desktop_and_mobile_wire_peer_snapshot_with_valid_js(tmp_path: Path) -> 
 
 def test_mobile_settings_refresh_during_peer_poll_retries_only_a_failed_request() -> None:
     got = _node("""
+global.ResizeObserver = class { observe() {} };
 global.window = {OrreryNetworkCore: require('./dashboard/network_core.js')};
 require('./dashboard/mobile/network_view.js');
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -581,6 +582,11 @@ global.matchMedia = () => ({{matches: false}});
 global.localStorage = {{getItem: () => null, setItem(){{}}}};
 global.performance = {{now: () => 0}};
 global.requestAnimationFrame = () => 1;
+global.ResizeObserver = class {{ observe() {{}} }};
+global.MutationObserver = class {{ observe() {{}} }};
+document.documentElement = {{dataset: {{demoSync: 'ready'}}}};
+document.body = new El('body');
+El.prototype.contains = function(node) {{ for (; node; node = node.parent) if (node === this) return true; return false; }};
 eval(fs.readFileSync('./dashboard/mobile/network_view.js', 'utf8'));
 
 const snapshot = {snap_json};

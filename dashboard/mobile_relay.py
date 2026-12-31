@@ -558,6 +558,8 @@ class Upstream:
         query = {'mode': mode}
         if path is not None:
             query['path'] = path
+        if mode == 'worktrees':
+            return self._spawn_folder_read('/api/spawn-worktrees', {'path': path})
         return self._spawn_folder_read('/api/fs/dirs', query)
 
     def spawn_directory_search(self,query,scope):
@@ -587,6 +589,8 @@ class Upstream:
             timer.start()
             types=(mime,) if isinstance(mime,str) else mime
             headers={'Host':f'127.0.0.1:{self.port}','Accept':', '.join(types),'Connection':'close'}
+            if path.partition('?')[0] in ('/api/spawn-worktrees','/api/worktrees','/api/worktrees/detail','/api/worktrees/title','/api/worktrees/history','/api/worktrees/peers','/api/worktrees/peers/revision','/api/worktrees/revision','/api/worktrees/inventory'):
+                headers['X-Orrery-Worktrees']='1'
             # Keep the signed path and response schema. Older dashboards
             # ignore this hint and return the ordinary roster.
             if path == '/api/agents':
@@ -707,6 +711,7 @@ def static_assets(root=HERE):
         '/mobile-workspace.css': (root/'mobile/workspace.css', 'text/css; charset=utf-8'),
         '/machine-resources.js': (root/'mobile/machine_resources.js', 'text/javascript; charset=utf-8'),
         '/model-load.js': (root/'mobile/model_load.js', 'text/javascript; charset=utf-8'),
+        '/spawn_worktrees.js': (root/'spawn_worktrees.js', 'text/javascript; charset=utf-8'),
         '/mobile-spawn.js': (root/'mobile/spawn.js', 'text/javascript; charset=utf-8'),
         '/mobile-spawn-controls.js': (root/'mobile/spawn_controls.js', 'text/javascript; charset=utf-8'),
         '/mobile-spawn-controls.css': (root/'mobile/spawn_controls.css', 'text/css; charset=utf-8'),
@@ -722,6 +727,7 @@ def static_assets(root=HERE):
         '/conversation_markdown.js': (root/'mobile/conversation_markdown.js', 'text/javascript; charset=utf-8'),
         '/conversation_document_quote.js': (root/'mobile/conversation_document_quote.js', 'text/javascript; charset=utf-8'),
         '/conversation_visual.js': (root/'mobile/conversation_visual.js', 'text/javascript; charset=utf-8'),
+        '/pasted_image_sync.js': (root/'mobile/pasted_image_sync.js', 'text/javascript; charset=utf-8'),
         '/conversation_doc_comments.js': (root/'mobile/conversation_doc_comments.js', 'text/javascript; charset=utf-8'),
         '/conversation_doc_comments.css': (root/'mobile/conversation_doc_comments.css', 'text/css; charset=utf-8'),
         '/html_view.js': (root/'mobile/html_view.js', 'text/javascript; charset=utf-8'),
@@ -738,6 +744,8 @@ def static_assets(root=HERE):
         '/reader_send_motion.css': (root/'mobile/reader_send_motion.css', 'text/css; charset=utf-8'),
         '/network_core.js': (root/'network_core.js', 'text/javascript; charset=utf-8'),
         '/network_graph.css': (root/'network_graph.css', 'text/css; charset=utf-8'),
+        '/worktrees.js': (root/'worktrees.js', 'text/javascript; charset=utf-8'),
+        '/worktrees.css': (root/'worktrees.css', 'text/css; charset=utf-8'),
         '/local_model_makers.js': (root/'local_model_makers.js', 'text/javascript; charset=utf-8'),
         '/network_node.js': (root/'network_node.js', 'text/javascript; charset=utf-8'),
         '/mail_node_reader.js': (root/'mail_node_reader.js', 'text/javascript; charset=utf-8'),
@@ -1022,6 +1030,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 operation=self.path.removeprefix('/view/terminal/')
                 limit=(MAX_CHILD_HANDOFF_BYTES if self.path=='/view/spawn'
+                       else 4096 if self.path=='/view/worktrees/title'
+                       else 14000000 if self.path=='/view/conversation/pasted-image'
                        else 550000 if self.path=='/view/conversation/ink'
                        else 256*1024 if self.path=='/voice/pdf/split'
                        else 3200 if self.path in {'/voice/pdf/say','/voice/pdf/voices'}
@@ -1054,6 +1064,27 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403,{'ok':False,'error':'request_denied'})
             return
         parts=urlsplit(self.path)
+        if parts.path in ('/view/worktrees','/view/worktrees/detail','/view/worktrees/history','/view/worktrees/peers','/view/worktrees/peers/revision','/view/worktrees/revision','/view/worktrees/inventory'):
+            config=self.server.mobile_config
+            if not config.history_enabled:
+                self._send(403,{});return
+            history=self.path=='/view/worktrees/peers' or re.fullmatch(
+                r'/view/worktrees/(?:history|peers)\?repo=[0-9a-f]{32}(?:&(?:before|page|entry)=[0-9a-f]{32})?',self.path)
+            if not history and not re.fullmatch(r'/view/worktrees(?:/inventory|/revision|/peers/revision|/detail\?id=[0-9a-f]{32})?',self.path):
+                self._send(400,{});return
+            try:
+                if history:
+                    code,data=Upstream(config.upstream_port)._read('/api'+self.path[5:],'application/json',
+                        512*1024,timeout=6,statuses=(200,400,403,404,409,503),include_status=True)
+                    self._send(code,data if code==200 else {});return
+                data=Upstream(config.upstream_port)._read('/api'+self.path[5:],'application/json',
+                                                        MAX_UPSTREAM_BYTES,timeout=6)
+                if self.path in ('/view/worktrees','/view/worktrees/inventory'):
+                    data=json.loads(data)
+                    data['can_edit']=bool(data.get('can_edit') and self.server.mobile_can_send())
+            except (OSError,ValueError):
+                self._send(503,{});return
+            self._send(200,data);return
         if self.path=='/view/conversation/html-host' and self.server.mobile_config.history_enabled:
             self._send(200,HTML_HOST,'text/html; charset=utf-8',page='html-host');return
         scripts={'/view/conversation/html.js':'/conversation_html.js',
@@ -1596,6 +1627,23 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, result)
 
     def do_POST(self):
+        if self.path=='/view/worktrees/title':
+            self.close_connection=True
+            config=self.server.mobile_config
+            if (not config.history_enabled or not self._admitted(write=True)
+                    or not self.server.mobile_can_send() or self.requestline.split()[1]!=self.path):
+                self._send(403,{});return
+            try:
+                body=self._request_json(4096,5)
+                json.dumps(body,ensure_ascii=False,allow_nan=False).encode()
+            except (ValueError,RecursionError,OSError):
+                self._send(400,{});return
+            try:
+                status,data=Upstream(config.upstream_port)._read('/api/worktrees/title','application/json',
+                    MAX_UPSTREAM_BYTES,timeout=6,payload=body,statuses=(200,400,403,404,409,503),include_status=True)
+            except (ValueError,OSError):
+                self._send(503,{});return
+            self._send(status,data);return
         if self.path == '/view/model-control':
             if not self._admitted(write=True):
                 self.close_connection = True
@@ -1609,19 +1657,33 @@ class Handler(BaseHTTPRequestHandler):
             self._peer_relay_post();return
         if self.path=='/view/conversation/document' and self.server.mobile_config.history_enabled:
             self._document_post();return
-        if self.path=='/view/conversation/ink' and self.server.mobile_config.history_enabled:
+        if self.path in {'/view/conversation/ink','/view/conversation/pasted-image'} and self.server.mobile_config.history_enabled:
             self.close_connection=True
             if not self._admitted(write=True) or not self.server.mobile_can_send():
-                self._send(403, {'ok':False})
+                self._send(403, {'ok':False,'error':'forbidden'})
                 return
             try:
-                payload=self._request_json(550000, 5)
+                image=self.path.endswith('/pasted-image')
+                payload=self._request_json(14000000 if image else 550000, 5)
                 name=payload['name']
-                if not isinstance(name,str) or not NAME.fullmatch(name) or not self.server.ensure_known_name(name):
+                if not isinstance(name,str) or not NAME.fullmatch(name):
                     raise ValueError
+                if not self.server.ensure_known_name(name):
+                    self._send(403, {'ok':False,'error':'forbidden'})
+                    return
+                if image or 'room' in payload or 'pastes' in payload or (
+                        isinstance(payload.get('target'),dict) and 'pasted' in payload['target']):
+                    if not self.server.active_paste_agent(name):
+                        self._send(403, {'ok':False,'error':'forbidden'})
+                        return
+                    status,result=self.server.mobile_history.pasted(payload,image)
+                    if not self.server.mobile_can_send() or not self.server.active_paste_agent(name):
+                        status,result=403,{'ok':False,'error':'forbidden'}
+                    self._send(status,result,utf8=True)
+                    return
                 result=self.server.mobile_history.ink(name,payload)
             except (ValueError, TypeError, LookupError, OSError, mobile_history.HistoryUnavailable):
-                self._send(400, {'ok':False})
+                self._send(400, {'ok':False,'error':'invalid_request'})
                 return
             self._send(200,result)
             return
@@ -1659,7 +1721,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(403,{'error':'input_request_denied'});return
         try:
             steer=self.headers.get_all(mobile_input.STEER_HEADER,[])
-            if steer and (steer!=['1'] or operation not in mobile_input.STEER_OPERATIONS):
+            if steer and not (steer==['1'] and operation in mobile_input.STEER_OPERATIONS
+                              or steer==['2'] and operation in ('prepare','commit','queue')):
                 raise ValueError('input_header_invalid')
             instance_identity=self.headers.get_all(mobile_input.INSTANCE_IDENTITY_HEADER,[])
             if instance_identity and (instance_identity!=['1'] or operation not in mobile_input.INSTANCE_IDENTITY_OPERATIONS):
@@ -1669,12 +1732,12 @@ class Handler(BaseHTTPRequestHandler):
             sends = isinstance(payload, dict) and (operation == 'commit' or operation == 'queue' and payload.get('action') == 'queue')
             ink = payload.pop('inkTicket', None) if sends else None
             if ink is not None and (not isinstance(ink,str) or not re.fullmatch('[0-9a-f]{48}',ink)):raise ValueError
-            if not mobile_input.request_fields(operation,payload,steer=bool(steer),instance_identity=bool(instance_identity)):raise ValueError('input_json_invalid')
+            if not mobile_input.request_fields(operation,payload,steer=2 if steer==['2'] else bool(steer),instance_identity=bool(instance_identity)):raise ValueError('input_json_invalid')
         except (ValueError,OSError):
             self._send(400,{'error':'input_request_invalid'});return
         try:
             options={}
-            if steer:options['steer']=True
+            if steer:options['steer']=2 if steer==['2'] else True
             if instance_identity:options['instance_identity']=True
             # Stamp on the destination relay, before dispatch. History can
             # already contain the prompt when the adapter returns.
@@ -1912,8 +1975,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             self._send(200, mobile_history.encode(self.server.mobile_history.image_region(name, payload)))
-        except LookupError:
-            self._send(410, {'ok': False, 'error': 'reference_expired'})
+        except mobile_history.ReferenceExpired as exc:
+            self._send(exc.status, {'ok': False, 'error': 'reference_expired', 'code': 'reference_expired'})
         except mobile_history.HistoryUnavailable as exc:
             code = exc.code
             status = (503 if code in {'history_slow', 'history_unavailable'}
@@ -1973,6 +2036,11 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise invalid from None
         searching = parts.path == '/view/spawn/dir-search'
+        trees = not searching and fields.get('worktrees') == ['1']
+        if trees:
+            if 'directory' not in fields:
+                raise invalid
+            del fields['worktrees']
         expected = {'catalog', 'directory', 'q'} if searching else {'catalog', 'directory'}
         if (set(fields) - expected or 'catalog' not in fields or searching and set(fields) != expected
                 or any(len(values) != 1 for values in fields.values())):
@@ -1985,7 +2053,7 @@ class Handler(BaseHTTPRequestHandler):
                 or query is not None and (not 0 < len(query) <= 255 or not query.strip()
                     or query.strip() in {'.', '..'} or re.search(r'[/\\\x00-\x1f\x7f]', query))):
             raise invalid
-        return token, int(index) if index is not None else None, query
+        return token, int(index) if index is not None else None, query, trees
 
     def _spawn_get(self, parts):
         try:
@@ -1995,8 +2063,8 @@ class Handler(BaseHTTPRequestHandler):
                 if self.command=='HEAD':self._send(200,b'');return
                 result=self.server.mobile_spawn.catalog(capability['epoch'],configurable=capability['api']==31)
             elif parts.path in SPAWN_FOLDER_ROUTES:
-                token, index, query = self._spawn_folder_query(parts)
-                result = self.server.mobile_spawn.folders(capability['epoch'], token, index, query=query,
+                token, index, query, trees = self._spawn_folder_query(parts)
+                result = self.server.mobile_spawn.folders(capability['epoch'], token, index, query=query, trees=trees,
                                                           validate_only=self.command == 'HEAD')
             else:
                 query=parse_qs(parts.query,keep_blank_values=True)
@@ -2054,7 +2122,7 @@ class Handler(BaseHTTPRequestHandler):
                 return None
             if vals:
                 clean = _sanitize_peer_relay_header(vals[0])
-                if clean is None or (hdr == mobile_input.STEER_HEADER and clean != '1'):
+                if clean is None or (hdr == mobile_input.STEER_HEADER and clean not in ('1','2')):
                     self._send(400, {'ok': False, 'error': 'invalid_request'})
                     return None
                 req_headers[hdr] = clean
@@ -2085,6 +2153,14 @@ class Handler(BaseHTTPRequestHandler):
         if req_headers is None:
             return
         timeout = PEER_RELAY_SPAWN_TIMEOUT if relay_path in SPAWN_ROUTES else None
+        if relay_path == '/view/terminal/session' and body_bytes:
+            try:
+                if mobile_input.decode_json(body_bytes).get('action') == 'reconfigure':
+                    self._send(403, {'ok':False, 'error':'Local sessions only'})
+                    return
+            except mobile_input.InputUnavailable:
+                self._send(400, {'error':'input_request_invalid'})
+                return
         if relay_path == '/view/terminal/session' and _session_execution(body_bytes):
             timeout = 239.0
         try:
@@ -2367,6 +2443,16 @@ class ReaderServer(ThreadingHTTPServer):
             return self.mobile_store.known_name(name)
         return False
 
+    def active_paste_agent(self, name):
+        # Historical names and peer snapshots never grant access to a draft.
+        published = getattr(self.mobile_store, 'published_record', None)
+        record = published('day') if published else None
+        if not record:
+            return False
+        rows = [a for a in record[0]['agents'] if a.get('name') == name]
+        return (len(rows) == 1 and rows[0].get('running') is True
+                and not rows[0].get('retired') and not rows[0].get('isRemote'))
+
     def known_conversation(self, name):
         """An agent of the roster, or a recorded conversation that a search of all agents named."""
         return isinstance(name, str) and bool(mobile_history.RECORD.fullmatch(name)) or self.ensure_known_name(name)
@@ -2454,6 +2540,7 @@ def make_server(config:Config, *, store=None, mail_store=None, input_client=None
     if server.mobile_history and server.mobile_stickers:
         server.mobile_history.sticker_file=lambda key:server.mobile_stickers('file',key=key).get('file')
         server.mobile_history.sticker_sender=lambda key:server.mobile_stickers('expand',key=key)
+        server.mobile_history.sticker_image_check=lambda key:server.mobile_stickers('image-check',key=key)
         server.mobile_history.sticker_proof=upstream.sticker_bridge.header
     push_root=Path(os.environ.get('AGENTSTACK_HOME') or Path.home()/'.agentstack')/'runtime/mobile-push'
     server.mobile_push=push_service if push_service is not None else mobile_push.PushService(

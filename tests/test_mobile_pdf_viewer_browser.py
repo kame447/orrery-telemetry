@@ -351,7 +351,13 @@ def _new_page(browser, url: str, *, width=390, height=844, theme='dark', dpr=2, 
     page.goto(url, wait_until='domcontentloaded')
     wait_until(page, "!!window.OrreryMobileTerminal && !!window.OrreryMobileConversation")
     if theme == 'light':
-        page.click('#mobile-theme')
+        if page.locator('#home-more').is_visible():
+            page.click('#home-more')
+            page.click('[data-home=theme]')
+            page.click('#home-menu .home-handle')
+            page.locator('#home-menu').wait_for(state='hidden')
+        else:
+            page.click('#mobile-theme')
         wait_until(page, "document.documentElement.dataset.colorTheme==='light'")
     return context, page, errors, csp_errors
 
@@ -989,7 +995,9 @@ def test_pdf_left_open_while_the_phone_turns_is_drawn_again(pdf_browser, first):
     (LANDSCAPE, 2, '', 12, 6, 0.3),
     (PORTRAIT, 2, 'turn', 12, 6, 0.3),
     (LANDSCAPE, 1, 'late page', 12, 8, 0.6),
-    (LANDSCAPE, 1, '', 12, 12, 0.6),
+    # The square intermediate viewport opens the split Reader. Pick a point
+    # near enough to the bottom that even this shorter pane must clamp it.
+    (LANDSCAPE, 1, '', 12, 12, 0.8),
     (LANDSCAPE, 1, '', 5, 5, 0.2),
 ], ids=['portrait', 'landscape', 'zoomed', 'scroll-during-turn', 'scroll-before-late-page', 'near-end', 'mixed-sizes'])
 def test_pdf_keeps_reading_position_on_rotation(pdf_browser, start, zoom, scroll, pages, number, down):
@@ -1200,7 +1208,8 @@ def test_pdf_keeps_its_place_while_the_reader_is_away(pdf_browser, away):
                 page.click('.reader-more')
                 page.click('.reader-tools [data-tab=terminal]')
                 assert not page.locator('.pdf-viewer').count()
-                page.click('.reader-bar [aria-label="Conversation"]')
+                page.click('.reader-more')
+                page.click('.reader-tools [data-tab=conversation]')
             else:
                 # This fixture has no selectable pane. Rechecking it rebuilds the recovery button
                 # while the open document and its scroll container stay mounted.
