@@ -995,7 +995,9 @@ def test_pdf_left_open_while_the_phone_turns_is_drawn_again(pdf_browser, first):
     (LANDSCAPE, 2, '', 12, 6, 0.3),
     (PORTRAIT, 2, 'turn', 12, 6, 0.3),
     (LANDSCAPE, 1, 'late page', 12, 8, 0.6),
-    (LANDSCAPE, 1, '', 12, 12, 0.6),
+    # The square intermediate viewport opens the split Reader. Pick a point
+    # near enough to the bottom that even this shorter pane must clamp it.
+    (LANDSCAPE, 1, '', 12, 12, 0.8),
     (LANDSCAPE, 1, '', 5, 5, 0.2),
 ], ids=['portrait', 'landscape', 'zoomed', 'scroll-during-turn', 'scroll-before-late-page', 'near-end', 'mixed-sizes'])
 def test_pdf_keeps_reading_position_on_rotation(pdf_browser, start, zoom, scroll, pages, number, down):
