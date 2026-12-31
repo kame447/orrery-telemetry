@@ -4686,7 +4686,10 @@ function resizeSheet(){
  if(!sheet.open||document.documentElement.hasAttribute('data-workspace-compose-overlay'))return;
  const v=window.visualViewport,bounds=history&&standaloneViewport?standaloneReaderBounds():null;
  const h=bounds?.height||v?.height||innerHeight;
- sheet.style.height=(history?h:Math.min(1040,Math.max(120,h-(h<610?8:12))))+'px';sheet.style.maxHeight=(history?h:Math.max(120,h-8))+'px';
+ sheet.style.height=(history?h:Math.min(1040,Math.max(120,h-(h<610?8:12))))+'px';
+ // The tablet split can disappear before this resize handler runs. Never let
+ // the previous height temporarily expand the Reader and scroll a PDF back.
+ sheet.style.maxHeight=history?`min(100dvh, ${h}px)`:Math.max(120,h-8)+'px';
  if(bounds){
   const root=document.documentElement;
   if(root.clientWidth!==readerWidth){readerWidth=root.clientWidth;readerRestHeight=0;}
