@@ -168,9 +168,12 @@ def test_animated_graph_does_not_measure_layout_on_every_frame(phone):
       OrreryMobileNetwork.prototype.applyView=function(){views++;return apply.call(this);};""")
     # Count work, not time: a shared machine changes how long a frame takes,
     # but not how often the opening animation may measure.
+    # Start one node away from the central cluster so the layout keeps
+    # moving long enough to exercise repeated fits of the same labels.
     js("testNetwork.pause();testNetwork.mode='all';testNetwork.userView=false;testNetwork.map.clear();"
        "testNetwork.layoutKey='';testNetwork.renderKey='';bboxCalls=rectCalls=views=0;"
-       "testNetwork.update(testNetwork.snapshot)")
+       "testNetwork.update(testNetwork.snapshot);"
+       "testNetwork.map.values().next().value.y=testNetwork.world().h*.1")
     wait("testNetwork.raf===0", 20)  # at most 150 frames
     js(FLUSH)
     assert js("!testNetwork.net.classList.contains('overview')&&document.querySelectorAll('text.annot-lab').length===8")
