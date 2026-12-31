@@ -503,6 +503,9 @@ def main() -> int:
             trace=trace,
         )
         trace("outcome", outcome=result)
+        if result == "bound" and source == "resume" and os.environ.get("AGENTSTACK_MISSED_MAIL"):
+            # Codex gives the model what a SessionStart hook prints. The cockpit counted it before it reopened this agent.
+            print(os.environ["AGENTSTACK_MISSED_MAIL"])
         if result not in {"bound", "ignored"}:
             print(f"record-codex-session-index: {result}", file=sys.stderr)
     except (OSError, ValueError, json.JSONDecodeError) as exc:

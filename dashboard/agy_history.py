@@ -631,6 +631,19 @@ def first_task(runtime, name, nonce, payload, environment):
     return {"injectSteps": [{"userMessage": content.decode("utf-8")}]}, folder / "acknowledged"
 
 
+def missed_mail(runtime, name, nonce, payload, environment):
+    """Add the Mail the cockpit counted before it reopened this agent to the reopened conversation, once per launch."""
+    line = environment.get("AGENTSTACK_MISSED_MAIL")
+    # A new conversation, or a subagent, is not the one that was reopened.
+    if (line and isinstance(payload, dict) and payload.get("hookEventName") == "PreInvocation"
+            and not payload.get("parentConversationId")
+            and payload.get("conversationId") == environment.get("AGENTSTACK_MISSED_MAIL_CONVERSATION")):
+        with suppress(OSError, ValueError):
+            _index(runtime, name).with_name(f"{name}-{nonce}.missed-mail").touch(mode=0o600, exist_ok=False)
+            return {"injectSteps": [{"userMessage": line}]}
+    return {}
+
+
 def main():
     command = sys.argv[1]
     if command == "configure":
@@ -691,7 +704,7 @@ def main():
             ]}))
             return
         if pending is None:
-            print("{}")
+            print(json.dumps(missed_mail(runtime, name, nonce, payload, os.environ)))
             return
         output, receipt = pending
         print(json.dumps(output, ensure_ascii=False), flush=True)

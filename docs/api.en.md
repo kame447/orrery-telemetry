@@ -907,6 +907,8 @@ Only basenames immediately under `dashboard/assets` are served. Allowed extensio
 
 File reservations end when the agent exits, and a resume does not bring them back. The first Mail notice after a resume ends with one line that asks the agent to reserve its files again.
 
+If unread Mail came while the agent was closed and no terminal was there to show its notice, the number and how to read it reach the agent in one line with your first message after the resume. Only Mail since the agent was last open is counted, and not Mail whose delivery record is gone (about 7 days). Subjects and senders are not shown, nothing is marked as read, and the resume alone does not start the agent. A conversation-only resume, or a resume you start yourself in a terminal, does not say it.
+
 ### Resume on another model
 
 With `model`, a stopped child resumes the same conversation under the same name on another model of its harness: Claude Code, Codex, Antigravity, dsh or Hermes. The command is `agentstack-resume <name> --model <model>`.

@@ -276,10 +276,19 @@ def session_started(session_id, **_):
         print('ORRERY could not save the native session reference', file=sys.stderr)
 
 
+def missed_mail(*, is_first_turn=False, **_):
+    """Add the Mail the cockpit counted before it reopened this agent to the next message, once."""
+    line = os.environ.pop('AGENTSTACK_MISSED_MAIL', None)
+    # A first turn belongs to a new conversation (/clear, /new), not to the one that was reopened.
+    return {'context': line} if line and not is_first_turn else None
+
+
 def register(ctx):
     ctx.register_hook('pre_tool_call', before)
     ctx.register_hook('post_tool_call', after)
     ctx.register_hook('on_session_start', session_started)
+    if os.environ.get('AGENTSTACK_MISSED_MAIL'):
+        ctx.register_hook('pre_llm_call', missed_mail)
     if _decode_launch():
         ctx.register_hook('pre_api_request', decode_before)
         ctx.register_hook('api_request_error', decode_error)

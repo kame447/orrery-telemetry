@@ -8041,6 +8041,7 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
     pane_marker = None
     try:
         registration, token, child_state = _claude_resume_material(session)
+        missed_mail = _missed_mail(registration["agent_id"], session)
         if _verified_full_access(child_state, sid, transcript=path):
             inner += " --dangerously-skip-permissions"
         if launch_model:
@@ -8129,6 +8130,7 @@ def do_resume(session: str, *, open_terminal: bool | None = None, replace_husk: 
         "AGENTSTACK_MAIL_ENV": MAIL_ENV_PATH,
         "AGENTSTACK_MAIL_HTTP_BEARER_MODE": MAIL_HTTP_BEARER_MODE,
         "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": _env_text("AGENTSTACK_CHILD_RESUME_RETENTION_DAYS", "30"),
+        "AGENTSTACK_MISSED_MAIL": missed_mail,
     }
     if os.environ.get("AGENTSTACK_PYTHON", "").strip():
         resume_environment["AGENTSTACK_PYTHON"] = os.environ["AGENTSTACK_PYTHON"]
@@ -9342,6 +9344,54 @@ def _register_claude_resume(session: str, registration: dict, token: str, *, leg
     return bool(data.get("retired_at"))
 
 
+def _missed_mail(agent_id: int, name: str) -> str:
+    """Say how much Mail came while this agent was closed: no terminal was there to show its notice, and it is still unread.
+
+    Ask before this opening registers the agent, which moves the time it was last open. This is only a note:
+    when it cannot be counted, nothing is said and the agent opens either way.
+    """
+    try:
+        with _db() as con:
+            rows = con.execute(
+                "SELECT r.message_id, a.program, a.inception_ts, a.last_active_ts, m.created_ts, "
+                "NOT EXISTS (SELECT 1 FROM message_recipients p WHERE p.agent_id=r.agent_id AND p.message_id<r.message_id) "
+                "FROM message_recipients r JOIN messages m ON m.id=r.message_id JOIN agents a ON a.id=r.agent_id "
+                "WHERE r.agent_id=? AND r.read_ts IS NULL", (agent_id,)).fetchall()
+        if not rows:
+            return ""
+        program, inception, last_active = rows[0][1:4]
+        def mail_time(stamp):
+            # Mail stores UTC. Keep fractions of a second on either side of a reopen.
+            value = datetime.fromisoformat(stamp)
+            return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+
+        opened = mail_time(last_active) if last_active else 0
+        if str(program).startswith("antigravity"):
+            # Its resume only authenticates the owner, which leaves that time alone. Its launch record keeps
+            # when the terminal of the previous launch was made.
+            launch = _card_private_mapping(Path(RUNTIME_DIR) / "agy-history" / f"{name}.json")
+            if launch.get("agent_id") == agent_id and type(launch.get("created")) is int:
+                opened = launch["created"]
+        if not opened:
+            return ""
+        # A new agent's first task is sent before its terminal exists, so that one was not missed.
+        grace = mail_signals.STARTUP_GRACE_SECONDS
+        born = _iso_to_epoch(inception)
+        startup = {str(mail): {name: born + grace} for mail, _, _, _, sent, first in rows
+                   if first and _iso_to_epoch(sent) - born <= grace}
+        # The watcher can retry an older message after this agent was last open.
+        ids = [str(row[0]) for row in rows if mail_time(row[4]) > opened]
+        if not ids:
+            return ""
+        notices = mail_signals.terminal_delivery(mail_signals.read_notification_state(NOTIFY_STATE_FILE), ids,
+                                                 dict.fromkeys(ids, (name,)), startup_windows=startup)
+        missed = sum(notice["state"] == "no_session" and type(notice["ts_unix"]) in (int, float)
+                     for found in notices.values() for notice in found.values())
+    except Exception:  # A record that is broken in an unforeseen way must not keep the agent from opening.
+        return ""
+    return f"{missed} Mail message(s) arrived while you were closed. Read them with the ORRERY Mail fetch_inbox tool." if missed else ""
+
+
 def _set_claude_mail_retired(session: str, registration: dict, *, retired: bool) -> None:
     project_key = registration["project_key"]
     active = _mcp_call("retire_agent" if retired else "unretire_agent", {
@@ -9707,10 +9757,12 @@ def _do_resume_native(session, program, *, open_terminal=None, replace_husk=Fals
         launcher.prepare_resume(Path(RUNTIME_DIR), session, **prepare_options)
         # Reuse existing-owner authentication; never create a replacement identity.
         registration = {**registration, 'model': document['model']}
+        missed_mail = _missed_mail(registration['agent_id'], session)
         was_retired = _register_claude_resume(session, registration, state['registration_token'])
         mail_changed = True
         _set_claude_mail_retired(session, registration, retired=False)
         environment = {
+            'AGENTSTACK_MISSED_MAIL': missed_mail,
             'AGENTSTACK_HOME': str(Path(HOOKS_DIR).parent), 'AGENTSTACK_RUNTIME_DIR': RUNTIME_DIR,
             'AGENTSTACK_HOOKS_DIR': HOOKS_DIR, 'AGENTSTACK_PROJECT_KEY': registration['project_key'],
             'AGENTSTACK_PORT': str(PORT),
@@ -9897,6 +9949,7 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
         pane_marker = module.begin_resume(
             runtime, session, agent_id=owner_id, project_key=project, program="antigravity")
         started = True
+        missed_mail = _missed_mail(owner_id, session)
         auth = _mcp_call("register_agent", {
             "existing_agent_id": owner_id, "project_key": project, "name": session,
             "program": "antigravity", "model": plan["model"],
@@ -9910,6 +9963,7 @@ def _do_resume_gemini(session, *, open_terminal=None, replace_husk=False, expect
         _set_claude_mail_retired(session, registration, retired=False)
         mail_changed = True
         environment = {
+            "AGENTSTACK_MISSED_MAIL": missed_mail, "AGENTSTACK_MISSED_MAIL_CONVERSATION": sid,
             "AGENTSTACK_HOME": str(Path(HOOKS_DIR).parent), "AGENTSTACK_HOOKS_DIR": HOOKS_DIR,
             "AGENTSTACK_WORKTREE_ROOT": _worktree_root(),
             "AGENTSTACK_RUNTIME_DIR": RUNTIME_DIR, "AGENTSTACK_PROJECT_KEY": project,
@@ -10572,6 +10626,7 @@ def _do_resume_codex(session: str, *, open_terminal: bool | None = None,
         "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS": _env_text(
             "AGENTSTACK_CHILD_RESUME_RETENTION_DAYS", "30"
         ),
+        "AGENTSTACK_MISSED_MAIL": _missed_mail(registration["agent_id"], session),
     }
     if launch_origin == "child":
         # The session env binds the pane to this child's Mail registration.

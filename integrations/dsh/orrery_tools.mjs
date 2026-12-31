@@ -2,6 +2,7 @@
 // Mistaken credential reads or unreserved edits can leak keys or overwrite work;
 // the common hooks own those decisions, without a second policy implementation.
 import {execFile} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -495,8 +496,17 @@ export function apply(ctx, config, runHook = callHook) {
     const source = next();
     return decode ? decode.observe(options, source) : source;
   });
-  ctx.on('agent/created', ({agent}) => {
+  // Counted by the cockpit before it reopened this agent. inject() starts no turn: dsh adds the line to the next message.
+  let missedMail = env.AGENTSTACK_MISSED_MAIL;
+  ctx.on('agent/created', ({agent, source}) => {
     decode?.setSession(agent);
+    if (missedMail && source === 'resume' && !agent.session?.header?.parentSession) {
+      try {
+        agent.inject({id: randomUUID(), role: 'user', content: [{type: 'text', text: missedMail}],
+          source: {kind: 'orrery', form: 'notice', summary: missedMail}});
+        missedMail = undefined;
+      } catch { /* Only a note: the agent still opens. */ }
+    }
     return saveSession(agent, config, runHook);
   });
   if (config.history_binding) {

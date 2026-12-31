@@ -524,6 +524,8 @@ if [ "$MAIL_SERVER_ANSWERING" = 1 ]; then
     if [ "$CLAUDE_REGISTRATION_CONFIRMED" = 1 ] && shell_register_resolved_agent; then
         echo "ORRERY Mail server is running. This session is already registered."
         [ -n "${SHELL_UNRETIRE_NOTE:-}" ] && echo "$SHELL_UNRETIRE_NOTE"
+        # Counted by the cockpit before it reopened this agent. /clear and compaction do not repeat it.
+        [ "${SESSION_START_SOURCE:-}" = resume ] && [ -n "${AGENTSTACK_MISSED_MAIL:-}" ] && echo "$AGENTSTACK_MISSED_MAIL"
         echo "あなたは「${SHELL_REGISTERED_AGENT}」です（既存 identity・source: ${RESOLVED_AGENT_SRC}）。shell hook で登録済みです。"
         echo "接続経路は正本の明示契約と、提供された tool の説明・引数 schema で判定し、最初に一致した経路だけを使ってください。"
         echo "正本 embed-task が登録済み・儀式不要を明示している場合はそれが最優先です。parent の有無を問わず task を開始し、起動儀式として inbox を取得しないでください。"
