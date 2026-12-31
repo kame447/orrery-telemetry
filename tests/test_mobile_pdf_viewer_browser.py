@@ -1200,7 +1200,8 @@ def test_pdf_keeps_its_place_while_the_reader_is_away(pdf_browser, away):
                 page.click('.reader-more')
                 page.click('.reader-tools [data-tab=terminal]')
                 assert not page.locator('.pdf-viewer').count()
-                page.click('.reader-bar [aria-label="Conversation"]')
+                page.click('.reader-more')
+                page.click('.reader-tools [data-tab=conversation]')
             else:
                 # This fixture has no selectable pane. Rechecking it rebuilds the recovery button
                 # while the open document and its scroll container stay mounted.
