@@ -189,8 +189,22 @@ def reopen_codex(request, monkeypatch, tmp_path, registered):
     _, project = request.getfixturevalue("policy_env")
     runtime = tmp_path / "reopened"
     codex._seed_child_identity(runtime, project)
-    result, launched = codex._invoke_resume_entry(monkeypatch, tmp_path, project, runtime)
+    def start(name):
+        launch = server._launch_resume_tmux
+
+        def bootstrap(args, **kwargs):
+            # The pane runs the bootstrap only after receiving its environment.
+            assert "agentstack-codex-bootstrap" in args[-1]
+            registered()
+            assert server._missed_mail(codex.AGENT_ID, name) == ""
+            return launch(args, **kwargs)
+
+        monkeypatch.setattr(server, "_launch_resume_tmux", bootstrap)
+        return server._do_resume_codex(name)
+
+    result, launched = codex._invoke_resume_entry(monkeypatch, tmp_path, project, runtime, start=start)
     assert result["ok"], result
+    assert len(launched) == 1
     said = []
     for source, kind in (("startup", "startup"), ("resume", "resume"), ("compact", None)):
         if kind:

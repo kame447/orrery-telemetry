@@ -9347,7 +9347,8 @@ def _register_claude_resume(session: str, registration: dict, token: str, *, leg
 def _missed_mail(agent_id: int, name: str) -> str:
     """Say how much Mail came while this agent was closed: no terminal was there to show its notice, and it is still unread.
 
-    Ask before this opening registers the agent, which moves the time it was last open. This is only a note:
+    Count before re-registration. Mail records the owner's latest activity (registration, sends or file
+    reservations), not the time of incoming messages. This is only a note:
     when it cannot be counted, nothing is said and the agent opens either way.
     """
     try:
