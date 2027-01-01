@@ -615,10 +615,11 @@ def test_mobile_network_view_remote_portrait_relay_and_one_shot_fallback() -> No
     script = """
 const fs = require('fs');
 class StyleMap {
-  constructor() { this.map = {}; }
-  setProperty(k, v) { this.map[k] = String(v); }
-  removeProperty(k) { delete this.map[k]; }
+  constructor() { this.map = {}; this.priorities = {}; }
+  setProperty(k, v, priority = '') { this.map[k] = String(v); this.priorities[k] = String(priority); }
+  removeProperty(k) { delete this.map[k]; delete this.priorities[k]; }
   getPropertyValue(k) { return this.map[k] || ''; }
+  getPropertyPriority(k) { return this.priorities[k] || ''; }
 }
 class ClassList {
   constructor(el) { this.el = el; }
@@ -635,6 +636,7 @@ class El {
     this.children = []; this.dataset = {}; this.textContent = ''; this.value = '';
     this.listeners = {}; this.style = new StyleMap(); this.classList = new ClassList(this);
   }
+  get parentElement() { return this.parent || null; }
   get className() { return this.attrs.class || ''; }
   set className(v) { this.attrs.class = String(v); }
   setAttribute(k, v) {
