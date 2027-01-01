@@ -75,6 +75,20 @@ def test_report_requires_each_case_to_succeed(tmp_path, outcome):
         verify_report(report)
 
 
+@pytest.mark.parametrize("tag", ["testsuite", "testsuites"])
+@pytest.mark.parametrize("outcome", ["skipped", "failures", "errors"])
+def test_report_rejects_nonzero_suite_outcome(tmp_path, tag, outcome):
+    report = tmp_path / "required-browser.xml"
+    write_report(report)
+    suite = ElementTree.parse(report).getroot()
+    root = ElementTree.Element("testsuites")
+    root.append(suite)
+    (suite if tag == "testsuite" else root).set(outcome, "1")
+    ElementTree.ElementTree(root).write(report)
+    with pytest.raises(ValueError, match=f"nonzero or invalid {outcome}"):
+        verify_report(report)
+
+
 def test_report_rejects_missing_or_invalid_xml(tmp_path):
     report = tmp_path / "required-browser.xml"
     with pytest.raises(FileNotFoundError):
