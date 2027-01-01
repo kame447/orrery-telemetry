@@ -1104,27 +1104,31 @@ function renderGraphCounts(data,observed,fresh){
      agents:running.map(a=>({...a,displayName:a.name,isRemote:false,working:works(a),waiting:!works(a)}))}],
    };
   })();
- const allLive=counts.groups.flatMap(mg=>mg.agents);
- const attention=allLive.filter(needsReview);
- const matchList=(list,state)=>{
-  const matched=list.filter(a=>state==='work'?a.working:a.waiting);
-  if(state==='wait'){
-   const attn=matched.filter(needsReview),rest=matched.filter(a=>!needsReview(a));
-   return [...attn,...rest];
+ let attentionCount=0;
+ const workGroups=[],waitGroups=[];
+ for(const mg of counts.groups){
+  const work=[],review=[],wait=[];
+  for(const a of mg.agents){
+   const needs=needsReview(a);
+   if(needs)attentionCount++;
+   if(a.working)work.push(a);
+   if(a.waiting)(needs?review:wait).push(a);
   }
-  return matched;
- };
+  if(work.length)workGroups.push({mg,agents:work});
+  if(review.length||wait.length)waitGroups.push({mg,agents:review.concat(wait)});
+ }
  for(const group of statusAgentMenus){
   const {state,label}=group;
   const totalCount=state==='work'?counts.totalWorking:counts.totalWaiting;
   const labelWithCount=label+': '+totalCount;
-  const note=state==='work'&&attention.length?', need attention: '+attention.length:'';
+  const note=state==='work'&&attentionCount?', need attention: '+attentionCount:'';
   labels.push(labelWithCount+note);
   group.count.textContent=observed?String(totalCount):'–';
-  group.details.classList.toggle('has-attention',state==='work'&&attention.length>0);
+  group.details.classList.toggle('has-attention',state==='work'&&attentionCount>0);
   group.trigger.title=label+': '+(observed?(fresh?'':'last known ')+totalCount+note:'unavailable');
   group.trigger.setAttribute('aria-label',group.trigger.title);
-  const groupedItems=counts.groups.map(mg=>({mg,agents:matchList(mg.agents,state)})).filter(entry=>entry.agents.length>0);
+  const groupedItems=state==='work'?workGroups:state==='wait'?waitGroups:
+   counts.groups.map(mg=>({mg,agents:mg.agents.filter(a=>a.waiting)})).filter(entry=>entry.agents.length>0);
   const signature=JSON.stringify([
    observed,
    counts.multiMachine,

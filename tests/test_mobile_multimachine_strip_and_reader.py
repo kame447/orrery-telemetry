@@ -167,6 +167,56 @@ console.log(JSON.stringify({singleUnconf, singleOneMachine, multi}));
     assert [a["displayName"] for a in m["groups"][1]["agents"]] == ["RemoteOne", "RemoteTwo"]
 
 
+def test_count_strip_classifies_each_agent_once_and_preserves_order():
+    got = _node(r"""
+const fs = require('node:fs');
+const source = fs.readFileSync('./dashboard/mobile/mobile.js', 'utf8');
+function cut(text,start,end){
+  const a=text.indexOf(start),b=text.indexOf(end,a+start.length);
+  if(a<0||b<0||text.indexOf(start,a+start.length)!==-1)throw new Error('classification fixture anchor changed');
+  return text.slice(a,b);
+}
+const fn=cut(source,'function renderGraphCounts(data,observed,fresh){','\nfunction render(data){');
+const begin='  })();\n';
+const classify=cut(fn,begin,' for(const group of statusAgentMenus){').slice(begin.length);
+const countAndNote=cut(fn,'  const totalCount=','  labels.push(');
+const groupItems=cut(fn,'  const groupedItems=','  const signature=');
+const review=new Function(cut(source,'const attentionReasons=','const statusAgentMenus=')+'return needsReview;')();
+// Only the classification block is measured; row building and DOM paint are not.
+const menus=new Function('counts','needsReview',classify+
+  '\nreturn ["work","wait","unknown"].map(state=>{const label=state==="work"?"Working":"Waiting";\n'+
+  countAndNote+groupItems+'\nreturn {state,totalCount,note,groupedItems};});');
+const row=(name,act_state)=>Object.freeze({name,act_state,working:act_state==='work',waiting:act_state!=='work'});
+const group=(machineId,working,waiting,agents)=>Object.freeze({machineId,working,waiting,agents:Object.freeze(agents)});
+const g1=group('g1',1,4,[row('W','work'),row('N','wait'),row('U','unknown'),row('A','ask'),row('Q','question')]);
+const stale=group('stale',3,4,[]);
+const g2=group('g2',1,2,[row('N2','wait'),row('W2','work'),row('A2','ask')]);
+const fixture=(groups,totalWorking,totalWaiting)=>Object.freeze({groups:Object.freeze(groups),totalWorking,totalWaiting});
+const run=counts=>{
+  let calls=0;
+  const result=menus(counts,a=>{calls++;return review(a);});
+  const sameReferences=result.every(({groupedItems})=>groupedItems.every(({mg,agents})=>
+    counts.groups.includes(mg)&&agents.every(a=>mg.agents.includes(a))));
+  return {calls,sameReferences,menus:result.map(({state,totalCount,note,groupedItems})=>
+    [state,totalCount,note,groupedItems.map(({mg,agents})=>[mg.machineId,agents.map(a=>a.name)])])};
+};
+console.log(JSON.stringify({normal:run(fixture([g1,stale,g2],5,10)),
+  stale:run(fixture([stale],3,4)),empty:run(fixture([],0,0))}));
+""")
+    assert got["normal"] == {
+        "calls": 8, "sameReferences": True,
+        "menus": [
+            ["work", 5, ", need attention: 3", [["g1", ["W"]], ["g2", ["W2"]]]],
+            ["wait", 10, "", [["g1", ["A", "Q", "N", "U"]], ["g2", ["A2", "N2"]]]],
+            ["unknown", 10, "", [["g1", ["N", "U", "A", "Q"]], ["g2", ["N2", "A2"]]]],
+        ],
+    }
+    assert got["stale"] == {"calls": 0, "sameReferences": True,
+        "menus": [["work", 3, "", []], ["wait", 4, "", []], ["unknown", 4, "", []]]}
+    assert got["empty"] == {"calls": 0, "sameReferences": True,
+        "menus": [["work", 0, "", []], ["wait", 0, "", []], ["unknown", 0, "", []]]}
+
+
 def test_busy_counts_keep_phone_totals_without_selectable_agents():
     got, expired = _node("""
 const core = require('./dashboard/network_core.js');
