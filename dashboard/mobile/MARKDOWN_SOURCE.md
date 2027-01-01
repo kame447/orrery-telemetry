@@ -8,6 +8,8 @@ Intelligent UI fence-hook overlay, shared verbatim with the Core parser.
 Every other byte of the body is unchanged from the pinned upstream source.
 Exact `orrery-ui` fences keep their source and copy controls as literal code
 when disabled or rejected; ordinary code and Markdown retain their behavior.
+Readers may lower the successful widget limit from four to the remaining
+local capacity; the separate four-attempt and 32 KiB limits do not change.
 Mobile styling and integration belong in `mobile.css` and `conversation.js`.
 Do not edit the bundled parser independently.
 
@@ -39,5 +41,7 @@ It needs `conversation_document_quote.js`, a copy of the upstream file of the sa
 The phone's own quote icon and the room beside the text are set in `conversation.js` and `mobile.css`.
 
 `conversation_find.js` and `conversation_find.css` are based on the upstream files of the same name, for the find field
-that the PC and the phone share. Their first line names the source blob. The phone's sizes are in `mobile.css`.
+that the PC and the phone share. Their first line names the source blob. The Find JavaScript includes
+an exact shared Orrery #442 query-activity overlay; the source test pins its body and verifies the
+inverse overlay against the original upstream blob. The phone's sizes are in `mobile.css`.
 The cockpit stylesheet also hides desktop reply and approval controls. The source test pins both variants separately.

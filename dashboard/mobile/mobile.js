@@ -3447,7 +3447,7 @@ function swipeAvailable(){
   &&!q('.conversation-preview,.conversation-find.open')&&!window.getSelection?.()?.toString();
 }
 function swipeSurface(target){
- if(target.closest?.('button,a,input,textarea,select,summary,[role="button"],.reader-receipt'))return null;
+ if(target.closest?.('button,a,input,textarea,select,summary,[role="button"],.reader-receipt,[data-orrery-intelligent-ui]'))return null;
  const surface=target.closest?.('.conversation-list,#terminal-output');
  if(!surface)return null;
  for(let node=target;node;node=node.parentElement){
@@ -5231,6 +5231,13 @@ function wireRuntime(runtime,detail,toast,trigger){
   event.preventDefault();event.stopPropagation();closeDetail(true);
  });
 }
+function paintReaderIntelligentUI(control=document.getElementById('readerIntelligentUI'),note=document.getElementById('readerIntelligentUIStatus')){
+ if(!control||!note)return;
+ const state=conversation()?.intelligentUIState?.();
+ control.checked=state?.enabled===true;control.disabled=!state?.available;
+ note.textContent=state?.storageFailed?'Off for this page · setting not saved':!state?.available?'Unavailable · Markdown stays visible':state.paused?'Paused for Demo privacy':state.active?'On · this browser only':'Off · this browser only';
+}
+window.addEventListener('orrery-intelligent-ui-change',()=>paintReaderIntelligentUI());
 function readerBar(){
  const bar=make('div','reader-bar'),who=make('div','reader-person'),portrait=make('img');portrait.src=window.AGENTSTACK_DEMO.portraitURL(name);portrait.alt='';window.AGENTSTACK_DEMO.attachPortraitFallback?.(portrait,name,()=>{portrait.remove();});
  const shortName=baseName||name;
@@ -5351,6 +5358,12 @@ function readerBar(){
    sound.type='checkbox';sound.id='penWheelSound';
    sound.onchange=()=>{try{localStorage.setItem('orrery.pen.sound',sound.checked?'1':'0');}catch{sound.checked=false;}};
    label.append(sound,make('span','','Pen wheel sound'));tools.append(label);
+   const visualLabel=make('label','reader-icon'),visual=make('input'),visualCopy=make('span','reader-intelligent-ui-label','Intelligent UI (experimental)'),visualStatus=make('small','reader-intelligent-ui-status');
+   visual.type='checkbox';visual.id='readerIntelligentUI';visual.setAttribute('aria-label','Intelligent UI');visual.setAttribute('aria-describedby','readerIntelligentUIStatus');
+   visualStatus.id='readerIntelligentUIStatus';visualStatus.setAttribute('role','status');
+   visualCopy.append(visualStatus);visualLabel.append(visual,visualCopy);tools.append(visualLabel);
+   visual.onchange=()=>{conversation()?.setIntelligentUIPreference?.(visual.checked);paintReaderIntelligentUI(visual,visualStatus);};
+   paintReaderIntelligentUI(visual,visualStatus);
   }
   tools.ontoggle=()=>{
    if(phone&&tools.matches(':popover-open')){
@@ -5358,6 +5371,7 @@ function readerBar(){
     owner.OrreryUsage?.acknowledge();
    }
    try{sound.checked=localStorage.getItem('orrery.pen.sound')!=='0';}catch{}
+   paintReaderIntelligentUI();
    window.OrreryMobileBack?.sync();
   };
   tools.addEventListener('click',e=>{if(e.target.closest('button')&&tools.matches(':popover-open'))tools.hidePopover();},true);

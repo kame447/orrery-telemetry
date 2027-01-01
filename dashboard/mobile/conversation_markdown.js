@@ -645,7 +645,7 @@
   // Reader-only Intelligent UI projection. Every attempt shares one budget
   // per document; completed invalid blocks still consume that budget.
   function intelligentFence(info,source,closed,host,budget){
-    if(!budget||!closed||info!=='orrery-ui'||budget.blocks>=4||budget.bytes>=32768)return null;
+    if(!budget||!closed||info!=='orrery-ui'||budget.blocks>=4||budget.widgets>=budget.limit||budget.bytes>=32768)return null;
     budget.blocks++;
     const remaining=32768-budget.bytes;
     // UTF-8 is at least as long as the UTF-16 code units here. Do not encode
@@ -661,8 +661,9 @@
       const spec=api.parse(source);
       if(spec==null)return null;
       const doc=host.ownerDocument||document,node=api.render(spec,doc);
-      return node?.nodeType===1&&node.ownerDocument===doc&&node.parentNode===null&&
-        node.hasAttribute('data-orrery-intelligent-ui')?node:null;
+      if(node?.nodeType!==1||node.ownerDocument!==doc||node.parentNode!==null||
+        !node.hasAttribute('data-orrery-intelligent-ui'))return null;
+      budget.widgets++;return node;
     }catch(_){return null;}
   }
   // `tight`: a list item without blank lines; its text needs no paragraph.
@@ -840,7 +841,9 @@
       }
     }
     const body=lines.slice(start);
-    const uiBudget=options.intelligentUI===true&&!options.obsidian?{blocks:0,bytes:0}:null;
+    const limit=options.intelligentUIWidgetLimit===undefined?4:options.intelligentUIWidgetLimit;
+    const uiBudget=options.intelligentUI===true&&!options.obsidian&&Number.isSafeInteger(limit)&&limit>=1&&limit<=4?
+      {blocks:0,bytes:0,widgets:0,limit}:null;
     blocks(options.obsidian?stripObsidianComments(body):body,host,0,false,options,uiBudget);
     return host;
   }
