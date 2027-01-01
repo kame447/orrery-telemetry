@@ -607,7 +607,14 @@
     const position=n=>moved.has(n.id)?moved.get(n.id):n.offsets;
     function relocate(changes,fresh){
       const pending=notes.filter(n=>position(n)&&!n.page);
-      if(!pending.length||!changes)return;
+      if(!pending.length)return;
+      if(!changes){
+        // The caller is replacing changed Markdown. Without the relocation
+        // engine no old text offset is evidence of a surviving selection.
+        // Keep the staged note, quote and original offsets for review/send.
+        for(const n of pending)if(!n.ink&&n.kind!=='area'&&!n.visual&&!n.imageVersion)moved.set(n.id,null);
+        return;
+      }
       if(root.OrreryDemo?.on)root.OrreryDemo.maskContent(fresh);
       const was=changes.print(getDocEl()),now=changes.print(fresh);
       for(const n of pending){
