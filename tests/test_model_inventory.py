@@ -52,6 +52,25 @@ def test_controller_is_shared_and_filters_private_fields(monkeypatch):
     assert calls == [{'operation':'status'}]
 
 
+def test_contradictory_vram_reading_does_not_claim_full_usage(monkeypatch):
+    controller = server.model_controller
+    gpus = [dict(label='Contradictory', used=32768, total=24576, util=42),
+            dict(label='Contradictory without utilization', used=32768, total=24576, util=None),
+            dict(label='Positive usage at zero total', used=1, total=0, util=None),
+            dict(label='Zero total and usage', used=0, total=0, util=0),
+            dict(label='Empty', used=0, total=24576, util=0),
+            dict(label='Full', used=24576, total=24576, util=100),
+            dict(label='Partial', used=None, total=24576, util=31),
+            dict(label='Unknown total', used=512, total=None, util=12)]
+    original = [dict(gpu) for gpu in gpus]
+    monkeypatch.setattr(controller, 'read', lambda: [
+        dict(provider='shop', url_index=0, models=[], gpus=gpus)])
+    monkeypatch.setattr(controller, 'writable', lambda: False)
+    projected = controller.inventory({}, native, {})[0]['gpus']
+    assert projected == [dict(gpu, used=None) for gpu in gpus[:3]] + gpus[3:]
+    assert gpus == original  # Do not change the controller's observations or controls.
+
+
 def test_missing_status_preserves_names_and_only_projects_our_load(monkeypatch):
     c = server.model_controller
     now = c.time.monotonic()
