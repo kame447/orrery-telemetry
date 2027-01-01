@@ -1505,6 +1505,124 @@ def test_disabling_send_keeps_the_pending_result_connected():
     assert replies == [(200, dict(ok=False, error='Resume skipped', stopped=True))]
 
 
+@pytest.mark.parametrize('case, expected_status, reason, sent', [
+    ('refused', 200, None, 1),
+    ('exited', 200, None, 1),
+    ('booked', 200, None, 1),
+    ('schema', 503, 'response_invalid', 1),
+    ('json', 503, 'response_invalid', 1),
+    ('timeout', 503, 'response_timeout', 1),
+    ('epoch_before', 503, 'not_sent_epoch_changed', 0),
+    ('epoch_reply', 503, 'response_epoch_changed', 1),
+    ('connect', 503, 'not_sent_transport', 0),
+    ('partial', 503, 'outcome_unknown', 1),
+    ('denied', 503, 'response_denied', 1),
+    ('other_operation', 503, None, 1),
+    ('wrong_owner', 403, None, 0),
+])
+def test_session_failure_classification_uses_actual_client_and_relay(monkeypatch, case, expected_status, reason, sent):
+    from email.message import Message
+    from io import BytesIO
+    from types import SimpleNamespace
+    from dashboard import mobile_input
+
+    epoch, ticket = 'a'*32, 'b'*32
+    operation = 'targets' if case == 'other_operation' else 'session'
+    payload = dict(epoch=epoch, action='exit', ticket=ticket) if operation == 'session' else dict(epoch=epoch, name='Fixture')
+    data = json.dumps(payload).encode()
+    base = dict(contract=mobile_input.CONTRACT, epoch=epoch)
+    value = dict(base, ok=False, error='Approval is waiting.', stopped=False)
+    if case == 'exited':
+        value = dict(base, ok=True, result='exited', stopped=True)
+    elif case == 'booked':
+        value = dict(base, ok=True, result='booked', stopped=False)
+    elif case == 'schema':
+        value = dict(base, ok=True, stopped=False, error='synthetic-private-marker')
+    elif case == 'epoch_reply':
+        value['epoch'] = 'c'*32
+    wire = b'{' if case == 'json' else json.dumps(value).encode()
+    calls = []
+
+    class Response:
+        status = 403 if case == 'denied' else 200
+        headers = Message()
+        for key, content in [('Content-Type','application/json'), ('Cache-Control','no-store'),
+                             ('Content-Length',str(len(wire)))]:
+            headers[key] = content
+
+        def getheader(self, key, default=None):
+            return self.headers.get(key, default)
+
+        def read(self, limit):
+            return wire[:limit]
+
+    class Connection:
+        def __init__(self, host, port, timeout):
+            assert host == '127.0.0.1' and port == 12345
+            self.sock = SimpleNamespace(shutdown=lambda *_: None)
+
+        def connect(self):
+            if case == 'connect':
+                raise OSError('synthetic-private-marker')
+
+        def request(self, method, path, body, headers):
+            assert method == 'POST' and path == '/_mobile/terminal/'+operation
+            actual = json.loads(body)
+            assert actual['owner'] == 'owner@example.test' and actual['epoch'] == epoch
+            calls.append(actual)
+            if case == 'partial':
+                raise OSError('synthetic-private-marker')
+
+        def getresponse(self):
+            if case == 'timeout':
+                raise TimeoutError('synthetic-private-marker')
+            return Response()
+
+        def close(self):
+            pass
+
+    # No socket, real adapter, process, credentials or terminal is needed.
+    monkeypatch.setattr(mobile_input, 'http', SimpleNamespace(client=SimpleNamespace(
+        HTTPConnection=Connection, HTTPException=http.client.HTTPException)))
+    client = mobile_input.InputClient(12345, 'owner@example.test')
+    if case == 'epoch_before':
+        client.epoch = 'c'*32
+    handler = relay.Handler.__new__(relay.Handler)
+    handler.server = SimpleNamespace(mobile_input=client, mobile_session_controls=True,
+        mobile_can_send=lambda: True, mobile_config=SimpleNamespace(
+            owner_login='owner@example.test', public_origin='https://viewer.example.ts.net:9443'))
+    handler.command = 'POST'
+    handler.path = '/view/terminal/'+operation
+    handler.requestline = f'POST {handler.path} HTTP/1.1'
+    handler.headers = Message()
+    for key, content in [('Host','viewer.example.ts.net:9443'), ('Origin','https://viewer.example.ts.net:9443'),
+                         ('Tailscale-User-Login','other@example.test' if case=='wrong_owner' else 'owner@example.test'),
+                         ('Content-Type','application/json'), ('Content-Length',str(len(data)))]:
+        handler.headers[key] = content
+    handler.rfile, handler.wfile = BytesIO(data), BytesIO()
+    handler.connection = SimpleNamespace(shutdown=lambda *_: None)
+    # Wire sink only; preserve actual admission, JSON decode, dispatch, response schema and serialization.
+    statuses = []
+    def headers(status, length, mime, **kwargs):
+        statuses.append((status, length, kwargs['cache_control']))
+    handler._send_headers = headers
+    handler.do_POST()
+    body = handler.wfile.getvalue()
+    assert statuses == [(expected_status, len(body), 'no-store')]
+    result = json.loads(body)
+    if expected_status == 200:
+        assert result == value
+    elif expected_status == 403:
+        assert result == {'error':'input_request_denied'}
+    else:
+        expected = {'error':'input_unavailable', 'state':'unavailable'}
+        if reason is not None:
+            expected['session_failure'] = reason
+        assert result == expected
+    assert len(calls) == sent
+    assert b'synthetic-private-marker' not in body and b'owner@example.test' not in body and ticket.encode() not in body
+
+
 @pytest.mark.parametrize('managed', [False, True])
 def test_session_client_marks_only_managed_send_requests(managed):
     from dashboard.mobile_input import CONTRACT, InputClient
