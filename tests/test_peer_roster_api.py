@@ -1086,6 +1086,77 @@ def test_only_the_reply_of_a_connected_peer_gets_the_longer_time(tmp_path, monke
         assert told == [1]
 
 
+def test_peer_roster_reads_persisted_metadata_only_when_fallback_needs_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(server, "_PEER_SNAPSHOT_CACHE", {})
+    monkeypatch.setattr(server, "_PEER_SNAPSHOT_INFLIGHT", {})
+    monkeypatch.setattr(server, "_PEER_LAST_LIVE_ROSTER", {})
+    peer = {"label": "fixture", "base_url": "https://fixture.invalid", "cert_sha256": "a" * 64}
+    other = {"label": "other", "base_url": "https://other.invalid", "cert_sha256": "b" * 64}
+    persisted = tmp_path / "peer-created-at.json"
+    original = json.dumps({"version": 1, "peers": {
+        p["label"]: {"base_url": p["base_url"], "cert_sha256": p["cert_sha256"], "machine_created_at": ts}
+        for p, ts in ((peer, 123), (other, 456))
+    }})
+    persisted.write_text(original, encoding="utf-8")
+    now = [100.]
+    monkeypatch.setattr(server.time, "monotonic", lambda: now[0])
+    reads, calls, read_counts = [], [], []
+    read_metadata = server._persisted_peer_created_at
+
+    def tracked_read(p):
+        reads.append((p["label"], p["cert_sha256"]))
+        return read_metadata(p)
+
+    def fetch(_cfg, p, _timeout, _answering):
+        calls.append((p["label"], p["cert_sha256"]))
+        if len(calls) > 1:
+            raise server._PeerSnapshotError(403, "denied")
+        return dict(machine_label="fixture", agents=[dict(name="Worker", running=True)],
+                    roster_observed=True, roster_stale=False, mail_instance_id="ab" * 16)
+
+    monkeypatch.setattr(server, "_persisted_peer_created_at", tracked_read)
+    monkeypatch.setattr(server, "_mtls_get_peer_agents", fetch)
+
+    first = server._fetch_peer_roster({}, peer, 1000)
+    read_counts.append(len(reads))
+    assert first["state"] == "connected" and first["mail_instance_id"] == "ab" * 16
+    assert first["machine_created_at"] is None
+    assert server._fetch_peer_roster({}, peer, 1000) == first
+    read_counts.append(len(reads))
+    cached = server._PEER_SNAPSHOT_CACHE[server._peer_cache_key({}, peer)]
+    now[0] += server._PEER_TIMEOUT_GRACE + 1
+    cached["busy_until"] = now[0] + 1
+    busy = server._fetch_peer_roster({}, peer, 1001)
+    read_counts.append(len(reads))
+    assert busy["state"] == "connected" and busy["directory_stale"] and busy["show_last_counts"]
+    assert busy["mail_instance_id"] is None and busy["agents"] == first["agents"]
+    assert busy["synced_at"] == first["synced_at"]
+    assert calls == [("fixture", "a" * 64)]
+
+    now[0] += 2
+    failed = server._fetch_peer_roster({}, peer, 1002)
+    read_counts.append(len(reads))
+    assert failed["state"] == "degraded" and failed["auth"] == "failed" and failed["stale"]
+    assert failed.get("mail_instance_id") is None and failed["machine_created_at"] == 123
+    assert failed["agents"] == first["agents"] and failed["synced_at"] == first["synced_at"]
+    assert server._fetch_peer_roster({}, peer, 1003) == failed
+    read_counts.append(len(reads))
+
+    independent = server._fetch_peer_roster({}, other, 1003)
+    read_counts.append(len(reads))
+    assert independent["state"] == "offline" and independent["machine_created_at"] == 456
+    replacement = server._fetch_peer_roster({}, {**peer, "cert_sha256": "c" * 64}, 1003)
+    read_counts.append(len(reads))
+    assert replacement["state"] == "offline" and replacement["machine_created_at"] is None
+    assert replacement["auth"] == independent["auth"] == "failed"
+    assert replacement["agents"] == independent["agents"] == []
+    assert replacement.get("mail_instance_id") is independent.get("mail_instance_id") is None
+    assert calls == [("fixture", "a" * 64)] * 2 + [("other", "b" * 64), ("fixture", "c" * 64)]
+    assert persisted.read_text(encoding="utf-8") == original
+    assert read_counts == [0, 0, 0, 1, 2, 3, 4]
+
+
 def test_peer_snapshot_stale_retention_backoff_recovery_and_singleflight(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

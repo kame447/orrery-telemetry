@@ -21039,12 +21039,12 @@ def _fetch_peer_roster(
     with _PEER_SNAPSHOT_LOCK:
         now_mono = time.monotonic()
         cached = _PEER_SNAPSHOT_CACHE.get(cache_key)
-        last_live = _get_last_live_roster(peer)
-        last_meta = _get_peer_meta(peer)
         if isinstance(cached, dict):
             cached_snapshot = cached
             if cached.get("failed"):
                 if now_mono < float(cached.get("cooldown_until") or 0.0):
+                    last_live = _get_last_live_roster(peer)
+                    last_meta = _get_peer_meta(peer)
                     return _build_failure_roster_result(peer, cached, last_live, last_meta)
             elif _recent_peer_roster(cached, now_mono):
                 return _build_positive_cached_roster(peer, cached)
