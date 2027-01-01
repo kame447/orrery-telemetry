@@ -134,7 +134,7 @@ def normalize(text):
     return _ANSI.sub('', text).replace('\r','').replace('\xa0',' ')
 
 
-def pane_fenced_rows(lines):
+def pane_fenced_rows(lines, *, include_unmatched=False):
     fenced_rows = set()
     fence = ""
     opening = 0
@@ -150,7 +150,7 @@ def pane_fenced_rows(lines):
         elif not fence or (info and not explicit_opening):
             opening, fence, explicit_opening = index, delimiter, bool(info)
     # In a clipped pane an untagged delimiter may close an unseen opener.
-    if fence and explicit_opening:
+    if fence and (explicit_opening or include_unmatched):
         fenced_rows.update(range(opening, len(lines)))
     return fenced_rows
 
@@ -573,10 +573,32 @@ def _approval_options(rows, cursor):
     return []
 
 
+def _codex_mcp_wait(lines):
+    """Recognize a notification only. Never export arguments or authorize a key."""
+    start = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 97), -1)
+                  if lines[i].strip() == "Field 1/1"), None)
+    if start is None:
+        return False
+    # Words can wrap in the title, labels or footer. Require the complete menu
+    # at the end of the pane and treat an unfinished example as code.
+    body = " ".join(" ".join(lines[start + 1:]).split())
+    title = re.match(r'Allow the [\w.-]+ MCP server to run tool "[\w.-]+"\? ', body)
+    if not title:
+        return False
+    options = re.search(
+        r" (?:› )?1\. Allow (?:› )?2\. Allow for this session "
+        r"(?:› )?3\. Always allow (?:› )?4\. Cancel enter to submit \| esc to cancel$", body)
+    if not options or options[0].count("› ") != 1 or options.start() <= title.end():
+        return False
+    return not any(i >= start for i in pane_fenced_rows(lines, include_unmatched=True))
+
+
 def approval_menu(current):
     """Return the harness and any fixed lines safe to quote in a notification."""
     tail = (row.rstrip() for row in reversed(current) if row.strip())
     footer = next(tail, "").strip()
+    if footer.endswith("cancel") and _codex_mcp_wait(current):
+        return "codex", ("Codex MCP approval",)
     if re.fullmatch(r"enter (?:to )?(?:confirm|continue) · esc (?:to )?(?:cancel|exit|close)", footer.casefold()):
         rows = [row.strip() for row in current[-40:] if row.strip()]
         options = rows[-3:-1]
