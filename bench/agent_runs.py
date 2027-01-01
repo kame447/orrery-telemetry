@@ -586,8 +586,8 @@ def _tokens(collected):
     reasoning = None if harness == "agy" else column("reasoning")
     if harness == "codex":
         # Codex input_tokens already includes cached (and cache-write) input.
-        uncached = None if in_ is None or cr is None else [
-            i - c - (w or 0) for i, c, w in zip(in_, cr, cw or [0] * len(in_))]
+        uncached = None if in_ is None or cr is None or cw is None else [
+            i - c - w for i, c, w in zip(in_, cr, cw)]
         context = in_
     else:
         uncached = in_
