@@ -183,6 +183,123 @@ def test_resume_reopens_a_named_child_in_the_same_account(policy_env, monkeypatc
     assert server._resume_capability(AGENT, "codex", category="gone", open_terminal=False) == "ready"
 
 
+def test_named_model_resume_keeps_only_its_own_per_tool_approval(policy_env, monkeypatch):
+    import socket
+    import tomllib
+    from hooks import child_tools
+
+    tmp_path, project = policy_env
+    home, runtime = _lab(tmp_path), tmp_path / "runtime-named-mcp"
+    default = tmp_path / ".codex"
+    monkeypatch.setenv("CODEX_HOME", str(default))
+    monkeypatch.setenv("AGENTSTACK_CODEX_CHILD_APPROVAL", "on-request")
+    monkeypatch.setenv("AGENTSTACK_CHILD_SANDBOX", "on")
+    for key in ("AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY", "AGENTSTACK_NAMED_CODEX_HOME",
+                "AGENTSTACK_NAMED_CODEX_ID", "AGENTSTACK_CODEX_BIN", "AGENTSTACK_MCP_PROXY",
+                "AGENTSTACK_PYTHON", "AGENTSTACK_TOOLS_CHANGE_GENERATION"):
+        monkeypatch.delenv(key, raising=False)
+
+    def policy(tool: str, server: str) -> str:
+        return ('[mcp_servers.fixture]\n'
+                f'command = "/synthetic/{server}"\n'
+                'disabled_tools = ["blocked_write"]\n'
+                f'[mcp_servers.fixture.tools.{tool}]\napproval_mode = "approve"\n'
+                '[mcp_servers.fixture.tools.review_write]\napproval_mode = "prompt"\n')
+
+    lab_config, default_config = home / "config.toml", default / "config.toml"
+    _write_private(lab_config, 'approval_policy = "on-request"\nsandbox_mode = "workspace-write"\n'
+                   + lab_config.read_text() + policy("lab_read", "lab-server"))
+    _write_private(default_config, default_config.read_text() + policy("personal_read", "personal-server"))
+    project_config = project / ".codex" / "config.toml"
+    _write_private(project_config, '[mcp_servers.fixture]\ncommand = "/synthetic/project-server"\n'
+                   'disabled_tools = ["lab_read", "blocked_write"]\n'
+                   '[mcp_servers.fixture.tools.review_write]\napproval_mode = "prompt"\n')
+    sources = {p: p.read_bytes() for p in (lab_config, default_config, project_config)}
+    _seed_child_identity(runtime, project, write_home=False, state_updates={
+        **_named_state(home), "codex_mcp_profile": "inherit"})
+    child_tools.write_codex_record(
+        os.fspath(child_resume.tools_record_path(runtime, AGENT)),
+        child_tools.normalize("default", {"mcp": ["fixture"]}))
+
+    attempted, builds = [], []
+    def forbidden(*args, **kwargs):
+        attempted.append(True)
+        raise AssertionError("native CLI/process/network is outside this fixture")
+
+    # Simulate only the Python build-home helper process, using the real
+    # build_home entry point in this process. No shell or Codex CLI runs.
+    def helper(command, **kwargs):
+        assert Path(command[1]).name == "child_resume.py" and command[2] == "build-home"
+        args = dict(zip(command[3::2], command[4::2]))
+        assert args["--source"] == str(home) and args["--work-dir"] == str(project)
+        assert args["--mcp-profile"] == "inherit"
+        builds.append(args)
+        with monkeypatch.context() as scoped:
+            for key in ("AGENTSTACK_NAMED_CODEX_HOME", "AGENTSTACK_NAMED_CODEX_ID",
+                        "AGENTSTACK_TOOLS_CHANGE_GENERATION", "AGENTSTACK_CODEX_BIN"):
+                if key in kwargs["env"]:
+                    scoped.setenv(key, kwargs["env"][key])
+                else:
+                    scoped.delenv(key, raising=False)
+            child_resume.build_home(
+                home=Path(args["--home"]), source=Path(args["--source"]), runner=Path(args["--runner"]),
+                child=args["--child"], project_key=args["--project-key"],
+                token_file=Path(args["--token-file"]), mcp_url=args["--mcp-url"],
+                mail_env=args["--mail-env"], runtime_dir=Path(args["--runtime-dir"]),
+                bearer_mode=args["--bearer-mode"], python_bin=args["--python-bin"],
+                mcp_profile=args["--mcp-profile"], overlay_setting=args["--overlay"],
+                work_dir=Path(args["--work-dir"]), screen_generation=args["--screen-generation"])
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    process_api = SimpleNamespace(**vars(subprocess))
+    process_api.run, process_api.Popen = helper, forbidden
+    monkeypatch.setattr(server, "subprocess", process_api)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
+    monkeypatch.setattr(child_resume, "_observed_local_hook_trust", lambda *_: [])
+    checks = []
+    monkeypatch.setattr(server, "named_codex_providers", lambda: [_account(home, checks=checks)])
+    monkeypatch.setattr(server.shutil, "which", lambda name: None)
+    monkeypatch.setattr(server, "lookup_agent", lambda _name: {"category": "gone", "program": "codex-cli"})
+    monkeypatch.setattr(server, "_agent_program", lambda _name: "codex-cli")
+    monkeypatch.setattr(server, "_has_session", lambda _name: False)
+    monkeypatch.setattr(server, "_child_session_live", lambda *_a: False)
+    monkeypatch.setattr(server, "_tmux_run", lambda *_a, **_k: subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(server, "_worktree_git_common_dir", lambda cwd: None)
+    monkeypatch.setattr(server, "_resume_capability", lambda *_a, **_k: "ready")
+    monkeypatch.setattr(server, "_launch_model_choice", lambda *_a: {"model": "next-model", "effort": None})
+
+    result, launched = _invoke_resume_entry(monkeypatch, tmp_path, project, runtime,
+        start=lambda name: server.do_jump(name, model="next-model", open_terminal=False))
+    assert result["ok"] and result["model"] == "next-model", result
+    assert len(builds) == len(launched) == 1 and not attempted
+    assert checks and checks[0]["codex_home"] == home
+    command = " ".join(launched[0])
+    assert " -m next-model" in command and "AGENTSTACK_CODEX_MODEL=next-model" in command
+    assert "--sandbox workspace-write" in command and "--ask-for-approval on-request" in command
+    assert "danger-full-access" not in command
+    generated = runtime / "child-agents" / f"{AGENT}.codex-home" / "config.toml"
+    parsed = tomllib.loads(generated.read_text())
+    fixture = parsed["mcp_servers"]["fixture"]
+    assert fixture["command"] == "/synthetic/lab-server"
+    assert fixture["tools"] == {"lab_read": {"approval_mode": "approve"}, "review_write": {"approval_mode": "prompt"}}
+    assert fixture["disabled_tools"] == ["blocked_write"]
+    assert fixture["enabled"] is True and fixture["required"] is True
+    assert "default_tools_approval_mode" not in fixture
+    assert set(parsed["mcp_servers"]["orrery-mail"]["tools"]) == set(child_resume.CHILD_PROXY_TOOLS)
+    assert parsed["approval_policy"] == "on-request" and parsed["sandbox_mode"] == "workspace-write"
+    assert {p: p.read_bytes() for p in sources} == sources
+    retained = json.loads((runtime / "child-agents" / f"{AGENT}.json").read_text(encoding="utf-8"))
+    assert retained["named_codex_home"] == str(home) and retained["named_codex_id"] == "lab"
+    assert retained["codex_mcp_profile"] == "inherit" and not retained.get("full_access")
+    assert not retained.get("restart_access") and not retained.get("permission_adoption")
+    # The project layer remains unchanged and the same cwd is passed to the
+    # native process. Effective native project precedence is not run here.
+
+
 @pytest.mark.parametrize("problem", ["login", "unregistered", "other_home", "plugin"])
 def test_resume_refuses_a_named_child_whose_account_is_not_verified(policy_env, monkeypatch, problem):
     tmp_path, project = policy_env
