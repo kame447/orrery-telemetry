@@ -330,6 +330,7 @@ def test_mobile_roster_leaves_deliverables_index_to_graph_and_desktop(roster, mo
     assert {row["name"]: row["deliv"] for row in desktop["agents"]} == {"Agent0000": 1, "Agent0001": 0}
     assert calls == [1, 1]
 
+
 def test_agents_payload_is_unchanged_by_the_batched_read(roster, monkeypatch):
     batched = server.build_agents(None)
     server._RESUME_CAPABILITY_CACHE.clear()
