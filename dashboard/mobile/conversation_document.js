@@ -156,6 +156,43 @@
       host.append(commentBtn);commentBtn.hidden=true;
     }
     let selected=null,selectedRange=null,frame=0;
+    // On narrow Markdown readers the quote and pin columns are shared.
+    // Keep the text geometry fixed; move only the floating selection actions.
+    function placeShared(area,range,quote,comment,speaker,marks){
+      const pad=4,left=area.left+pad,right=area.right-pad,top=area.top+pad,bottom=area.bottom-pad;
+      const overlaps=(a,b)=>a.left<b.right+pad&&a.right>b.left-pad&&a.top<b.bottom+pad&&a.bottom>b.top-pad;
+      const obstacles=[...range.getClientRects(),...Array.from(marks.querySelectorAll('.doc-comment-tag'),pin=>pin.getBoundingClientRect())]
+        .filter(r=>r.width&&r.height&&r.bottom>top&&r.top<bottom&&r.right>left&&r.left<right);
+      function place(nodes,x,y,onlyGutter=false){
+        const widths=nodes.map(n=>n.offsetWidth),w=widths.reduce((sum,v)=>sum+v,0)+pad*(nodes.length-1);
+        const h=Math.max(...nodes.map(n=>n.offsetHeight));
+        if(!w||!h||right-left<w||bottom-top<h)return false;
+        const clamp=(v,a,b)=>Math.round(Math.max(a,Math.min(b,v)));
+        const xs=onlyGutter?[right-w]:[x,right-w,left];
+        const ys=[...new Set([y,top,bottom-h,...obstacles.flatMap(r=>[r.top-h-pad,r.bottom+pad])].map(v=>clamp(v,top,bottom-h)))];
+        let best=null,score=Infinity;
+        for(const rawX of xs)for(const rawY of ys){
+          const px=clamp(rawX,left,right-w),py=clamp(rawY,top,bottom-h);
+          const rect={left:px,right:px+w,top:py,bottom:py+h};
+          if(obstacles.some(r=>overlaps(rect,r)))continue;
+          const distance=Math.abs(px-x)+Math.abs(py-y);
+          if(distance<score){best=rect;score=distance;}
+        }
+        if(!best)return false;
+        let px=best.left;
+        nodes.forEach((node,i)=>{node.style.left=px+'px';node.style.top=best.top+'px';px+=widths[i]+pad;});
+        obstacles.push(best);return true;
+      }
+      const xy=node=>[parseFloat(node.style.left),parseFloat(node.style.top)];
+      const [qx,qy]=xy(quote);
+      if(!place([quote],qx,qy,true)&&!place([quote],qx,qy))obstacles.push(quote.getBoundingClientRect());
+      if(!comment)return;
+      const [cx,cy]=xy(comment),pair=speaker?.offsetWidth?[comment,speaker]:[comment];
+      if(!place(pair,cx,cy)){
+        if(!place([comment],cx,cy))obstacles.push(comment.getBoundingClientRect());
+        if(pair.length>1){const [sx,sy]=xy(speaker);place([speaker],sx,sy);}
+      }
+    }
     function hide(){selected=null;selectedRange=null;button.hidden=true;if(commentBtn)commentBtn.hidden=true;view.classList.remove('has-document-quote');}
     function inspect(){
       frame=0;
@@ -201,8 +238,15 @@
           speaker.style.top=commentBtn.style.top;
         }
       }
+      const marks=doc.querySelector(':scope > .doc-comment-marks');
+      if(marks&&view.classList.contains('can-quote')&&root.CSS?.supports('selector(:dir(ltr))')&&view.matches(':dir(ltr)')&&root.matchMedia('(max-width:600px)').matches){
+        placeShared(area,range,button,commentBtn,host.querySelector('.read-selection'),marks);
+      }
     }
     const plan=()=>{if(!frame)frame=root.requestAnimationFrame(inspect);};
+    const marks=doc.querySelector(':scope > .doc-comment-marks');
+    const pinsObserver=marks&&typeof MutationObserver!=='undefined'?new MutationObserver(()=>{if(selected)plan();}):null;
+    pinsObserver?.observe(marks,{childList:true});
     for(const type of ['pointerdown','mousedown']){
       button.addEventListener(type,event=>event.preventDefault(),{signal});
       commentBtn?.addEventListener(type,event=>event.preventDefault(),{signal});
@@ -227,6 +271,7 @@
     root.addEventListener('resize',plan,{signal});
     root.visualViewport?.addEventListener('resize',plan,{signal});
     signal.addEventListener('abort',()=>{
+      pinsObserver?.disconnect();
       root.cancelAnimationFrame(frame);button.remove();commentBtn?.remove();view.classList.remove('has-document-quote');
     },{once:true});
   }
