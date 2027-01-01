@@ -392,6 +392,110 @@ def test_peer_cloud_size_change_rejects_pending_raster_results():
 """)
 
 
+def test_mobile_focus_automatic_fit_tracks_painted_frames_without_overriding_manual_view():
+    """A fake scheduler checks camera cadence, not browser performance or pixels."""
+    got = node(r"""
+let current;
+global.ResizeObserver=class {};
+global.document={
+    hidden:false,
+    body:{classList:{contains:name=>current.phone&&name==='phone-layout'}},
+    getElementById(id){return {hidden:false,getBoundingClientRect(){
+        return id==='phone-home'?{top:0,bottom:844}:id==='orbit-entry'?{top:712}:{top:0};
+    }};},
+    querySelectorAll(){return [];}
+};
+Object.defineProperty(globalThis,'performance',{configurable:true,value:{now:()=>current.now}});
+global.requestAnimationFrame=callback=>{current.queue.push(callback);return ++current.id;};
+global.window={OrreryNetworkCore:{...c,paint(){},step(...args){
+    current.steps++;
+    if(current.geometry)return c.step(...args);
+    current.now+=6; // Synthetic workload, not a wall-clock performance assertion.
+    return current.steps<7?1:0;
+}}};
+require('./dashboard/mobile/network_view.js');
+const proto=window.OrreryMobileNetwork.prototype;
+function run({geometry=false,phone=true,mode='focus',userView=false,dragging=false}={}){
+    current={geometry,phone,now:0,queue:[],id:0,steps:0,fitLog:[],frames:[]};
+    const params={...c.defaults,FRAME:.35,LWMUL:.6,repulsionGridMinNodes:512};
+    const map=new Map(),world={w:365,h:789};
+    if(geometry) [['Focus','local',false],['A','local',false],['B','remote',true],['C','remote',true]]
+        .forEach(([name,machineId,isRemote],i)=>{
+            const theta=i*2.3999632297,rad=35+Math.sqrt(i)*17;
+            map.set(name,{x:world.w*(isRemote?.70:.30)+Math.cos(theta)*rad,
+                y:world.h/2+Math.sin(theta)*rad,vx:0,vy:0,fixed:false,
+                machineId,machineName:machineId,isRemote,roleLabel:''});
+        });
+    const graph=Object.assign(Object.create(proto),{
+        map,mode,params,measure:()=>({w:390,h:844}),dimensions:()=>({w:390,h:844}),
+        world:()=>world,view:{vx:5,vy:10,k:1.25},elements:{clouds:[]},spawn:[],
+        edges:[{source:'Focus',target:'A'},{source:'Focus',target:'B'},{source:'B',target:'C'}],
+        panelTop:null,draggedNodes:new Map(dragging?[[1,{}]]:[]),dragged:'',
+        hot:150,raf:0,userView,reduced:false,comets:{placeCaptions(){}},placeFocusNames(){},
+        applyView(){current.fitLog.push({step:current.steps,...this.view,gx:map.get('Focus').x});}
+    });
+    if(!geometry){
+        graph.separateFocusNodes=()=>0;
+        graph.fit=()=>{current.fitLog.push({step:current.steps});current.now+=8;};
+    }else graph.fit(); // Isolate the settling camera, starting from a valid fit.
+    const initial={...graph.view};
+    graph.run();
+    let rafFrames=0;
+    while(current.queue.length&&rafFrames<(dragging?32:160)){
+        const stamp=++rafFrames*1000/60;
+        current.now=Math.max(current.now,stamp);
+        current.queue.shift()(stamp);
+        if(geometry){
+            const g=map.get('Focus'),v=graph.view;
+            current.frames.push({x:(g.x-v.vx)*v.k,gx:g.x,
+                fitted:current.fitLog.at(-1)?.step===current.steps});
+        }
+    }
+    const result={steps:current.steps,rafFrames,fitSteps:current.fitLog.map(f=>f.step),
+        hot:graph.hot,raf:graph.raf,viewUnchanged:JSON.stringify(initial)===JSON.stringify(graph.view)};
+    if(geometry){
+        const steps=current.frames.slice(1).map((f,i)=>({dx:f.x-current.frames[i].x,
+            worldDx:f.gx-current.frames[i].gx,fitted:f.fitted}));
+        const camera=current.fitLog.slice(1).map((f,i)=>{
+            const prev=current.fitLog[i];
+            return Math.abs((f.gx-f.vx)*f.k-(f.gx-prev.vx)*prev.k);
+        });
+        result.screenMax=Math.max(...steps.map(s=>Math.abs(s.dx)));
+        result.cameraMax=Math.max(...camera);
+        result.reverse=steps.filter(s=>s.worldDx<-.1&&s.dx>.1&&s.fitted).length;
+        const before=JSON.stringify(graph.view);
+        graph.fit();
+        result.finalExact=JSON.stringify(graph.view)===before;
+    }
+    return result;
+}
+console.log(JSON.stringify({
+    phone:run(),all:run({mode:'all'}),tablet:run({phone:false}),
+    manual:run({userView:true}),drag:run({dragging:true}),geometry:run({geometry:true})
+}));
+""")
+    phone = got['phone']
+    assert phone['fitSteps'] == [1, 2, 3, 4, 5, 6, 11]
+    assert phone['steps'] == 11 and phone['steps'] < phone['rafFrames'] <= 2 * phone['steps']
+    assert phone['hot'] == phone['raf'] == 0
+    for key in ('all', 'tablet'):
+        assert got[key]['fitSteps'] == [6, 11, 11]  # The other modes keep their existing cadence.
+        assert got[key]['steps'] == got[key]['rafFrames'] == 11
+    for key in ('manual', 'drag'):
+        assert got[key]['fitSteps'] == [] and got[key]['viewUnchanged']
+    assert got['manual']['hot'] == got['manual']['raf'] == 0
+    assert got['drag']['raf']  # An active drag keeps settling, but never auto-fits.
+
+    geometry = got['geometry']
+    # Fixed four-node synthetic world: a six-tick camera jump reverses the screen
+    # motion even while the selected node moves left. These are fixture-specific
+    # screen coordinates, not a device-wide pixel or frame-rate promise.
+    assert geometry['reverse'] == 0
+    assert geometry['cameraMax'] <= 1.5 and geometry['screenMax'] <= 4.5
+    assert len(geometry['fitSteps']) <= geometry['steps'] + 1  # No extra terminal fit.
+    assert geometry['finalExact'] and geometry['hot'] == geometry['raf'] == 0
+
+
 def test_fixed_nodes_spring_damping_and_view_fit():
     got=node("""
 const map=new Map([['A',{x:100,y:100,vx:0,vy:0,fixed:true}],['B',{x:320,y:100,vx:0,vy:0,fixed:false}]]);
