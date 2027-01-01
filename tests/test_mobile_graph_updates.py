@@ -97,6 +97,73 @@ def test_hidden_and_out_of_focus_changes_do_not_rebuild_graph(phone):
 
 
 
+def test_phone_focus_poll_result_keeps_actual_paint_and_fit_in_one_frame(phone):
+    _,js,wait,state=phone
+    graph(js,wait,state,5)
+    # The synthetic response changes only a disconnected edge. Deliver it
+    # while a real settling RAF is pending, without racing a wall-clock poll.
+    edges=[dict(source='Agent0',target='Agent1',kind='to',count=1),
+           dict(source='Agent1',target='Agent2',kind='to',count=1)]
+    state['snapshot']['graph']['edges']=edges
+    try:
+        js("""(()=>{
+          const n=testNetwork, raf=window.requestAnimationFrame, fit=n.fit, peer=n.pollPeerSnapshot;
+          const out=window.__focusCadence={done:false,error:null,scheduled:0};
+          const clean=window.__focusCadenceCleanup=()=>{
+            window.requestAnimationFrame=raf;n.fit=fit;n.pollPeerSnapshot=peer;n.pause();
+          };
+          n.pollPeerSnapshot=()=>{};
+          const initial=structuredClone(n.snapshot);initial.graph.edges=EDGES;
+          n.mode='focus';n.selected='Agent0';n.userView=false;n.update(initial);n.pause();
+          out.scope=[...n.map.keys()].sort();out.phone=document.body.classList.contains('phone-layout');
+          [...n.map.values()].forEach((g,i)=>{g.x=100+i*8;g.y=200;g.vx=g.vy=0;});
+          OrreryNetworkCore.paint(n.map,n.elements,n.params.NSIZE);n.fit();n.hot=150;
+          const transforms=()=>JSON.stringify([...n.elements.node].map(([name,node])=>[name,node.grp.getAttribute('transform')]));
+          let fits=0;
+          n.fit=function(...args){const result=fit.apply(this,args);fits++;return result;};
+          // Wrap only the initial scheduling call; keep the native RAF clock,
+          // original frame callback, real DOM paint, and real fit/applyView.
+          window.requestAnimationFrame=cb=>{
+            out.scheduled++;
+            return raf.call(window,stamp=>{
+              try{
+                const before=transforms(), count=fits;
+                out.frameEntry=n.mode==='focus'&&document.body.classList.contains('phone-layout')&&
+                  !n.userView&&!n.dragged&&!n.draggedNodes.size&&n.reduced===false&&n.hot===150&&
+                  n.raf===pending&&n.map===keptMap&&n.elements===keptElements&&n.layoutKey===keptLayout;
+                out.viewBefore=n.svg.getAttribute('viewBox');
+                cb(stamp);
+                out.moved=transforms()!==before;
+                out.fits=fits-count;out.viewAfter=n.svg.getAttribute('viewBox');
+                out.continues=n.raf!==0&&n.hot===149;
+                out.keptFrame=n.map===keptMap&&n.elements===keptElements&&n.layoutKey===keptLayout;
+                out.frameScope=[...n.map.keys()].sort();
+              }catch(error){out.error=String(error);}
+              finally{out.done=true;clean();}
+            });
+          };
+          try{n.run();}finally{window.requestAnimationFrame=raf;}
+          const pending=n.raf, keptMap=n.map, keptElements=n.elements, keptLayout=n.layoutKey;
+          const next=structuredClone(initial);
+          next.graph.edges.push({source:'Agent3',target:'Agent4',kind:'to',count:1});
+          n.update(next);
+          out.pending=!!pending;out.pollSeen=n.snapshot===next;
+          out.kept=n.raf===pending&&n.map===keptMap&&n.elements===keptElements&&n.layoutKey===keptLayout;
+          out.afterScope=[...n.map.keys()].sort();
+        })()""".replace('EDGES',json.dumps(edges)))
+        assert js("window.__focusCadence.pending&&window.__focusCadence.scheduled===1")
+        wait("window.__focusCadence.done")
+        got=js("window.__focusCadence")
+        assert got['error'] is None, got
+        assert got['phone'] and got['scope']==got['afterScope']==got['frameScope']==['Agent0','Agent1','Agent2'], got
+        assert got['pollSeen'] and got['kept'] and got['frameEntry'] and got['keptFrame'], got
+        # A moving non-terminal frame proves this is not the final-fit fallback.
+        assert got['moved'] and got['continues'], got
+        assert got['fits']==1, got
+    finally:
+        js("window.__focusCadenceCleanup?.()")
+
+
 def test_focus_keeps_period_mail_lineage_and_retired_peers_within_two_hops(phone):
     _,js,wait,state=phone
     graph(js,wait,state,9)
