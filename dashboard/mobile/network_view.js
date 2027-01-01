@@ -367,7 +367,7 @@ class NetworkView{
   const trackDash=`${maxArc.toFixed(2)} ${gap.toFixed(2)}`;
   const arcDash=`${(maxArc*rem).toFixed(2)} ${(C-maxArc*rem).toFixed(2)}`;
   if(!track||!glow||!arc){
-   const ring=node.querySelector('.spin-slot,.motion-ring');
+   const ring=node.querySelector('.motion-ring');
    if(!track){track=core.svgEl('circle',{class:'ctx-track',r:CTXR});node.insertBefore(track,ring);}
    if(!glow){glow=core.svgEl('circle',{class:'ctx-arc-glow',r:CTXR});node.insertBefore(glow,ring);}
    if(!arc){arc=core.svgEl('circle',{class:'ctx-arc',r:CTXR});node.insertBefore(arc,ring);}
@@ -704,17 +704,8 @@ class NetworkView{
      }
     });
     node.dataset.name=name;node.dataset.ringAgentKey=g.ringAgentKey;
-    // Keep the SVG transform on iOS, where composited foreignObjects can paint at the origin.
-    if(node.classList.contains('act-work')&&!CSS.supports('-webkit-touch-callout','none')){
-     // Rotate an HTML box so each frame can reuse the painted SVG arc.
-     const arc=node.querySelector('.motion-ring');
-     const slot=core.svgEl('foreignObject',{class:'spin-slot',x:-40,y:-40,width:80,height:80,'pointer-events':'none'});
-     const rotor=document.createElement('div'),dial=core.svgEl('svg',{viewBox:'-40 -40 80 80'});
-     rotor.className='motion-ring';
-     arc.removeAttribute('class');
-     arc.style.cssText='stroke:inherit;stroke-width:inherit';
-     arc.replaceWith(slot);slot.append(rotor);rotor.append(dial);dial.append(arc);
-    }
+    // Keep the shared SVG arc in its node coordinate space. A transformed
+    // HTML rotor inside foreignObject can paint at the viewport origin in WebKit.
     this.paintDecodeRing(node,g);return node;
  }
  drawElements(previousMap=null,previousMode=null,previousSelected=null){
