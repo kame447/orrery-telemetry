@@ -1426,6 +1426,75 @@ def test_phone_prefers_the_conversation_machine_and_opens_local_machine_names_lo
     ''')
 
 
+def test_phone_mail_refresh_reuses_each_profile_lookup_without_stale_marks():
+    run(r'''
+      const pairs=[['Local','Remote@peer'],['Local','Remote@peer'],['Missing','Dupe']];
+      const rows=pairs.map(([sender,recipient],i)=>({id:'mail'+i,kind:'mail',role:'assistant',text:'',ts:'',
+        mail:[{direction:'received',sender,recipients:[recipient],subject:'Fixture',importance:'normal',coverage:'complete',body:'Body'}]}));
+      reply=async()=>page(rows);
+      const root=C.mount('Vega');body.append(root);await settle();
+      const list=root.querySelector('.conversation-list'),peers=list.querySelectorAll('.conversation-mail-peer');
+      assert.equal(peers.length,6);
+      const marks=peers.map(peer=>{
+        const mark=peer.querySelector('.conversation-mail-mark');
+        mark.closest=sel=>{assert.equal(sel,'.conversation-mail-peer');return peer;};
+        return mark;
+      });
+      // Also preserve a mark without a parent peer (the optional closest path).
+      const orphan=new El('span');orphan.className='conversation-mail-mark';orphan.dataset.peerName='Local';orphan.hidden=true;
+      orphan.closest=()=>null;list.append(orphan);marks.push(orphan);
+      const names=['Local','Remote@peer','Local','Remote@peer','Missing','Dupe','Local'];
+      assert.deepEqual(marks.map(m=>m.dataset.peerName),names);
+      let profiles=new Map(),lookups=[],faces=[],layouts=0;
+      const originalQuery=list.querySelectorAll.bind(list);
+      list.querySelectorAll=sel=>{if(sel==='.conversation-mail-route')layouts++;return originalQuery(sel);};
+      const api={
+        forName(n){lookups.push(n);const p=profiles.get(n);return p?{...p}:null;},
+        face(n){faces.push(n);assert.ok(profiles.has(n));const face=new El('span');face.dataset.model=profiles.get(n).model;return face;},
+      };
+      const install=(entries)=>{profiles=new Map(entries.map(([name,model])=>[name,{name,model}]));context.OrreryMobileProfile=api;};
+      const reads=fetches.length;
+      const refresh=(faceNames,layoutCount)=>{
+        const previous=marks.map(m=>({key:m.dataset.profile,face:m.children[0]}));
+        lookups=[];faces=[];layouts=0;C.refreshProfiles();
+        const enabled=context.OrreryMobileProfile===api;
+        // Six real peers plus one orphan: previously 13 profile calls, now 7.
+        assert.deepEqual(lookups,enabled?names:[]);
+        assert.deepEqual(faces,faceNames);assert.equal(layouts,layoutCount);
+        for(const [i,m] of marks.entries()){
+          const p=enabled?(profiles.get(names[i])||null):undefined,key=JSON.stringify(p)||'';
+          assert.equal(m.dataset.profile,key);assert.equal(m.hidden,!p);
+          if(i<peers.length)assert.equal(peers[i].disabled,!p);
+          if(!p){assert.equal(m.children.length,0);continue;}
+          assert.equal(m.children.length,1);
+          assert.equal(m.children[0].dataset.model,p.model);
+          assert.ok(m.children[0].classList.contains('conversation-avatar'));
+          if(previous[i].key===key)assert.equal(m.children[0],previous[i].face);
+          else assert.notEqual(m.children[0],previous[i].face);
+        }
+        assert.deepEqual(originalQuery('.conversation-mail-peer'),peers);
+        assert.ok(originalQuery('.conversation-mail-recipients').every(r=>r.dataset.mode==='single'));
+        assert.ok(originalQuery('.conversation-mail-thread').every(r=>r.hidden));
+        assert.equal(fetches.length,reads);
+      };
+      try{
+        install([['Local','m1'],['Remote@peer','r1']]);
+        refresh(['Local','Remote@peer','Local','Remote@peer','Local'],1);
+        refresh([],0);
+        install([['Local','m2'],['Remote@peer','r2'],['Dupe','solo']]);
+        refresh(['Local','Remote@peer','Local','Remote@peer','Dupe','Local'],1);
+        install([['Remote@peer','r2'],['Dupe','solo']]);
+        refresh([],1);
+        delete context.OrreryMobileProfile;
+        refresh([],1);
+        install([['Local','m3'],['Remote@peer','r3']]);
+        refresh(['Local','Remote@peer','Local','Remote@peer','Local'],1);
+      }finally{
+        list.querySelectorAll=originalQuery;C.unmount();
+      }
+    ''')
+
+
 @pytest.mark.parametrize('reference, sent', [
     ({'file': '/notes/日誌/plan #1.md'}, '/notes/日誌/plan #1.md'),
     ({}, None),
