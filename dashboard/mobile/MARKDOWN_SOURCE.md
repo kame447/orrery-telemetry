@@ -3,21 +3,28 @@
 `conversation_markdown.js` is from `gyroid-eth/orrery`,
 `bridge/conversation_markdown.js` at commit `5dd166ab`, under the
 Apache License 2.0 with the "Commons Clause" License Condition v1.0 (Copyright © 2026 gyroid).
-The first line records provenance; every byte after that line is unchanged.
+The first line records the upstream pin plus the Orrery #442 Reader-only
+Intelligent UI fence-hook overlay, shared verbatim with the Core parser.
+Every other byte of the body is unchanged from the pinned upstream source.
+Exact `orrery-ui` fences keep their source and copy controls as literal code
+when disabled or rejected; ordinary code and Markdown retain their behavior.
 Mobile styling and integration belong in `mobile.css` and `conversation.js`.
 Do not edit the bundled parser independently.
 
-To update, replace the body from the upstream file, update its commit in the
-first line and here, then update the pinned SHA-256 in
-`tests/test_mobile_markdown_source.py`. Run the source comparison with
-`ORRERY_MARKDOWN_SOURCE` pointing to the upstream `bridge/conversation_markdown.js`:
+To update, start from the reviewed upstream source, apply the reviewed Core
+fence-hook overlay, and update the upstream commit, overlay and pinned SHA-256
+in `tests/test_mobile_markdown_source.py`. The test verifies the exact overlay
+and reconstructs the unmodified upstream bytes. Run the source comparison with
+`ORRERY_MARKDOWN_SOURCE` pointing to the pinned, unmodified upstream
+`bridge/conversation_markdown.js`:
 
 ```sh
 PYTHONPATH=. .venv/bin/python -m pytest -q tests/test_mobile_markdown_source.py
 ```
 
-The checksum always runs. The byte comparison skips if no upstream source is
-supplied. Both run without a network request or an upstream checkout dependency.
+The overlay and reconstructed upstream checksums always run. The byte
+comparison after reversing the overlay skips if no upstream source is supplied.
+Both run without a network request or an upstream checkout dependency.
 The mobile Reader decorates the renderer's `a[data-markdown-image]` markers.
 Local raster images use only preview IDs issued for their conversation event.
 HTTP(S) image targets become links. An absolute path in an assistant reply
