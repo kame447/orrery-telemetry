@@ -684,7 +684,7 @@
         const value=body.join('\n'),copyValue=value+(closed&&body.length?'\n':'');
         const widget=depth===0?intelligentFence(m.info,value,closed,host,uiBudget):null;
         if(widget){host.appendChild(widget);continue;}
-        const pre=codeBlock(options.codeControls?copyValue:value,'markdown-code',options.codeControls,m.language.slice(0,40),copyValue,m.info==='orrery-ui');if(m.language)pre.dataset.language=m.language.slice(0,40);host.appendChild(pre);continue;
+        const pre=codeBlock(options.codeControls?copyValue:value,'markdown-code',options.codeControls,m.language.slice(0,40),copyValue,m.language==='orrery-ui');if(m.language)pre.dataset.language=m.language.slice(0,40);host.appendChild(pre);continue;
       }
       if(!long&&(m=headingOf(line))){const heading=el('h'+m.level,'markdown-heading');drawInline(m.text,heading);host.appendChild(heading);i++;continue;}
       if(!long&&RULE.test(line)){host.appendChild(el('hr'));i++;continue;}

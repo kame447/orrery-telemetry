@@ -1248,6 +1248,32 @@ def test_reader_intelligent_ui_is_opt_in_and_recorded_assistant_only(phone):
         return dict(id=id, kind='text', role=role, text=text, ts='', **fields)
 
     wait("document.documentElement.dataset.demoSync==='ready'")
+    # A reserved language with unsupported info stays literal in both modes.
+    # Use a detached real-browser parser, without changing the Reader host VM.
+    literal = 'invalid\nhttps://example.invalid/raw\n/tmp/orrery-note.txt\n<img src=x onerror=alert(1)>'
+    valid_literal = json.dumps(dict(spec, title='See https://example.invalid/raw and /tmp/orrery-note.txt'), ensure_ascii=False)
+    variants = [
+        dict(source='\x60\x60\x60orrery-ui extra\n'+literal+'\n\x60\x60\x60', on=False, expected=literal+'\n'),
+        dict(source='\x60\x60\x60orrery-ui extra\n'+literal+'\n\x60\x60\x60', on=True, expected=literal+'\n'),
+        dict(source='\x60\x60\x60orrery-ui\textra\n'+literal, on=True, expected=literal),
+        dict(source='~~~orrery-ui extra\n'+literal+'\n~~~', on=True, expected=literal+'\n'),
+        dict(source='\x60\x60\x60orrery-ui extra\n'+valid_literal+'\n\x60\x60\x60', on=True, expected=valid_literal+'\n'),
+        dict(source='\x60\x60\x60sh\n'+literal+'\n\x60\x60\x60', on=True, expected=literal+'\n'),
+        dict(source='\x60\x60\x60ORRERY-UI\n'+literal+'\n\x60\x60\x60', on=True, expected=literal+'\n'),
+    ]
+    probes = js("""(()=>{let copied=null;const descriptor=Object.getOwnPropertyDescriptor(navigator,'clipboard');
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{copied=text}}});
+      try{return ("""+json.dumps(variants)+""").map(v=>{
+        copied=null;const host=document.createElement('div');
+        OrreryConversationMarkdown.renderDocument(v.source,host,{codeControls:true,intelligentUI:v.on});
+        host.querySelector('.conversation-code-copy')?.click();
+        return {exact:host.querySelector('pre code')?.textContent===v.expected,copy:copied===v.expected,
+          widgets:host.querySelectorAll('[data-orrery-intelligent-ui]').length,
+          links:host.querySelectorAll('pre a').length,paths:host.querySelectorAll('pre [data-path-candidate]').length};
+      });}finally{if(descriptor)Object.defineProperty(navigator,'clipboard',descriptor);else delete navigator.clipboard;}
+    })()""")
+    assert probes[:5] == [dict(exact=True, copy=True, widgets=0, links=0, paths=0)] * 5
+    assert all(p['exact'] and p['copy'] and p['widgets']==0 and p['links']>0 and p['paths']>0 for p in probes[5:])
     setting = '#readerIntelligentUI'
     widget = '[data-id=iui-valid] [data-orrery-intelligent-ui]'
     rendered = '# Report\n\n' + fence + '\n\nStill Markdown.'

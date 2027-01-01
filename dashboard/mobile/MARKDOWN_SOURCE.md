@@ -7,7 +7,9 @@ The first line records the upstream pin plus the Orrery #442 Reader-only
 Intelligent UI fence-hook overlay, shared verbatim with the Core parser.
 Every other byte of the body is unchanged from the pinned upstream source.
 Exact `orrery-ui` fences keep their source and copy controls as literal code
-when disabled or rejected; ordinary code and Markdown retain their behavior.
+when disabled or rejected. Fences whose first language token is `orrery-ui`
+but whose info string has extra text are also literal code, never widgets.
+Ordinary code and Markdown retain their behavior.
 Readers may lower the successful widget limit from four to the remaining
 local capacity; the separate four-attempt and 32 KiB limits do not change.
 Mobile styling and integration belong in `mobile.css` and `conversation.js`.

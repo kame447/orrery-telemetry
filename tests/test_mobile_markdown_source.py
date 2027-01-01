@@ -31,7 +31,7 @@ def reverse_intelligent_ui_overlay(source):
     source = once(source, b'copyText=text,literal=false){\n', b'copyText=text){\n')
     source = once(source, b'if(literal)code.textContent=text;else renderText(text,code);',
                   b'renderText(text,code);')
-    source = once(source, b"m.language.slice(0,40),copyValue,m.info==='orrery-ui');",
+    source = once(source, b"m.language.slice(0,40),copyValue,m.language==='orrery-ui');",
                   b"m.language.slice(0,40),copyValue);")
     source = once(source,
                   b'  function blocks(lines,host,depth,tight=false,options={},uiBudget=null){\n',
@@ -50,7 +50,7 @@ def reverse_intelligent_ui_overlay(source):
 
 def test_bundled_parser_has_the_reviewed_upstream_digest():
     source = bundled()
-    assert hashlib.sha256(source).hexdigest() == '519e3dc79de4abd1a4447163990a8f865d52ce66c8f6cae3bc695f4dc2629fb3'
+    assert hashlib.sha256(source).hexdigest() == 'd15f1ec272730e0c20cd7a1520e5f885c013d58c9f635f49ae321f46e75682f4'
     assert hashlib.sha256(reverse_intelligent_ui_overlay(source)).hexdigest() == 'acacd8c2449fe03063961cb70704ae0aa1dea1b1d0a4e7622c97412eef971dfe'
 
 
