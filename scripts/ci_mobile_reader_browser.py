@@ -20,6 +20,8 @@ NODE_IDS = (
     "tests/test_mobile_markdown_shared_gutter.py::test_markdown_gutter_is_not_added_twice_and_selection_keeps_layout[phone2]",
     "tests/test_mobile_markdown_shared_gutter.py::test_markdown_gutter_is_not_added_twice_and_selection_keeps_layout[phone3]",
     "tests/test_mobile_markdown_shared_gutter.py::test_stale_markdown_pin_is_retained_in_notes_without_readding_the_gutter",
+    "tests/test_mobile_doc_comments.py::test_markdown_redraw_without_changes_never_reuses_old_pin_offset[different-paragraph]",
+    "tests/test_mobile_doc_comments.py::test_markdown_redraw_without_changes_never_reuses_old_pin_offset[same-quote]",
     "tests/test_mobile_reference_reply.py::test_document_shared_gutter_preserves_existing_rtl_layout",
     "tests/test_mobile_reader_close_focus.py::test_back_peels_file_preview_before_closing_graph_reader",
     "tests/test_mobile_reader_close_focus.py::test_closing_path_preview_returns_to_same_reader_and_scroll_position[back-True]",
