@@ -2959,7 +2959,7 @@ function regroupTools(focused=toolGroups.find(g=>g.button===document.activeEleme
   button.querySelector('.conversation-tool-names').textContent=names?'· '+names:'';
   button.querySelector('.conversation-tool-times').textContent=times;
   if(button.nextElementSibling!==run[0])list.insertBefore(button,run[0]);
-  for(const row of run)row.hidden=!open;
+  for(const row of run)if(row.hidden!==!open)row.hidden=!open;
   groups.push(group);run=[];
  };
  for(const row of [...list.children]){
@@ -2967,9 +2967,9 @@ function regroupTools(focused=toolGroups.find(g=>g.button===document.activeEleme
   if(row.dataset.id===undefined)continue;
   const e=byId.get(row.dataset.id);
   if(row.className==='conversation-compact-envelope'||compactRecord(e)){finish();continue;}
-  if(e&&stepRows.has(e.id)){finish();row.classList.add('conversation-step-record');row.hidden=!row.querySelector('.conversation-files')&&!row.querySelector('.conversation-mail');continue;}
+  if(e&&stepRows.has(e.id)){finish();row.classList.add('conversation-step-record');const hidden=!row.querySelector('.conversation-files')&&!row.querySelector('.conversation-mail');if(row.hidden!==hidden)row.hidden=hidden;continue;}
   if(row.className.includes('conversation-step-record'))row.className=row.className.replace(' conversation-step-record','');
-  if(e?.kind==='tool'&&!e.mail?.length)run.push(row);else{finish();row.hidden=false;}
+  if(e?.kind==='tool'&&!e.mail?.length)run.push(row);else{finish();if(row.hidden!==false)row.hidden=false;}
  }
  finish();
  for(const g of previous)if(!used.has(g)){if(g.button===document.activeElement)list.focus?.({preventScroll:true});g.button.remove();}

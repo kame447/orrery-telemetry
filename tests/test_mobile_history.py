@@ -466,6 +466,19 @@ def test_phone_groups_tool_runs_and_keeps_open_group_and_focus_on_poll():
       assert.ok(button.title.includes('2026'));assert.equal(button.attrs['aria-label'],button.title);
       assert.equal(button.attrs['aria-expanded'],'false');
       assert.ok(root.querySelectorAll('.conversation-tool').every(row=>row.hidden));
+      // Count assignments to existing fake-DOM rows, not browser mutations.
+      async function hiddenAssignments(nodes){
+        let writes=0;
+        const originals=nodes.map(row=>[row,Object.getOwnPropertyDescriptor(row,'hidden')]);
+        for(const [row,descriptor] of originals){
+          let value=row.hidden;
+          Object.defineProperty(row,'hidden',{configurable:true,enumerable:descriptor.enumerable,
+            get:()=>value,set(next){writes++;value=next;}});
+        }
+        try{await tick();return writes;}
+        finally{for(const [row,descriptor] of originals)Object.defineProperty(row,'hidden',{...descriptor,value:row.hidden});}
+      }
+      assert.equal(await hiddenAssignments(root.querySelectorAll('.conversation-tool')),0,'unchanged closed rows are not reassigned');
       button.focus();button.onclick();
       assert.equal(button.attrs['aria-expanded'],'true');
       const original=root.querySelector('[data-id="t1"]');
@@ -479,6 +492,17 @@ def test_phone_groups_tool_runs_and_keeps_open_group_and_focus_on_poll():
       rows=[...rows,ev('break'),tool('t5','Edit')];await tick();
       const groups=root.querySelectorAll('.conversation-tool-group');assert.equal(groups.length,2);
       assert.equal(groups[1].querySelector('.conversation-tool-count').textContent,'1 tool call');
+      assert.equal(groups[1].attrs['aria-expanded'],'false');
+      const retained=root.all().filter(row=>row.dataset.id!==undefined);
+      assert.equal(retained.length,6);
+      assert.equal(await hiddenAssignments(retained),0,'stable open, closed and ordinary rows are not reassigned');
+      const ordinary=root.querySelector('[data-id="break"]');ordinary.hidden=true;
+      assert.equal(await hiddenAssignments(retained),1,'only the drifted row is reassigned');
+      assert.equal(ordinary.hidden,false);
+      assert.equal(root.querySelector('.conversation-tool-group'),button);
+      assert.equal(root.querySelector('[data-id="t1"]'),original);
+      assert.equal(doc.activeElement,button);
+      assert.equal(groups[0].attrs['aria-expanded'],'true');
       assert.equal(groups[1].attrs['aria-expanded'],'false');
       C.unmount();assert.equal(root.children.length,0);
     ''')
