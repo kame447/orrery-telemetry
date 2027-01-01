@@ -3202,8 +3202,24 @@ function postAttachment(url,body,signal,responseTimeout,progress){
   try{xhr.send(body);}catch(error){cleanup();reject(error);}
  });
 }
+const KEY_CONTROL_UNKNOWN='Key result unknown. No automatic retry. Check the terminal.';
+const INTERRUPT_CONTROL_UNKNOWN='Could not confirm interruption. No automatic retry. Check the terminal.';
+// Only exact, pre-dispatch rejection responses are evidence that a key or stop was not sent.
+function terminalControlNotSent(operation,status,value){
+ if(!value||typeof value!=='object'||Array.isArray(value)||typeof value.error!=='string')return false;
+ const fields=Object.keys(value);
+ if(status===403&&operation==='keys'&&fields.length===2&&value.state==='refused')
+  return ['input_key_invalid','input_key_rate_limited','input_busy','input_disabled','input_choice_unavailable','input_target_changed'].includes(value.error);
+ if(!fields.every(key=>key==='error'||key==='ok')||('ok' in value&&value.ok!==false))return false;
+ const reasons={400:['input_request_invalid','invalid_request','invalid_content_length','truncated_request_body'],
+  403:['input_request_denied','request_denied','cross-origin POST rejected'],
+  404:['not_found','peer_mail_unconfigured','unknown_peer'],405:['method_not_allowed'],
+  413:['payload_too_large'],415:['Content-Type must be application/json']};
+ return reasons[status]?.includes(value.error)===true;
+}
 async function request(operation,payload,controller,timeout=8000,steer=false,relay=relayPrefix){
- const agent=name;
+ const agent=name,control=operation==='keys'||operation==='interrupt';
+ let controlStarted=false;
  const upload=(operation==='image'||operation==='file')&&payload[operation]!=null;
  const timer=upload?null:setTimeout(()=>controller.abort(),timeout);
  try{
@@ -3211,12 +3227,15 @@ async function request(operation,payload,controller,timeout=8000,steer=false,rel
   if(operation==='session'&&new TextEncoder().encode(body).length>16384)
    throw Object.assign(Error('Request too large. Nothing was sent.'),{session:true});
   const url=relay+'/view/terminal'+(operation?'/'+operation:'');
+  controlStarted=control;
   const response=upload?await postAttachment(url,body,controller.signal,timeout,controller.progress):await fetch(url,{method:operation?'POST':'GET',
    headers:{...(operation?{'Content-Type':'application/json'}:{}),...(steer?{[steerHeader]:steer===2?'2':'1'}:{})},body,
    credentials:'same-origin',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal});
   const raw=await response.text();if(new TextEncoder().encode(raw).length>MAX_TERMINAL_RESPONSE)throw Error('unavailable');
   let value=null;
   try{value=JSON.parse(raw);}catch(_){value=null;}
+  if(control&&!response.ok&&terminalControlNotSent(operation,response.status,value))
+   throw Object.assign(Error('unavailable'),{status:response.status,controlNotSent:true});
   if(operation==='session'&&!response.ok){
    const refused=[400,403,404,405,413,415].includes(response.status);
    const reason=refused?'Request declined. No changes made.':
@@ -3237,6 +3256,7 @@ async function request(operation,payload,controller,timeout=8000,steer=false,rel
   }
   return value;
  }catch(error){
+  if(control&&!controlStarted)throw Object.assign(Error('unavailable'),{controlNotSent:true});
   if(operation!=='session'||error.session)throw error;
   const check=payload.action==='view'||payload.value?.check_only===true;
   throw Object.assign(Error(check?'Could not check this session.':'Result unknown. Check the session before trying again.'),{session:true,unknown:!check});
@@ -3666,7 +3686,8 @@ async function poll(reconnect=false,keepMessage=false){
   if(replyReference?.target===referenceProof)replyReference.target=referenceTarget();
   if(reviewLost){
    cancelIntent();phase='editing';message='Terminal reconnected. Check the pane and try again.';render();
-  }else if(!keepMessage&&!['preparing','review','sending','accepted','unknown'].includes(phase))message='';
+  }else if(!keepMessage&&!['preparing','review','sending','accepted','unknown'].includes(phase)&&
+            message!==KEY_CONTROL_UNKNOWN&&message!==INTERRUPT_CONTROL_UNKNOWN)message='';
   refreshOutput();
   probeAttachments().then(flushAttachmentSelection);
  }catch(_){
@@ -5494,13 +5515,14 @@ function terminalKeys(){
 async function sendKey(key){
  if(!identityVerified()||!enabled||!previewOK||!target||!choice||busy()||keyBusy)return;
  const controller=new AbortController(),g=generation,revision=preview.target.revision,chosen=target.choice,operation=++keyOperation;
+ const unknown=KEY_CONTROL_UNKNOWN;
  keyBusy=key;render();
  try{
   const value=await request('keys',{epoch:capability.epoch,choice:chosen,revision,key},controller,7000);
   if(g!==generation||!sheet.open||document.hidden)return;
-  if(value.target?.choice!==chosen||value.target?.revision!==revision||value.key!==key)throw Error('unavailable');
-  message=value.state==='accepted'?'':value.state==='unknown'?'Key result unknown. Check the terminal.':'Key was not sent.';
- }catch(_){if(g===generation)message='Key was not sent.';}
+  if(value.target?.choice!==chosen||value.target?.revision!==revision||value.key!==key||!['accepted','refused','unknown'].includes(value.state))throw Error('unavailable');
+  message=value.state==='accepted'?'':value.state==='refused'?'Key was not sent.':unknown;
+ }catch(error){if(g===generation)message=error?.controlNotSent===true?'Key was not sent.':unknown;}
  finally{if(keyOperation===operation)keyBusy='';if(g===generation){render();previewController?.abort();previewController=null;clearTimeout(pollTimer);poll(true);}}
 }
 async function interrupt(){
@@ -5510,14 +5532,15 @@ async function interrupt(){
  const chosen=choice;
  if(!identityVerified()||!enabled||!previewOK||!target||!chosen||busy()||keyBusy||stopBusy||phase==='review'||!agentWorking())return;
  const controller=new AbortController(),g=generation,revision=target.revision;
+ const unknown=INTERRUPT_CONTROL_UNKNOWN;
  stopBusy=true;message='';refreshOutput();
  try{
   const value=await request('interrupt',{epoch:capability.epoch,choice:chosen.choice,revision},controller,7000);
   if(g!==generation||!sheet.open||document.hidden)return;
-  if(value.target?.choice!==chosen.choice||value.target?.revision!==revision)throw Error('unavailable');
-  message=value.state==='accepted'?'Interrupted':value.state==='unknown'?'Could not confirm interruption. Check the terminal.':'Interrupt was not sent.';
+  if(value.target?.choice!==chosen.choice||value.target?.revision!==revision||!['accepted','refused','unknown'].includes(value.state))throw Error('unavailable');
+  message=value.state==='accepted'?'Interrupted':value.state==='refused'?'Interrupt was not sent.':unknown;
   if(value.state==='accepted')window.OrreryMobileAgents?.refresh?.();
- }catch(_){if(g===generation)message='Interrupt was not sent.';}
+ }catch(error){if(g===generation)message=error?.controlNotSent===true?'Interrupt was not sent.':unknown;}
  finally{stopBusy=false;if(g===generation){render();schedulePoll(true);}}
 }
 function readerInputBar(){

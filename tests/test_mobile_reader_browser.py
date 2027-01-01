@@ -1181,6 +1181,76 @@ def test_bar_composer_and_guarded_send(phone):
     assert sum(op == 'commit' for op, _ in state['calls']) == 1
 
 
+@pytest.mark.parametrize(("fault", "operation"), [
+    ("http503", "keys"), ("http503", "interrupt"),
+    ("transport", "keys"), ("transport", "interrupt"),
+    ("identity", "keys"), ("identity", "interrupt"),
+    ("epoch403", "keys"),
+])
+def test_terminal_control_reports_unknown_after_response_loss(phone, operation, fault):
+    _, js, wait, state = phone
+    js("document.querySelector('[aria-label=Terminal]').click()")
+    selector = '.terminal-key[data-key=enter]' if operation == 'keys' else '#terminal-stop'
+    wait(f"!!document.querySelector({json.dumps(selector)}) && "
+         f"!document.querySelector({json.dumps(selector)}).disabled && "
+         f"!document.querySelector({json.dumps(selector)}).hidden")
+    # Dispatch exactly one request to the existing synthetic endpoint, then
+    # replace only its response. No real terminal or approval is involved.
+    js("""(() => {
+      const operation=OPERATION,fault=FAULT,original=window.fetch;
+      window.controlPosts=[];window.controlPreview=0;window.controlOriginalAccepted=false;
+      window.fetch=async (url, options)=>{
+        const route=typeof url==='string'&&url,post=options?.method==='POST';
+        if(post&&route&&route.endsWith('/view/terminal/'+operation)){
+          controlPosts.push(JSON.parse(options.body));
+          const response=await original(url,options);
+          const value=await response.json();
+          controlOriginalAccepted=response.ok&&value.contract==='orrery-mobile-pane-v1'&&
+            value.epoch==='fixture-epoch'&&value.state==='accepted'&&
+            value.target?.choice==='fixture-choice'&&value.target?.revision==='fixture-revision'&&
+            (operation!=='keys'||value.key==='enter');
+          if(!controlOriginalAccepted)throw Error('fixture response was not successful');
+          if(fault==='transport')throw new TypeError('synthetic lost response');
+          // The key relay also returns this shape after a post-dispatch epoch mismatch.
+          if(fault==='epoch403')return new Response(
+            JSON.stringify({error:'input_epoch_changed',state:'refused'}),
+            {status:403,headers:{'Content-Type':'application/json'}});
+          if(fault==='http503')return new Response(
+            JSON.stringify({ok:false,error:'peer_relay_unavailable'}),
+            {status:503,headers:{'Content-Type':'application/json'}});
+          value.target.revision='other-fixture-revision';
+          return new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+        }
+        const after=controlOriginalAccepted&&post&&route&&route.endsWith('/view/terminal/preview');
+        const response=await original(url,options);
+        if(after&&response.ok)controlPreview++;
+        return response;
+      };
+    })()""".replace("OPERATION", json.dumps(operation)).replace("FAULT", json.dumps(fault)))
+    before = len(state['calls'])
+    expected = ('Key result unknown. No automatic retry. Check the terminal.' if operation == 'keys'
+                else 'Could not confirm interruption. No automatic retry. Check the terminal.')
+    js(f"document.querySelector({json.dumps(selector)}).click()")
+    warning = f"document.querySelector('.terminal-message')?.textContent==={json.dumps(expected)}"
+    wait(warning)
+    assert js("controlOriginalAccepted") is True
+    # The ordinary refresh may reconcile a pane, not prove a lost mutation
+    # receipt. Keep this warning through that refresh, with no extra send.
+    wait("controlPreview>0 && document.querySelectorAll('.terminal-key').length===6 && "
+         "document.querySelectorAll('.terminal-key[disabled]').length===0", timeout=12)
+    assert js(warning)
+    posts = js("controlPosts")
+    expected_fields = {'epoch', 'choice', 'revision', 'key'} if operation == 'keys' else {'epoch', 'choice', 'revision'}
+    assert len(posts) == 1 and set(posts[0]) == expected_fields
+    assert posts[0]['epoch'] == 'fixture-epoch'
+    assert posts[0]['choice'] == 'fixture-choice' and posts[0]['revision'] == 'fixture-revision'
+    if operation == 'keys':
+        assert posts[0]['key'] == 'enter'
+    effects = [(op, body) for op, body in state['calls'][before:]
+               if op in {'keys', 'interrupt', 'prepare', 'commit', 'queue', 'status'}]
+    assert effects == [(operation, posts[0])]
+
+
 def test_empty_input_is_a_stop_only_while_the_selected_turn_runs(phone):
     _, js, wait, state = phone
     js("document.querySelector('[aria-label=Terminal]').click()")
