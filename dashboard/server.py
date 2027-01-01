@@ -8909,8 +8909,7 @@ def _codex_resume_child_home(
                 if overlay:
                     try:
                         extra = tomllib.loads(pathlib.Path(overlay).read_text())
-                        module._drop_protected_overlay_tables(extra)
-                        module._deep_merge(config, extra)
+                        module._merge_codex_overlay(config, extra)
                     except (ValueError, OSError):
                         pass
                 tools_module.codex_apply(config, spec, shared_browsers=shared_browsers)
@@ -14766,8 +14765,7 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
         if overlay:
             try:
                 extra = module._toml().loads(pathlib.Path(overlay).read_text())
-                module._drop_protected_overlay_tables(extra)
-                module._deep_merge(config, extra)
+                module._merge_codex_overlay(config, extra)
             except (ValueError, OSError):
                 pass  # Same optional overlay contract as build-home.
     claude_json = _env_path("AGENTSTACK_CLAUDE_JSON", "~/.claude.json")
