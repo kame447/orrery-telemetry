@@ -301,6 +301,35 @@ def test_graph_payload_is_unchanged_by_the_batched_read(roster, monkeypatch, day
     assert batched == direct
 
 
+def test_mobile_roster_leaves_deliverables_index_to_graph_and_desktop(roster, monkeypatch):
+    con = sqlite3.connect(roster["db"])
+    try:
+        con.execute("DELETE FROM agents WHERE project_id=1 AND id>2")
+        con.commit()
+    finally:
+        con.close()
+    monkeypatch.setattr(server, "_INSTANCE_SCOPE", None)
+    graph = server._raw_graph()
+    monkeypatch.setattr(server, "_raw_graph", lambda **kwargs: {**graph, "nodes": graph["nodes"][:2], "spawn": []})
+    calls = []
+
+    def deliverables_index():
+        calls.append(1)
+        return {"Agent0000": [{}]}
+
+    monkeypatch.setattr(server, "_deliverables_index", deliverables_index)
+    mobile = server._AgentsAnswer(None, mobile=True).payload
+    assert {row["name"] for row in mobile["agents"]} == {"Agent0000", "Agent0001"}
+    assert all("deliv" not in row for row in mobile["agents"])
+    assert calls == []
+
+    reader = server.graph_payload(4, True, reader=True)
+    assert {row["name"]: row["deliv"] for row in reader["nodes"]} == {"Agent0000": 1, "Agent0001": 0}
+    assert calls == [1]
+    desktop = server._AgentsAnswer(None).payload
+    assert {row["name"]: row["deliv"] for row in desktop["agents"]} == {"Agent0000": 1, "Agent0001": 0}
+    assert calls == [1, 1]
+
 def test_agents_payload_is_unchanged_by_the_batched_read(roster, monkeypatch):
     batched = server.build_agents(None)
     server._RESUME_CAPABILITY_CACHE.clear()
