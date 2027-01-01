@@ -140,6 +140,11 @@ def inventory(servers, native, users, *, unknown=False, check=False):
                                users=matched))
         gpus = [dict(label=label(g.get('label'), ''), **{k:number(g.get(k)) for k in ('used','total','util')})
                 for g in entry.get('gpus', [])]
+        # Contradictory readings cannot establish VRAM usage. Keep totals and
+        # other metrics, but let the existing unknown-reading display handle it.
+        for gpu in gpus:
+            if gpu['used'] is not None and gpu['total'] is not None and gpu['used'] > gpu['total']:
+                gpu['used'] = None
         result.append(dict(provider=provider, url_index=index, models=models, gpus=gpus,
                            label=label(entry.get('label'),provider), inflight=number(entry.get('inflight')),
                            users_unknown=not keys or any(m['url_index'] not in keys for m in models)))
