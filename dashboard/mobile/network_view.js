@@ -840,20 +840,24 @@ class NetworkView{
     move=Math.max(move,this.separateFocusNodes());
     if(performance.now()-started>8)break;
    }
-   if(first||dragging||move>=.01){
+   const painted=first||dragging||move>=.01;
+   if(painted){
     core.paint(this.map,this.elements,this.params.NSIZE,false,true);
     this.comets.placeCaptions();
     this.placeFocusNames();
    }
-   const cost=performance.now()-started;
-   // Keep small, cheap graphs at their native frame rate. Expensive graphs
-   // yield time to input and stop settling within a bounded wall-clock window.
-   interval=cost>12?1000/30:cost<7?0:interval;
+   const paintCost=performance.now()-started;
    first=false;settled=!dragging&&move<.45?settled+1:0;this.hot--;
-   if(!this.userView&&!dragging&&(this.hot%6===0||settled>=5))this.fit();
+   const phoneFocus=this.mode==='focus'&&document.body.classList.contains('phone-layout');
+   const fitted=!this.userView&&!dragging&&(phoneFocus?(painted||settled>=5):(this.hot%6===0||settled>=5));
+   if(fitted)this.fit();
+   const cost=phoneFocus?performance.now()-started:paintCost;
+   // Keep small, cheap graphs at their native frame rate. Include camera work
+   // so an expensive automatic fit also yields time to input.
+   interval=cost>12?1000/30:cost<7?0:interval;
    previousHot=this.hot;
    if(dragging||this.hot>0&&settled<5&&performance.now()<deadline)this.raf=requestAnimationFrame(frame);
-   else{this.raf=0;this.hot=0;if(!this.userView&&!dragging)this.fit();}
+   else{this.raf=0;this.hot=0;if(!this.userView&&!dragging&&(!phoneFocus||!fitted))this.fit();}
   };
   this.raf=requestAnimationFrame(frame);
  }
