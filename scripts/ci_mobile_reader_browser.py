@@ -23,6 +23,7 @@ NODE_IDS = (
     "tests/test_mobile_usage_browser.py::test_usage_identifies_default_and_lab_in_strip_and_sheet",
     "tests/test_dashboard_help_map.py::test_network_controls_are_annotated_without_crossing",
     "tests/test_dashboard_mail_markdown.py::test_network_edge_mail_renders_document_on_expand",
+    "tests/test_mobile_graph_updates.py::test_same_snapshot_does_not_resync_unchanged_graph_controls",
     "tests/test_live_effort_harnesses.py::test_desktop_panel_explains_unselectable_effort",
     "tests/test_mcp_node_reader_ui.py::test_mcp_node_opens_read_only_mail_and_ordinary_nodes_keep_their_ui[legacy]",
     "tests/test_mcp_node_reader_ui.py::test_mcp_node_opens_read_only_mail_and_ordinary_nodes_keep_their_ui[mobile]",
