@@ -271,6 +271,57 @@ def test_zoom_role_layer_and_spacing_restore_on_overview(phone):
     })()''')
 
 
+def test_role_visibility_skips_unchanged_paint_but_restores_geometry(phone):
+    _,js,wait,state=phone
+    named_graph(js,wait,state)
+    got=js("""(()=>{
+      const n=testNetwork,core=OrreryNetworkCore,paint=core.paint,proto=Element.prototype,set=proto.setAttribute;
+      n.pause();n.userView=true;n.select('Agent1');n.view.k=1;n.applyView();
+      const [a,b,c]=n.map.values();
+      for(const [g,x,y] of [[a,110,100],[b,110,145],[c,300,350]]){
+        Object.assign(g,{x,y,fixed:false});delete g._roleShift;
+      }
+      core.paint(n.map,n.elements,n.params.NSIZE,false,true);
+      const pos=()=>[...n.map.values()].map(g=>[g.x,g.y]);
+      const samePos=(left,right)=>left.every(([x,y],i)=>Math.abs(x-right[i][0])<1e-8&&Math.abs(y-right[i][1])<1e-8);
+      const phase=zoom=>{
+        const stats={calls:0,unchanged:0,changed:0},targets=new Set([
+          ...[...n.elements.node.values()].flatMap(o=>[o.grp,o.lbl]),
+          ...n.elements.edge.flatMap(o=>[o.ln,o.hit]),...(n.elements.badge||[]).map(o=>o.tx)
+        ]);
+        core.paint=function(...args){
+          stats.calls++;
+          proto.setAttribute=function(key,value){
+            if(targets.has(this))stats[this.getAttribute(key)===String(value)?'unchanged':'changed']++;
+            return set.call(this,key,value);
+          };
+          try{return paint.apply(this,args);}finally{proto.setAttribute=set;}
+        };
+        try{n.view.k=zoom;n.applyView();return stats;}finally{core.paint=paint;}
+      };
+      const entry=n.elements.node.get('Agent0'),selected=n.elements.node.get('Agent1');
+      const aligned=()=>[...n.elements.node.values()].every(o=>o.lbl.getAttribute('transform')===o.grp.getAttribute('transform')&&
+        (!o.role||o.role.getAttribute('transform')===o.grp.getAttribute('transform')));
+      const hide=phase(.5),hidden=n.rolesVisible===false&&!a._labelHeight&&aligned();
+      a.x+=10;selected.lbl.setAttribute('transform','translate(0 0)');
+      const origins=pos(),show=phase(1);
+      const shown=n.rolesVisible===true&&a._labelHeight>0&&aligned()&&entry.grp.getAttribute('transform').startsWith('translate(120.0 100.0)');
+      n.fitRolePills();
+      const shifted=!samePos(pos(),origins)&&!!a._roleShift;
+      const restore=phase(.5),restored=samePos(pos(),origins)&&!a._roleShift&&!a._labelHeight&&aligned();
+      const selectedStable=selected.grp.classList.contains('selnode')&&selected.lbl.classList.contains('selnode');
+      const changed=structuredClone(n.snapshot);changed.agents[0].role='Test';
+      n.update(changed);n.pause();
+      const updated=n.elements.node.get('Agent0');
+      return {hide,show,restore,hidden,shown,shifted,restored,selectedStable,
+        roleUpdated:updated.roleSource?.textContent==='Test'&&n.map.get('Agent0')._labelMetrics.role==='Test'};
+    })()""")
+    for phase in ('hide','show','restore'):
+        assert got[phase]['calls']==1 and got[phase]['unchanged']==0,got
+    assert got['hide']['changed']==0 and got['show']['changed']>0 and got['restore']['changed']>0,got
+    assert all(got[k] for k in ('hidden','shown','shifted','restored','selectedStable','roleUpdated')),got
+
+
 def test_role_layer_follows_metadata_replacement(phone):
     _,js,wait,state=phone
     graph(js,wait,state)

@@ -255,6 +255,52 @@ def test_mobile_decode_ring_varies_spin_and_glow_at_a_fixed_stroke_width(phone):
         assert sample['animation']=='motion-spin' and sample['measured']
 
 
+def test_decode_ring_avoids_repeated_inline_writes(phone):
+    _, js, wait, _ = phone
+    wait("typeof window.OrreryMobileNetwork?.prototype?.paintDecodeRing==='function'")
+    # Use the actual adapter and a real CSSStyleDeclaration; count inline calls,
+    # not browser paint time. The controlled animation has a fixed phase.
+    got = js("""(()=>{
+      const inline=document.createElementNS('http://www.w3.org/2000/svg','g').style,data={};
+      let writes=0,reads=0,queries=0,phaseWrites=0,animationReads=0,time=700;
+      const read=key=>inline.getPropertyValue(key),duration=()=>1000*parseFloat(read('--decode-spin')||'2.8s');
+      const animation={animationName:'motion-spin',effect:{getTiming:()=>({duration:duration()})},
+        get currentTime(){return time;},set currentTime(value){phaseWrites++;time=value;}};
+      const ring={getAnimations(){animationReads++;return [animation];}};
+      const node={dataset:new Proxy(data,{
+        set(target,key,value){writes++;target[key]=value;return true;},
+        deleteProperty(target,key){writes++;return Reflect.deleteProperty(target,key);}
+      }),style:{
+        getPropertyValue(key){reads++;return read(key);},
+        setProperty(key,value){writes++;inline.setProperty(key,value);},
+        removeProperty(key){writes++;inline.removeProperty(key);}
+      },querySelector(selector){if(selector!=='.motion-ring')throw Error('unexpected selector');
+        queries++;return ring;}};
+      const paint=OrreryMobileNetwork.prototype.paintDecodeRing,frames=[];
+      for(const [actState,decodeTps] of [
+        ['work',4],['work',4],['work',2],['work',64],['work',64],
+        ['wait',64],['wait',64],['work',256],['work',4.08],['work',4.09],['work',4.09]
+      ]){
+        const before=writes;
+        paint.call(null,node,{actState,decodeTps});
+        frames.push({writes:writes-before,spin:read('--decode-spin'),
+          glow:read('--decode-ring-glow'),measured:data.decodeActive??null,phase:time/duration()});
+      }
+      return {frames,reads,queries,animationReads,phaseWrites};
+    })()""")
+    frames = got["frames"]
+    assert [frame["writes"] for frame in frames] == [3, 0, 0, 2, 0, 3, 0, 3, 2, 1, 0]
+    assert got["reads"] <= 22 and got["queries"] <= 5 and got["animationReads"] <= 10
+    assert got["phaseWrites"] == 5
+    assert [frame["phase"] for frame in frames] == pytest.approx([.25] * len(frames))
+    assert [(frame["spin"], frame["glow"], frame["measured"]) for frame in frames] == [
+        ("4.60s", "0.040", "1"), ("4.60s", "0.040", "1"), ("4.60s", "0.040", "1"),
+        ("1.87s", "0.240", "1"), ("1.87s", "0.240", "1"),
+        ("", "", None), ("", "", None), ("0.50s", "0.340", "1"),
+        ("4.58s", "0.041", "1"), ("4.58s", "0.042", "1"), ("4.58s", "0.042", "1"),
+    ]
+
+
 def test_decode_ring_rescales_current_time_when_duration_changes(phone):
     client,js,wait,state=phone
     client.call('Emulation.setEmulatedMedia',features=[dict(name='prefers-reduced-motion',value='no-preference')])
