@@ -39,7 +39,7 @@ def save_pin(js, wait):
     wait("document.querySelector('.document-quote-button').hidden")
 
 
-@pytest.mark.parametrize('phone', [(320, 844), (390, 844), (402, 844), (820, 1180)], indirect=True)
+@pytest.mark.parametrize('phone', [(320, 844), (390, 844), (402, 844), (820, 1180)], indirect=True, ids=['phone0','phone1','phone2','phone3'])
 def test_markdown_gutter_is_not_added_twice_and_selection_keeps_layout(phone):
     _, js, wait, state = phone
     document_fixture(phone,text=BODY)
