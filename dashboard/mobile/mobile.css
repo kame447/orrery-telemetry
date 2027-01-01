@@ -1206,6 +1206,12 @@ html[data-color-theme=light] .mobile .conversation-tabs button[aria-selected=tru
 .mobile .conversation-preview-source:focus-visible{outline:2px solid var(--amber);outline-offset:-2px}
 .mobile .conversation-preview-markdown{font:14px/1.7 var(--reader-sans);color:var(--ink);overflow-wrap:anywhere;padding:4px 0 12px}
 .conversation-preview-markdown:has(> .doc-comment-marks){padding-right:48px}
+/* On a narrow reader, quote controls and Markdown pins share the single
+   gutter reserved before selection; the marks' origin stays at the text. */
+@media(max-width:600px){
+ .conversation-preview-body.can-quote:dir(ltr) > .conversation-preview-markdown:has(> .doc-comment-marks){padding-right:0}
+ .conversation-preview-body.can-quote:dir(ltr) > .conversation-preview-markdown > .doc-comment-marks{right:-52px}
+}
 .conversation-preview-markdown .markdown-callout{
   --callout-color:var(--eng-google,#739aeb);
   margin:0 0 12px;padding:8px 12px;border-radius:5px;border-inline-start:3px solid var(--callout-color);
