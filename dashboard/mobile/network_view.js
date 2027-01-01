@@ -841,14 +841,17 @@ class NetworkView{
     if(performance.now()-started>8)break;
    }
    const painted=first||dragging||move>=.01;
+   const phoneFocus=this.mode==='focus'&&document.body.classList.contains('phone-layout');
    if(painted){
     core.paint(this.map,this.elements,this.params.NSIZE,false,true);
-    this.comets.placeCaptions();
-    this.placeFocusNames();
+    // An automatic phone Focus fit places both overlays again via applyView.
+    if(!phoneFocus||this.userView||dragging){
+     this.comets.placeCaptions();
+     this.placeFocusNames();
+    }
    }
    const paintCost=performance.now()-started;
    first=false;settled=!dragging&&move<.45?settled+1:0;this.hot--;
-   const phoneFocus=this.mode==='focus'&&document.body.classList.contains('phone-layout');
    const fitted=!this.userView&&!dragging&&(phoneFocus?(painted||settled>=5):(this.hot%6===0||settled>=5));
    if(fitted)this.fit();
    const cost=phoneFocus?performance.now()-started:paintCost;

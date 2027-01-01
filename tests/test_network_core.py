@@ -416,7 +416,8 @@ global.window={OrreryNetworkCore:{...c,paint(){},step(...args){
 require('./dashboard/mobile/network_view.js');
 const proto=window.OrreryMobileNetwork.prototype;
 function run({geometry=false,phone=true,mode='focus',userView=false,dragging=false}={}){
-    current={geometry,phone,now:0,queue:[],id:0,steps:0,fitLog:[],frames:[]};
+    current={geometry,phone,now:0,queue:[],id:0,steps:0,fitLog:[],frames:[],
+        overlays:{captions:[],names:[]},insideFit:false};
     const params={...c.defaults,FRAME:.35,LWMUL:.6,repulsionGridMinNodes:512};
     const map=new Map(),world={w:365,h:789};
     if(geometry) [['Focus','local',false],['A','local',false],['B','remote',true],['C','remote',true]]
@@ -431,12 +432,20 @@ function run({geometry=false,phone=true,mode='focus',userView=false,dragging=fal
         world:()=>world,view:{vx:5,vy:10,k:1.25},elements:{clouds:[]},spawn:[],
         edges:[{source:'Focus',target:'A'},{source:'Focus',target:'B'},{source:'B',target:'C'}],
         panelTop:null,draggedNodes:new Map(dragging?[[1,{}]]:[]),dragged:'',
-        hot:150,raf:0,userView,reduced:false,comets:{placeCaptions(){}},placeFocusNames(){},
-        applyView(){current.fitLog.push({step:current.steps,...this.view,gx:map.get('Focus').x});}
+        hot:150,raf:0,userView,reduced:false,
+        comets:{placeCaptions(){current.overlays.captions.push([current.steps,current.insideFit?'fit':'paint']);}},
+        placeFocusNames(){current.overlays.names.push([current.steps,current.insideFit?'fit':'paint']);},
+        applyView(){
+            current.fitLog.push(geometry?{step:current.steps,...this.view,gx:map.get('Focus').x}:{step:current.steps});
+            // The real applyView positions captions and, through syncFocusNames, the focus labels.
+            current.insideFit=true;
+            try{this.comets.placeCaptions();this.placeFocusNames();}
+            finally{current.insideFit=false;}
+        }
     });
     if(!geometry){
         graph.separateFocusNodes=()=>0;
-        graph.fit=()=>{current.fitLog.push({step:current.steps});current.now+=8;};
+        graph.fit=()=>{graph.applyView();current.now+=8;};
     }else graph.fit(); // Isolate the settling camera, starting from a valid fit.
     const initial={...graph.view};
     graph.run();
@@ -448,11 +457,13 @@ function run({geometry=false,phone=true,mode='focus',userView=false,dragging=fal
         if(geometry){
             const g=map.get('Focus'),v=graph.view;
             current.frames.push({x:(g.x-v.vx)*v.k,gx:g.x,
-                fitted:current.fitLog.at(-1)?.step===current.steps});
+                fitted:current.fitLog.at(-1)?.step===current.steps,
+                view:[v.vx,v.vy,v.k],world:[...map].map(([name,n])=>[name,n.x,n.y,n.vx,n.vy])});
         }
     }
     const result={steps:current.steps,rafFrames,fitSteps:current.fitLog.map(f=>f.step),
-        hot:graph.hot,raf:graph.raf,viewUnchanged:JSON.stringify(initial)===JSON.stringify(graph.view)};
+        hot:graph.hot,raf:graph.raf,viewUnchanged:JSON.stringify(initial)===JSON.stringify(graph.view),
+        overlays:{captions:current.overlays.captions.slice(),names:current.overlays.names.slice()}};
     if(geometry){
         const steps=current.frames.slice(1).map((f,i)=>({dx:f.x-current.frames[i].x,
             worldDx:f.gx-current.frames[i].gx,fitted:f.fitted}));
@@ -463,6 +474,9 @@ function run({geometry=false,phone=true,mode='focus',userView=false,dragging=fal
         result.screenMax=Math.max(...steps.map(s=>Math.abs(s.dx)));
         result.cameraMax=Math.max(...camera);
         result.reverse=steps.filter(s=>s.worldDx<-.1&&s.dx>.1&&s.fitted).length;
+        // A bounded coordinate/fit digest for the same fake-clock differential fixture.
+        result.trajectory=require('node:crypto').createHash('sha256')
+            .update(JSON.stringify([current.frames,current.fitLog])).digest('hex');
         const before=JSON.stringify(graph.view);
         graph.fit();
         result.finalExact=JSON.stringify(graph.view)===before;
@@ -478,11 +492,20 @@ console.log(JSON.stringify({
     assert phone['fitSteps'] == [1, 2, 3, 4, 5, 6, 11]
     assert phone['steps'] == 11 and phone['steps'] < phone['rafFrames'] <= 2 * phone['steps']
     assert phone['hot'] == phone['raf'] == 0
+    phone_overlays = [[step, 'fit'] for step in phone['fitSteps']]
+    assert phone['overlays'] == dict(captions=phone_overlays, names=phone_overlays)
+    ordinary_overlays = [[step, 'paint'] for step in range(1, 7)] + [[6, 'fit'], [11, 'fit'], [11, 'fit']]
     for key in ('all', 'tablet'):
         assert got[key]['fitSteps'] == [6, 11, 11]  # The other modes keep their existing cadence.
         assert got[key]['steps'] == got[key]['rafFrames'] == 11
+        assert got[key]['overlays'] == dict(captions=ordinary_overlays, names=ordinary_overlays)
     for key in ('manual', 'drag'):
         assert got[key]['fitSteps'] == [] and got[key]['viewUnchanged']
+    manual_overlays = [[step, 'paint'] for step in range(1, 7)]
+    drag_overlays = [[step, 'paint'] for step in range(1, 33)]
+    assert got['manual']['overlays'] == dict(captions=manual_overlays, names=manual_overlays)
+    assert got['drag']['steps'] == got['drag']['rafFrames'] == 32
+    assert got['drag']['overlays'] == dict(captions=drag_overlays, names=drag_overlays)
     assert got['manual']['hot'] == got['manual']['raf'] == 0
     assert got['drag']['raf']  # An active drag keeps settling, but never auto-fits.
 
@@ -493,6 +516,8 @@ console.log(JSON.stringify({
     assert geometry['reverse'] == 0
     assert geometry['cameraMax'] <= 1.5 and geometry['screenMax'] <= 4.5
     assert len(geometry['fitSteps']) <= geometry['steps'] + 1  # No extra terminal fit.
+    geometry_overlays = [[step, 'fit'] for step in geometry['fitSteps']]
+    assert geometry['overlays'] == dict(captions=geometry_overlays, names=geometry_overlays)
     assert geometry['finalExact'] and geometry['hot'] == geometry['raf'] == 0
 
 
