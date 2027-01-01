@@ -1350,21 +1350,48 @@ def test_reader_intelligent_ui_is_opt_in_and_recorded_assistant_only(phone):
             node.textContent=label;node.style.cssText='display:block;user-select:text';
           }}
           list.before(lead);list.after(tail);
-          const selection=getSelection(),range=document.createRange();
-          range.setStart(lead.firstChild,0);range.setEnd(tail.firstChild,tail.firstChild.length);
-          selection.removeAllRanges();selection.addRange(range);
+          const selection=getSelection();
+          const selectAcross=()=>{{
+            const range=document.createRange();
+            range.setStart(lead.firstChild,0);range.setEnd(tail.firstChild,tail.firstChild.length);
+            selection.removeAllRanges();selection.addRange(range);
+          }};
           const activeRange=()=>selection.rangeCount===1?selection.getRangeAt(0):null;
           const boundaries=r=>r?[r.startContainer,r.startOffset,r.endContainer,r.endOffset]:[];
           const endpoints=()=>[selection.anchorNode,selection.anchorOffset,selection.focusNode,selection.focusOffset];
           const same=(a,b)=>a.length===b.length&&a.every((value,i)=>value===b[i]);
           const outside=()=>!list.contains(selection.anchorNode)&&!list.contains(selection.focusNode);
+          // Assigning the focused input value can itself alter the browser Selection.
+          // Record that independently, before delivering the input event to Find.
+          selectAcross();
+          const setterBefore=activeRange(),setterText=selection.toString(),
+            setterBounds=boundaries(setterBefore),setterEndpoints=endpoints();
+          const setter={{
+            beforeNoncollapsed:Boolean(setterBefore&&!selection.isCollapsed),
+            beforeIntersects:Boolean(setterBefore?.intersectsNode(list)),beforeOutside:outside()
+          }};
+          input.value='';
+          const setterAfter=activeRange();
+          Object.assign(setter,{{
+            afterNoncollapsed:Boolean(setterAfter&&!selection.isCollapsed),
+            afterIntersects:Boolean(setterAfter?.intersectsNode(list)),afterOutside:outside(),
+            selectionSame:selection.toString()===setterText,
+            endpointsSame:same(setterEndpoints,endpoints()),boundsSame:same(setterBounds,boundaries(setterAfter)),
+            sourceStillRaw:source.isConnected&&!source.hidden&&!source.hasAttribute(marker),
+            widgetStillAbsent:!row.querySelector('[data-orrery-intelligent-ui]')
+          }});
+          // Test the Reader's actual selection boundary at event delivery.
+          // Re-establish a real cross-list Range after assignment, not after the event.
+          input.blur();selectAcross();
           const actual=activeRange(),selected=selection.toString(),beforeBounds=boundaries(actual),beforeEndpoints=endpoints();
           const preVisible=lead.getClientRects().length>0&&tail.getClientRects().length>0;
           const preNoncollapsed=Boolean(actual&&!selection.isCollapsed);
           const preIntersects=Boolean(actual?.intersectsNode(list));
           const preOutside=outside();
           const preText=selected.includes('Fixture start')&&selected.includes('Fixture end');
-          query('');
+          const preInputEmpty=input.value==='',preSourceRaw=source.isConnected&&!source.hidden&&!source.hasAttribute(marker),
+            preWidgetAbsent=!row.querySelector('[data-orrery-intelligent-ui]');
+          input.dispatchEvent(new Event('input',{{bubbles:true}}));
           const after=activeRange(),postNoncollapsed=Boolean(after&&!selection.isCollapsed);
           const postIntersects=Boolean(after?.intersectsNode(list));
           const postOutside=outside(),selectionSame=selection.toString()===selected;
@@ -1376,18 +1403,24 @@ def test_reader_intelligent_ui_is_opt_in_and_recorded_assistant_only(phone):
             !!row.querySelector('[data-orrery-intelligent-ui]')&&ranges().length===0;
           box.querySelector('.conversation-find-close').click();
           return {{concealed,raw,preVisible,preNoncollapsed,preIntersects,preOutside,preText,
+            preInputEmpty,preSourceRaw,preWidgetAbsent,
             postNoncollapsed,postIntersects,postOutside,selectionSame,endpointsSame,boundsSame,
-            sourceVisible,widgetAbsent,resumed,writes,saved:localStorage.getItem(key)}};
+            sourceVisible,widgetAbsent,resumed,writes,saved:localStorage.getItem(key),setter}};
         }}finally{{
           query('');getSelection().removeAllRanges();
           Storage.prototype.setItem=set;Storage.prototype.removeItem=remove;Storage.prototype.clear=clear;
         }}
       }})()""")
+    setter = find.pop('setter')
+    assert all(type(value) is bool for value in setter.values()), setter
+    assert all(setter[name] for name in ('beforeNoncollapsed', 'beforeIntersects', 'beforeOutside',
+                                        'sourceStillRaw', 'widgetStillAbsent')), setter
     assert find == dict(concealed=True, raw=True, preVisible=True, preNoncollapsed=True,
                         preIntersects=True, preOutside=True, preText=True,
+                        preInputEmpty=True, preSourceRaw=True, preWidgetAbsent=True,
                         postNoncollapsed=True, postIntersects=True, postOutside=True,
                         selectionSame=True, endpointsSame=True, boundsSame=True,
-                        sourceVisible=True, widgetAbsent=True, resumed=True, writes=0, saved='1')
+                        sourceVisible=True, widgetAbsent=True, resumed=True, writes=0, saved='1'), setter
 
     # One retained Reader has a cap of 16, not 16 per message/page.
     state['events'].extend(event(f'iui-cap-{i}', truncated=False) for i in range(17))
