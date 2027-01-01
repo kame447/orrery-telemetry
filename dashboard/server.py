@@ -17303,6 +17303,7 @@ class _Switch:
     token: str
     about: str = ""
     chosen: dict | None = None  # The base and tools the person chose, where this provider gets fewer.
+    pinned_codex: tuple[str, str] | None = None  # Retained account ID and canonical home, never a new public choice.
 
 
 def past_conversations(name):
@@ -17347,6 +17348,24 @@ def _switch_plan(body, row, registration, live):
         state = _card_private_mapping(Path(RUNTIME_DIR) / "child-agents" / f"{name}.json")  # An ordinary launch keeps no tools record.
         spec = state["spawn_tools"]
         cwd = _codex_meta(row["transcript_path"])[1] if program in _CODEX_PROGRAMS else _transcript_cwd(row["transcript_path"])
+    pinned_codex = None
+    if (("named_codex_home" in state or "named_codex_id" in state)
+            and isinstance(body["provider"], str) and body["provider"].strip().lower() == "codex"):
+        if body["provider"] != "codex":
+            raise ValueError("Use the exact Codex provider to retain the saved named account.")
+        account_id, account_home = state.get("named_codex_id"), state.get("named_codex_home")
+        if (program not in _CODEX_PROGRAMS
+                or not isinstance(account_id, str) or not account_id
+                or not isinstance(account_home, str) or not account_home
+                or ("codex_account" in body and body["codex_account"] != account_id)):
+            raise ValueError("The saved named Codex account must be retained; this switch is not supported.")
+        _child_resume_module()._validate_identity(
+            state, agent_name=name, agent_id=registration["agent_id"],
+            project_key=registration["project_key"], program=program)
+        account = _retained_named_codex_account(state)
+        if account is None:
+            raise ValueError("The saved named Codex account could not be verified.")
+        pinned_codex = (account_id, os.path.realpath(account.codex_home))
     relayed = body["provider"] not in ("claude", "codex", "gemini") and any(
         entry.get("id") == body["provider"] and entry.get("relayed") for entry in _spawn_catalog_providers())
     lost = spec.get("claude_chrome") is True or relayed and spec["base"] == "default"
@@ -17378,7 +17397,9 @@ def _switch_plan(body, row, registration, live):
                  if (item := body.get(key, chosen.get(key) if key in ("url_index", "url_key") else None)) is not None},
               **({"parent": parent} if parent else {"standalone": True}), "task": body.get("task") or "-",
               "name": name, "dir": cwd, "worktree": False, "headless": True,
-              "switch": _Switch(state["registration_token"], chosen={**spec, "agent_id": registration["agent_id"]} if relayed else None), "tools": spec["tools"],
+              "switch": _Switch(state["registration_token"], chosen={**spec, "agent_id": registration["agent_id"]} if relayed else None,
+                                pinned_codex=pinned_codex), "tools": spec["tools"],
+              **({"codex_account": pinned_codex[0]} if pinned_codex else {}),
               **({"base": spec["base"]} if spec["base"] != "default" else {})}
     # Every earlier message loses what looks like a key before another provider sees it.
     hide = _runtime_runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin/orrery-find"))["clean"]
@@ -17781,6 +17802,11 @@ def do_spawn(payload: dict, *, model_only: bool = False) -> dict:
     """
     if not isinstance(payload, dict):
         return {"ok": False, "error": "spawn payload must be an object"}
+    switch = payload.get("switch")
+    pinned_codex = switch.pinned_codex if isinstance(switch, _Switch) else None
+    if pinned_codex is not None and (payload.get("provider") != "codex"
+                                    or payload.get("codex_account") != pinned_codex[0]):
+        return {"ok": False, "error": "The saved named Codex account must be retained."}
     named_account = None
     if "codex_account" in payload:
         account_id = payload["codex_account"]
@@ -17790,6 +17816,8 @@ def do_spawn(payload: dict, *, model_only: bool = False) -> dict:
         named_account = _named_codex_account(account_id)
         if named_account is None:
             return {"ok": False, "error": "Named Codex account is not registered"}
+        if pinned_codex is not None and os.path.realpath(named_account.codex_home) != pinned_codex[1]:
+            return {"ok": False, "error": "The saved named Codex account changed before launch."}
         if payload.get("dry_run") is not True:
             # Refuse before registration if the actual login is not the intended account.
             refusal = _named_codex_refusal(named_account)

@@ -53,18 +53,25 @@ def _payload(directory: Path, **extra):
                  "model": "gpt-6.1-sol", "effort": "high", "codex_account": "lab"}, **extra)
 
 
-def test_a_parented_spawn_is_pinned_to_the_account(monkeypatch, preview_env):
+@pytest.mark.parametrize("switching", [False, True])
+def test_a_parented_spawn_is_pinned_to_the_account(monkeypatch, preview_env, switching):
     directory, _ = preview_env
     home = _lab(directory)
     monkeypatch.setattr(server, "named_codex_providers", lambda: [_account(home)])
     monkeypatch.setattr(server.codex_models, "resolve_launcher", lambda:
                         server.codex_models.LauncherPolicy(binary="/selected/codex", version=(0, 160, 1)))
 
-    result = server.do_spawn(_payload(directory, dry_run=True))
+    extra = {"switch": server._Switch("fixture-token", pinned_codex=("lab", os.path.realpath(home)))} if switching else {}
+    result = server.do_spawn(_payload(directory, dry_run=True, **extra))
 
     assert result["ok"], result
     assert result["launcher_env"]["AGENTSTACK_NAMED_CODEX_HOME"] == str(home)
     assert result["launcher_env"]["AGENTSTACK_NAMED_CODEX_ID"] == "lab"
+    assert result["launcher_env"]["CODEX_HOME"] == str(home)
+    if switching:
+        monkeypatch.setattr(server, "named_codex_providers", lambda: [_account(directory / "another-account")])
+        assert server.do_spawn(_payload(directory, **extra)) == {
+            "ok": False, "error": "The saved named Codex account changed before launch."}
 
 
 def test_a_named_account_reads_speed_choices_from_its_own_catalog(monkeypatch, preview_env):

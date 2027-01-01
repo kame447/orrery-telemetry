@@ -109,6 +109,125 @@ def test_every_harness_continues_on_every_other_with_its_own_identity(closed, ta
     assert {path.stat().st_mode & 0o777 for path in (folder, *folder.iterdir())} == {0o700}
 
 
+@pytest.mark.parametrize("closed", ["codex-cli"], indirect=True)
+def test_named_switch_keeps_the_same_account_and_tools(closed, monkeypatch):
+    """A new conversation for a named child must use its own account, not the default."""
+    home = closed.runtime / "fixture-account"
+    closed.state.update(agent_name=NAME, project_key="/p", program="codex-cli",
+                        named_codex_id="fixture-lab", named_codex_home=str(home))
+    path = closed.runtime / "child-agents" / f"{NAME}.json"
+    child_resume._atomic_json(path, {**closed.state, "file": path.name})
+    closed.records[path] = path.read_bytes()
+    monkeypatch.setenv("AGENTSTACK_HOME", str(closed.runtime))
+    monkeypatch.setattr(server, "named_codex_providers", lambda: [
+        SimpleNamespace(provider_name="codex:fixture-lab", codex_home=home)])
+    start, plans = server.do_spawn, []
+
+    def spawn(payload):
+        plans.append(dict(payload))
+        return start(payload)
+
+    monkeypatch.setattr(server, "do_spawn", spawn)
+    assert closed.switch(check_only=True)["ok"]
+    assert {path: path.read_bytes() for path in closed.runtime.rglob("*.json")} == closed.records
+    assert closed.switch()["ok"]
+    assert len(plans) == 3 and [p.get("dry_run") for p in plans] == [True, True, None]
+    for launch in plans:
+        assert launch["provider"] == "codex" and launch["codex_account"] == "fixture-lab"
+        assert launch["switch"].pinned_codex == ("fixture-lab", os.path.realpath(home))
+        assert launch["switch"].token == TOKEN and launch["tools"] == {"mcp": ["fixture"]}
+    assert closed.spawned == [plans[-1]] and closed.resumed == []
+    assert plans[-1]["switch"].about == "old task"
+
+
+@pytest.mark.parametrize("closed", ["codex-cli"], indirect=True)
+@pytest.mark.parametrize("problem", ["missing", "other_home", "other_owner", "uppercase_provider", "padded_provider", "stopped_uppercase_provider"])
+def test_named_switch_refuses_an_unverified_account_before_new_launch(closed, monkeypatch, problem):
+    home = closed.runtime / "fixture-account"
+    closed.state.update(agent_name=NAME, project_key="/p", program="codex-cli",
+                        named_codex_id="fixture-lab", named_codex_home=str(home))
+    if problem == "other_owner":
+        closed.state["agent_id"] = 74
+    path = closed.runtime / "child-agents" / f"{NAME}.json"
+    child_resume._atomic_json(path, {**closed.state, "file": path.name})
+    closed.records[path] = path.read_bytes()
+    monkeypatch.setenv("AGENTSTACK_HOME", str(closed.runtime))
+    accounts = [] if problem == "missing" else [SimpleNamespace(
+        provider_name="codex:fixture-lab",
+        codex_home=closed.runtime / "another-account" if problem == "other_home" else home)]
+    monkeypatch.setattr(server, "named_codex_providers", lambda: accounts)
+
+    def unexpected_spawn(payload):
+        pytest.fail("unverified named switch reached a new launch")
+
+    monkeypatch.setattr(server, "do_spawn", unexpected_spawn)
+    stopped = problem == "stopped_uppercase_provider"
+    alias = {"uppercase_provider": "Codex", "padded_provider": " codex ",
+             "stopped_uppercase_provider": "Codex"}.get(problem)
+    if stopped:
+        credential = child_resume._paths(closed.runtime, NAME)[1]
+        child_resume._atomic_bytes(credential, TOKEN.encode())
+        old_transcript = closed.transcript.read_bytes()
+        db_path = closed.runtime.parent / "mail.sqlite3"
+        seed_db = server._db()
+        try:
+            seed_db.commit()
+        finally:
+            seed_db.close()
+        def registration_rows():
+            con = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+            try:
+                return con.execute("SELECT id, model, task_description, retired_at FROM agents").fetchall()
+            finally:
+                con.close()
+        old_registration = registration_rows()
+        assert len(old_registration) == 1 and old_registration[0][0] == 73
+        original_resume = server.do_resume
+        def resume_old(name, **options):
+            assert name == NAME and options == {"open_terminal": False}
+            assert credential.read_bytes() == TOKEN.encode()
+            assert closed.transcript.read_bytes() == old_transcript
+            assert {p: p.read_bytes() for p in closed.runtime.rglob("*.json")} == closed.records
+            assert registration_rows() == old_registration
+            return original_resume(name, **options)
+        monkeypatch.setattr(server, "do_resume", resume_old)
+    result = closed.switch(check_only=not stopped, provider=alias or "codex")
+    assert not result["ok"]
+    if alias is not None:
+        reason = "Use the exact Codex provider to retain the saved named account."
+        if stopped:
+            assert result["stopped"] is False
+            assert result["error"].startswith(reason)
+            assert result["error"].endswith(f"{NAME} is back on its earlier conversation")
+            assert closed.resumed == [NAME]
+            assert credential.read_bytes() == TOKEN.encode()
+            assert closed.transcript.read_bytes() == old_transcript
+            assert registration_rows() == old_registration
+        else:
+            assert result["error"] == reason
+    assert closed.spawned == closed.mail == []
+    if not stopped:
+        assert closed.resumed == []
+    assert server.past_conversations(NAME) == []
+    assert {path: path.read_bytes() for path in closed.runtime.rglob("*.json")} == closed.records
+
+
+@pytest.mark.parametrize("closed", ["codex-cli"], indirect=True)
+def test_explicit_non_codex_switch_does_not_transfer_the_named_account(closed, monkeypatch):
+    home = closed.runtime / "fixture-account"
+    closed.state.update(agent_name=NAME, project_key="/p", program="codex-cli",
+                        named_codex_id="fixture-lab", named_codex_home=str(home))
+    path = closed.runtime / "child-agents" / f"{NAME}.json"
+    child_resume._atomic_json(path, {**closed.state, "file": path.name})
+    closed.records[path] = path.read_bytes()
+    assert closed.switch("claude")["ok"]
+    launch, = closed.spawned
+    assert launch["provider"] == "claude" and "codex_account" not in launch
+    assert launch["switch"].pinned_codex is None
+    assert launch["switch"].token == TOKEN and "full_access" not in launch and "access_mode" not in launch
+    assert launch["tools"] == {"mcp": ["fixture"]}
+
+
 def test_a_failed_start_puts_everything_back(closed):
     closed.answer = {"ok": False, "error": "fixture failure"}
     result = closed.switch()
