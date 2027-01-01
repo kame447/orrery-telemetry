@@ -159,7 +159,8 @@ def test_working_ring_pauses_under_reader_and_stickers(phone):
                 set_decode(js)  # No measured speed yet. Synchronizing must not restart a covered ring.
             js("""window.rotor=testNetwork.elements.node.get('Agent0').grp.querySelector('.motion-ring');
                   window.rotation=rotor.getAnimations().find(a=>a.animationName==='motion-spin')""")
-            assert js("rotor instanceof HTMLElement&&rotor.querySelector('circle').getAttribute('pathLength')==='100'")
+            assert js("rotor instanceof SVGCircleElement && rotor.parentElement.matches('.node') && "
+                      "rotor.getAttribute('pathLength')==='100' && !rotor.closest('foreignObject')")
             wait("rotation.playState==='paused'&&!rotation.pending")
             paused=js("rotation.currentTime")
             js("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(1))))")
