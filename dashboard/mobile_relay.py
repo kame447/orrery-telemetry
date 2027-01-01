@@ -1755,7 +1755,11 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(error,mobile_input.InputUnavailable) and mobile_input.key_error(operation,str(error)):
                 self._send(403,{'error':str(error),'state':'refused'});return
             reason=str(error) if isinstance(error,mobile_input.InputUnavailable) and mobile_input.attachment_error(operation,str(error)) else 'input_unavailable'
-            self._send(503,{'error':reason,'state':'unknown' if operation in {'commit','queue'} else 'unavailable'})
+            failure={'error':reason,'state':'unknown' if operation in {'commit','queue'} else 'unavailable'}
+            if operation=='session' and payload.get('action') in {'view','exit'}:
+                code=error.session_failure if isinstance(error,mobile_input.InputUnavailable) else None
+                failure['session_failure']=code if isinstance(code,str) and code in mobile_input.SESSION_FAILURES else 'outcome_unknown'
+            self._send(503,failure)
 
     def _document_media_get(self, parts):
         doc_nav = self._is_document_navigation()
