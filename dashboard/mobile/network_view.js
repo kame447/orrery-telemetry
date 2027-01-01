@@ -427,10 +427,15 @@ class NetworkView{
   const capturePhases=()=>priorPhases??=this.captureWorkingRingPhases();
   for(const[name,g]of this.map){
    const meta=this.metadata(agents.get(name));
-   if(!Object.keys(meta).some(key=>g[key]!==meta[key]))continue;
+   let changed=null;
+   for(const key of Object.keys(meta)){
+    if(g[key]===meta[key])continue;
+    if(changed!==null||(key!=='decodeTps'&&key!=='ctxUsed')){changed='other';break;}
+    changed=key;
+   }
+   if(changed===null)continue;
    const prev={...g};
-   const decodeOnly=Object.keys(meta).every(key=>g[key]===meta[key]||key==='decodeTps');
-   const contextOnly=Object.keys(meta).every(key=>g[key]===meta[key]||key==='ctxUsed');
+   const decodeOnly=changed==='decodeTps',contextOnly=changed==='ctxUsed';
    restack=restack||['running','retired','state','actState'].some(key=>g[key]!==meta[key]);
    cloudChanged=cloudChanged||['machineName','machineGlyph','machineGlyphId','machineEmoji','machineColor','machineTone'].some(key=>g[key]!==meta[key]);
    labels=labels||prev.displayName!==meta.displayName;

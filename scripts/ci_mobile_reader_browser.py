@@ -27,6 +27,7 @@ NODE_IDS = (
     "tests/test_mcp_node_reader_ui.py::test_mcp_node_opens_read_only_mail_and_ordinary_nodes_keep_their_ui[legacy]",
     "tests/test_mcp_node_reader_ui.py::test_mcp_node_opens_read_only_mail_and_ordinary_nodes_keep_their_ui[mobile]",
     "tests/test_mcp_node_reader_ui.py::test_mobile_offline_history_remains_page_local_and_denial_clears_it",
+    "tests/test_mobile_graph_updates.py::test_metadata_refresh_classifies_each_changed_row_once",
 )
 
 

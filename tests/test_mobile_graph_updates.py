@@ -64,6 +64,67 @@ def test_the_node_and_the_menus_show_act_disp(phone):
     assert js("testNetwork.elements.node.get('Agent0').grp.classList.contains('act-work')")
 
 
+def test_metadata_refresh_classifies_each_changed_row_once(phone):
+    _,js,wait,state=phone
+    result=js("""(()=>{
+      const proto=OrreryMobileNetwork.prototype,core=OrreryNetworkCore,savedPaint=core.paint;
+      const base={name:'Fixture',provider:'codex',model:'fixture',program:'codex-cli',
+        running:true,retired:false,state:'run',act_state:'work',ctx_used:30,decode_tps:20,role:'one'};
+      const tail=['raise','names','captions'],full=['capture','update','paint','rolePills','rings',...tail];
+      const phase={fixture:true},same=(a,b)=>Object.keys(b).every(k=>Object.is(a[k],b[k]));
+      let log=[],ok=true,current=null;
+      core.paint=(map,elements,size,stretch,skip)=>{
+        log.push('paint');ok=ok&&map===current.map&&elements===current.elements&&size===13&&!stretch&&skip===true;
+      };
+      try{
+        const cases=[
+          [{},{},28,1,tail],
+          [{},{ctx_used:41},28,2,['context',...tail]],
+          [{},{decode_tps:50},28,2,['decode',...tail]],
+          [{},{ctx_used:41,decode_tps:50},23,2,full],
+          [{},{role:'two'},12,2,full],
+          [{},{model:'next'},2,2,full],
+          [{ctx_used:NaN},{},28,2,['context',...tail]],
+          [{},{ctx_used:undefined},28,2,['context',...tail]],
+        ];
+        return cases.map(([beforePatch,afterPatch,expectedReads,expectedEnums,expectedLog])=>{
+          log=[];ok=true;
+          const before={...base,...beforePatch},after={...before,...afterPatch};
+          const helper={mailChoiceKey:()=> '[]'};
+          const previous=proto.metadata.call(helper,before),next=proto.metadata.call(helper,after);
+          const keys=Object.keys(next),raw={...previous,x:80,y:70,vx:0,vy:0,deg:1};
+          let reads=0,enums=0,cloned=false;
+          const g=new Proxy(raw,{
+            get(t,k){if(!cloned&&keys.includes(k))reads++;return Reflect.get(t,k);},
+            ownKeys(t){cloned=true;return Reflect.ownKeys(t);}
+          });
+          // One enumeration for classification; one more for Object.assign on a changed row.
+          const meta=new Proxy(next,{ownKeys(t){enums++;return Reflect.ownKeys(t);}});
+          const grp={classList:{contains:k=>k==='act-work'}},nameLayer={};
+          current={graphAgents:[after],metadata:a=>(ok=ok&&a===after,meta),
+            map:new Map([['Fixture',g]]),elements:{node:new Map([['Fixture',{grp}]])},
+            params:{NSIZE:13},nameLayer,highlighted:'',nameKey:'keep',
+            captureWorkingRingPhases(){log.push('capture');return phase;},
+            paintContext(n,v){log.push('context');ok=ok&&n===grp&&v===g;},
+            paintDecodeRing(n,v){log.push('decode');ok=ok&&n===grp&&v===g;},
+            updateNode(n,v,prev){log.push('update');ok=ok&&n==='Fixture'&&v===g&&same(prev,previous)&&prev.x===80&&prev.y===70;},
+            scheduleRolePills(){log.push('rolePills');},
+            syncWorkingRings(p){log.push('rings');ok=ok&&p===phase;},
+            syncFocusNames(){log.push('unexpected-focus-names');},
+            drawElements(){log.push('unexpected-draw');},
+            svg:{appendChild(n){log.push('names');ok=ok&&n===nameLayer;}},
+            comets:{raise(){log.push('raise');},placeCaptions(){log.push('captions');}}
+          };
+          proto.refreshMetadata.call(current);
+          return {reads,enums,log:[...log],ok:!!(ok&&keys.length===28&&same(raw,next)&&raw.x===80&&raw.y===70&&
+            current.map.get('Fixture')===g&&current.elements.node.get('Fixture').grp===grp&&current.nameKey==='keep'&&
+            reads===expectedReads&&enums===expectedEnums&&JSON.stringify(log)===JSON.stringify(expectedLog))};
+        });
+      }finally{core.paint=savedPaint;}
+    })()""")
+    assert [row['ok'] for row in result]==[True]*8, result
+
+
 def test_edges_roster_and_repeated_scope_selection_reconcile(phone):
     _,js,wait,state=phone
     graph(js,wait,state)
