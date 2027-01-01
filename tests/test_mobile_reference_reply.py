@@ -96,6 +96,40 @@ def test_a_press_before_the_next_frame_quotes_the_whole_document_selection(phone
     assert js("document.querySelector('.reader-reference-edit').value")==PASSAGE
 
 
+def test_document_shared_gutter_preserves_existing_rtl_layout(phone):
+    _, js, wait, state = phone
+    js("document.documentElement.dir='rtl'")
+    document_fixture(phone)
+    open_document(js, wait)
+    wait("!!document.querySelector('.conversation-preview-body.can-quote>.conversation-preview-markdown>.doc-comment-marks')"
+         "&&Boolean(document.querySelector('link[data-doc-comments-css]')?.sheet)")
+    layout = """(()=>{const view=document.querySelector('.conversation-preview-body.can-quote'),
+      doc=view.querySelector(':scope>.conversation-preview-markdown'),marks=doc.querySelector(':scope>.doc-comment-marks'),
+      v=getComputedStyle(view),d=getComputedStyle(doc),m=getComputedStyle(marks);
+      return [v.direction,v.paddingLeft,v.paddingRight,d.paddingRight,m.right,doc.clientWidth];})()"""
+    before = js(layout)
+    assert before[:5] == ['rtl', '52px', '0px', '48px', '0px'], before
+    # Count the shared placement scan without modifying the DOM or its results.
+    js("""(()=>{const marks=document.querySelector('.conversation-preview-markdown>.doc-comment-marks'),
+      query=marks.querySelectorAll,own=Object.getOwnPropertyDescriptor(marks,'querySelectorAll');
+      window.sharedGutterScans=0;marks.querySelectorAll=function(...args){
+        if(args[0]==='.doc-comment-tag')sharedGutterScans++;return query.apply(this,args);
+      };
+      window.restoreSharedGutterProbe=()=>{if(own)Object.defineProperty(marks,'querySelectorAll',own);
+        else delete marks.querySelectorAll;};})()""")
+    try:
+        select_document(js)
+        wait("Boolean(document.querySelector('.document-quote-button:not([hidden])'))")
+        assert js(layout) == before
+        assert js("sharedGutterScans") == 0
+        js("getSelection().removeAllRanges()")
+        wait("document.querySelector('.document-quote-button')?.hidden===true")
+        assert js(layout) == before
+    finally:
+        js("restoreSharedGutterProbe();delete window.restoreSharedGutterProbe;delete window.sharedGutterScans")
+    assert not any(op in {'prepare', 'commit'} for op, _ in state['calls'])
+
+
 def test_document_quote_shortens_against_existing_attachment_markers(phone):
     _,js,wait,state=phone
     state['images']=True
