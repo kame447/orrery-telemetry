@@ -48,7 +48,6 @@ def verify_report(report: Path) -> None:
         for outcome in ("skipped", "failure", "error"):
             if case.find(outcome) is not None:
                 raise ValueError(f"{case.attrib['classname']}::{case.attrib['name']} reported {outcome}")
-
     # Exact case IDs cannot make a contradictory aggregate outcome successful.
     for suite in tree.iter():
         if suite.tag not in ("testsuite", "testsuites"):
