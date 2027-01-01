@@ -35,6 +35,52 @@ def test_context_refresh_preserves_positions_unaffected_nodes_and_zoom(phone):
     assert js('testNetwork.raf===0&&testNetwork.hot===0')
 
 
+def test_peer_raw_model_only_refreshes_badge_without_relayout(phone):
+    """A peer can keep its normalized model while its raw local maker changes."""
+    _,js,wait,state=phone
+    graph(js,wait,state)
+    got=js("""(() => {
+      const n=testNetwork, poll=n.pollPeerSnapshot, refresh=n.refreshMetadata, updateNode=n.updateNode;
+      n.pollPeerSnapshot=()=>{};
+      try{
+        n.peerSnap={configured:true,version:1,machines:[
+          {id:'m-a',name:'node-a',slug:'node-a',tone_token:'local',isLocal:true,shareable:true},
+          {id:'m-b',name:'node-b',slug:'node-b',tone_token:'peer-a',isLocal:false,shareable:true}
+        ],agents:[{name:'PeerFixture',qualified_name:'PeerFixture@node-b',machine_id:'m-b',machine_slug:'node-b',
+          isLocal:false,shareable:true,running:true,act_state:'wait',provider:'local',locality:'local',
+          model:'gpt-5',model_raw:'qwen/gpt-5',ctx_used:30}],messages:[]};
+        n.update(n.snapshot);n.pause();n.hot=0;n.userView=true;
+        const key='PeerFixture@node-b',grp=n.elements.node.get(key).grp;
+        const nodes=new Map([...n.elements.node].map(([name,entry])=>[name,entry.grp]));
+        const portrait=grp.querySelector('.dot,.pimg,.portrait-initials');
+        const before=grp.querySelector('.provider-logo')?.dataset.provider;
+        const oldBadge=grp.querySelector('.provider-logo'),layout=n.layoutKey,view=n.svg.getAttribute('viewBox');
+        const positions=()=>JSON.stringify([...n.map].map(([name,g])=>[name,g.x,g.y,g.vx,g.vy]));
+        const savedPositions=positions(),changed=[];
+        let refreshes=0;
+        n.refreshMetadata=function(...args){refreshes++;return refresh.apply(this,args);};
+        n.updateNode=function(name,...args){changed.push(name);return updateNode.apply(this,[name,...args]);};
+        // The two synthetic registration strings have the same normalized model.
+        n.peerSnap=structuredClone(n.peerSnap);n.peerSnap.agents[0].model_raw='mistralai/gpt-5';
+        n.update(n.snapshot);
+        const badge=grp.querySelector('.provider-logo'),after=badge?.dataset.provider;
+        const afterRaw=n.map.get(key).model_raw;
+        n.update(n.snapshot);
+        return {before,after,afterRaw,refreshes,changed,
+          badgeReplaced:!!badge&&badge!==oldBadge,badgeStable:badge===grp.querySelector('.provider-logo'),
+          nodesStable:[...nodes].every(([name,node])=>n.elements.node.get(name)?.grp===node),
+          portraitStable:!!portrait&&portrait===grp.querySelector('.dot,.pimg,.portrait-initials'),
+          positionsStable:positions()===savedPositions,layoutStable:n.layoutKey===layout,
+          viewStable:n.svg.getAttribute('viewBox')===view,idle:n.raf===0&&n.hot===0};
+      }finally{n.pollPeerSnapshot=poll;n.refreshMetadata=refresh;n.updateNode=updateNode;}
+    })()""")
+    assert got['before']=='qwen' and got['after']=='mistral'
+    assert got['afterRaw']=='mistralai/gpt-5'
+    assert got['refreshes']==1 and got['changed']==['PeerFixture@node-b']
+    assert all(got[k] for k in ('badgeReplaced','badgeStable','nodesStable','portraitStable',
+                                'positionsStable','layoutStable','viewStable','idle'))
+
+
 def test_question_refresh_stays_in_front_without_restarting_layout(phone):
     client,js,wait,state=phone
     graph(js,wait,state)
