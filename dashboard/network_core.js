@@ -317,13 +317,25 @@ function mergePeerSnapshot(nodes,edges,spawn,peerSnap){
     const rm=remoteBySlug.get(slug);
     return rm?{base:nm.slice(0,at),slug,machine:rm}:null;
   };
+  // A peer answer contains many agents sharing one immutable machine record.
+  // Resolve its presentation once within this merge, never across snapshots.
+  let localStyle;
+  const remoteStyles=new Map();
+  const remoteStyle=machine=>{
+    let style=remoteStyles.get(machine);
+    if(!style){
+      style=resolveMachineStyle(machine,false);
+      remoteStyles.set(machine,style);
+    }
+    return style;
+  };
   const mergedNodes=[], nodeByKey=new Map(), shadowKeyMap=new Map(), localKeyByLower=new Map();
   for(const n of srcNodes){
     if(!n||!n.name)continue;
     const sh=parseShadow(n.name);
     let entry;
     if(sh){
-      const ms=resolveMachineStyle(sh.machine,false);
+      const ms=remoteStyle(sh.machine);
       shadowKeyMap.set((sh.base+'@'+sh.slug).toLowerCase(),n.name);
       entry={...n,machineId:sh.machine.id,machineName:sh.machine.name,
         machineSlug:String(sh.machine.slug||sh.slug||sh.machine.peer_id||sh.machine.name||''),
@@ -331,7 +343,7 @@ function mergePeerSnapshot(nodes,edges,spawn,peerSnap){
         machineColor:ms.color,machineTone:ms.tone_token,
         isRemote:true,displayName:sh.base};
     }else if(localMachine){
-      const ms=resolveMachineStyle(localMachine,true);
+      const ms=localStyle??=resolveMachineStyle(localMachine,true);
       localKeyByLower.set(n.name.toLowerCase(),n.name);
       entry={...n,machineId:localId,machineName:localName,machineSlug:localSlug,
         machineGlyph:ms.glyph,machineGlyphId:ms.glyph_id,machineEmoji:ms.emoji,
@@ -350,7 +362,7 @@ function mergePeerSnapshot(nodes,edges,spawn,peerSnap){
       const machine=remoteById.get(agent.machine_id)||
         remoteBySlug.get(String(agent.machine_slug||agent.peer_id||'').toLowerCase());
       if(!machine)continue;
-      const ms=resolveMachineStyle(machine,false);
+      const ms=remoteStyle(machine);
       const qual=agent.qualified_name||`${agent.name}@${machine.slug}`;
       const key=shadowKeyMap.get(qual.toLowerCase())||qual;
       const role=String(agent.role||(agent.annot&&agent.annot.role)||'');
