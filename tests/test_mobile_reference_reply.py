@@ -109,6 +109,7 @@ def test_document_shared_gutter_preserves_existing_rtl_layout(phone):
       return [v.direction,v.paddingLeft,v.paddingRight,d.paddingRight,m.right,doc.clientWidth];})()"""
     before = js(layout)
     assert before[:5] == ['rtl', '52px', '0px', '48px', '0px'], before
+    assert js("CSS.supports('selector(:dir(ltr))') && matchMedia('(max-width:600px)').matches && document.querySelector('.conversation-preview-body.can-quote').matches(':dir(rtl)') && !document.querySelector('.conversation-preview-body.can-quote').matches(':dir(ltr)')") is True
     # Count the shared placement scan without modifying the DOM or its results.
     js("""(()=>{const marks=document.querySelector('.conversation-preview-markdown>.doc-comment-marks'),
       query=marks.querySelectorAll,own=Object.getOwnPropertyDescriptor(marks,'querySelectorAll');
@@ -125,6 +126,7 @@ def test_document_shared_gutter_preserves_existing_rtl_layout(phone):
         js("getSelection().removeAllRanges()")
         wait("document.querySelector('.document-quote-button')?.hidden===true")
         assert js(layout) == before
+        assert js("sharedGutterScans") == 0
     finally:
         js("restoreSharedGutterProbe();delete window.restoreSharedGutterProbe;delete window.sharedGutterScans")
     assert not any(op in {'prepare', 'commit'} for op, _ in state['calls'])
