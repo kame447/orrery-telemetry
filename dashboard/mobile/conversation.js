@@ -599,12 +599,15 @@ function speaker(e){
  if(e.variant!=='update'&&e.text?.trim())playableReplies.set(head,e.text.trim());
  paintSpeaker(head);paintPlayback(head);return head;
 }
+// A later profile can decorate an unresolved historical Mail label, but cannot
+// establish its original navigation target.
+const unresolvedMailPeers=new WeakSet();
 function refreshProfiles(){
  if(!list)return;
  let mailChanged=false;
  list.querySelectorAll('.conversation-byline').forEach(paintSpeaker);
  for(const mark of list.querySelectorAll('.conversation-mail-mark')){
-  const peer=mark.closest?.('.conversation-mail-peer');if(peer)peer.disabled=!window.OrreryMobileProfile?.forName(mark.dataset.peerName);
+  const peer=mark.closest?.('.conversation-mail-peer');if(peer)peer.disabled=unresolvedMailPeers.has(peer)||!window.OrreryMobileProfile?.forName(mark.dataset.peerName);
   const p=window.OrreryMobileProfile?.forName(mark.dataset.peerName),key=JSON.stringify(p)||'';if(mark.dataset.profile===key)continue;mark.dataset.profile=key;mailChanged=true;
   const face=p&&window.OrreryMobileProfile?.face(mark.dataset.peerName);mark.replaceChildren();mark.hidden=!face;if(face){face.classList.add('conversation-avatar');mark.append(face);}
  }
@@ -965,7 +968,7 @@ function mailCard(raw,ts,images){
  const m=normalizeMailCard(raw);
  const card=make('div','conversation-mail '+m.direction);
  const head=make('div','conversation-mail-head'),route=make('div','conversation-mail-route');
- const peer=(value,strong)=>{const resolved=resolvePeerName(value);const p=make('button','conversation-mail-peer'+(strong?' is-counterpart':'')),mark=make('span','conversation-mail-mark');p.type='button';mark.dataset.peerName=resolved||value||'';mark.hidden=true;p.title=value||'unknown';p.setAttribute('aria-label','Open '+(value||'unknown')+' conversation');p.disabled=!resolved;p.onclick=e=>{e.stopPropagation();if(resolved&&resolved!==name)window.OrreryMobileTerminal?.open(resolved,window.OrreryMobileIdentity?.forName(resolved),'conversation');};p.append(mark,make('span','conversation-mail-peer-name',value||'unknown'));return p;};
+ const peer=(value,strong)=>{const resolved=resolvePeerName(value);const p=make('button','conversation-mail-peer'+(strong?' is-counterpart':'')),mark=make('span','conversation-mail-mark');p.type='button';mark.dataset.peerName=resolved||value||'';mark.hidden=true;p.title=value||'unknown';p.setAttribute('aria-label','Open '+(value||'unknown')+' conversation');p.disabled=!resolved;if(!resolved)unresolvedMailPeers.add(p);p.onclick=e=>{e.stopPropagation();if(resolved&&resolved!==name)window.OrreryMobileTerminal?.open(resolved,window.OrreryMobileIdentity?.forName(resolved),'conversation');};p.append(mark,make('span','conversation-mail-peer-name',value||'unknown'));return p;};
  const sender=peer(m.sender||(m.direction==='sent'?name:'recorded sender unavailable'),m.direction==='received');sender.classList.add('conversation-mail-sender');
  const targets=m.recipients.length?m.recipients:[m.direction==='received'?name:'recorded recipient unavailable'];
  const recipients=make('span','conversation-mail-recipients');recipients.title=targets.join(', ');recipients.setAttribute('role','group');recipients.setAttribute('aria-label','Recipients: '+targets.join(', '));

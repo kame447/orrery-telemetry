@@ -505,6 +505,67 @@ def test_phone_keeps_mail_tool_rows_outside_groups_and_resolves_missing_recipien
     ''')
 
 
+def test_phone_mail_peer_stays_disabled_when_profile_does_not_prove_recorded_identity():
+    run(r'''
+      // Model the standard ancestor lookup on this test's small fake DOM.
+      El.prototype.closest=function(selector){
+        for(let n=this;n;n=n.parent)if(n.matches(selector))return n;
+        return null;
+      };
+      const available=new Set(['Vega','Known']),opened=[];
+      const identities={
+        Known:{mail_instance_id:'a'.repeat(32),mail_agent_id:8},
+        Lead:{mail_instance_id:'a'.repeat(32),mail_agent_id:7},
+        Remote:{mail_instance_id:'a'.repeat(32),mail_agent_id:9},
+      };
+      context.OrreryMobileProfile={
+        forName:n=>available.has(n)?{name:n,model:'fixture-model'}:null,
+        face:n=>{const face=new El('span');face.textContent=n;return face;},
+      };
+      context.OrreryMobileIdentity={forName:n=>identities[n]||null};
+      context.OrreryMobileTerminal={open:(...args)=>opened.push(args)};
+      const mail=sender=>({direction:'received',sender,recipients:['Vega'],
+        subject:'Fixture',importance:'normal',coverage:'complete',body:'Synthetic'});
+      reply=async()=>page(['Lead','Known'].map(sender=>({
+        id:sender,kind:'mail',role:'assistant',text:'',ts:'',mail:[mail(sender)]})));
+      const root=C.mount('Vega');body.append(root);await settle();
+      const sender=id=>root.querySelector('[data-id="'+id+'"]').querySelector('.conversation-mail-sender');
+      const mark=sender('Lead').querySelector('.conversation-mail-mark'),late=sender('Lead');
+      assert.equal(mark.dataset.peerName,'Lead');
+      assert.equal(late.disabled,true);assert.equal(mark.hidden,true);
+      function click(button){
+        assert.equal(button.disabled,false);
+        let stopped=0;button.onclick({stopPropagation(){stopped++;}});assert.equal(stopped,1);
+      }
+      click(sender('Known'));
+      assert.deepEqual(opened,[['Known',identities.Known,'conversation']]);
+      available.add('Lead');await tick();
+      assert.equal(sender('Lead'),late);assert.equal(late.querySelector('.conversation-mail-mark'),mark);
+      assert.equal(late.disabled,true);assert.equal(mark.hidden,false);
+      assert.equal(mark.textContent,'Lead');assert.equal(JSON.parse(mark.dataset.profile).name,'Lead');
+      late.onclick({stopPropagation(){}});assert.equal(opened.length,1);
+      available.delete('Lead');available.delete('Known');await tick();
+      assert.equal(late.disabled,true);assert.equal(mark.hidden,true);
+      assert.equal(sender('Known').disabled,true);assert.equal(opened.length,1);
+      available.add('Lead');available.add('Known');C.refreshProfiles();
+      assert.equal(sender('Lead'),late);assert.equal(late.disabled,true);assert.equal(mark.hidden,false);
+      click(sender('Known'));assert.deepEqual(opened.at(-1),['Known',identities.Known,'conversation']);
+      assert.equal(opened.length,2);
+      C.unmount();
+      // An unknown unqualified peer in a remote Reader can later match both
+      // a local namesake and a remote profile. Neither proves the old record.
+      reply=async()=>page([{id:'Remote',kind:'mail',role:'assistant',text:'',ts:'',mail:[mail('Remote')]}]);
+      const remoteRoot=C.mount('Vega',{machineSlug:'node-b'});body.append(remoteRoot);await settle();
+      const remote=remoteRoot.querySelector('[data-id="Remote"]').querySelector('.conversation-mail-sender');
+      const remoteMark=remote.querySelector('.conversation-mail-mark');
+      assert.equal(remote.disabled,true);assert.equal(remoteMark.hidden,true);
+      available.add('Remote');available.add('Remote@node-b');await tick();
+      assert.equal(remote.disabled,true);assert.equal(remoteMark.hidden,false);
+      remote.onclick({stopPropagation(){}});assert.equal(opened.length,2);
+      C.unmount();
+    ''')
+
+
 def test_phone_tool_group_survives_older_page_trim_and_reset():
     run(r'''
       const tool=i=>({id:'t'+i,kind:'tool',role:'assistant',text:'Read',ts:''});
