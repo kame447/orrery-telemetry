@@ -254,11 +254,17 @@ def key_error(operation,reason):
     return operation=='keys' and isinstance(reason,str) and reason in KEY_ERRORS
 
 
+# Fixed diagnostics only; never carry an exception, response body, or ticket.
+SESSION_FAILURES=frozenset({'not_sent_epoch_changed','not_sent_transport','response_denied',
+    'response_invalid','response_epoch_changed','response_timeout','outcome_unknown'})
+
+
 class InputUnavailable(ValueError):
-    def __init__(self,reason,*,status=None,code=None):
+    def __init__(self,reason,*,status=None,code=None,session_failure=None):
         super().__init__(reason)
         self.status=status
         self.code=code
+        self.session_failure=session_failure
 
 
 def decode_json(data,*,max_bytes=MAX_JSON_BYTES):
@@ -363,7 +369,7 @@ def _session_response(value, action):
                 and value['result'] in (('resumed',) if action == 'resume' else ('restarted', 'resumed'))
                 and isinstance(value['warning'], str)):
             return value
-    raise InputUnavailable('input_response_invalid')
+    raise InputUnavailable('input_response_invalid',session_failure='response_invalid')
 
 
 _LEGACY_TARGET=object()
@@ -441,7 +447,7 @@ class InputClient:
                     or not request_fields(operation,payload,steer=steer,instance_identity=allow_identity)):
                 raise InputUnavailable('input_request_invalid')
             if operation!='capability' and current_epoch is not None and payload['epoch']!=current_epoch:
-                raise InputUnavailable('input_epoch_changed')
+                raise InputUnavailable('input_epoch_changed',session_failure='not_sent_epoch_changed' if operation=='session' else None)
             if operation in {'preview','prepare','image','file','keys','interrupt','queue'} and 'choice' in payload:
                 choice_entry=self.identity_targets.get(payload['choice'])
                 if identity_active and choice_entry is None:
@@ -494,7 +500,7 @@ class InputClient:
                         self.legacy_preview[payload['choice']]=self.clock()
                 legacy=True
             if value.get('contract')!=CONTRACT or not _matches(EPOCH,value.get('epoch')):
-                raise InputUnavailable('input_capability_incompatible')
+                raise InputUnavailable('input_capability_incompatible',session_failure='response_invalid' if operation=='session' else None)
             if operation=='capability':
                 required={'contract','api','epoch','enabled','supported','ack'}
                 optional={'session_controls','session_resume','session_speed','viewport','instance_identity'}|({'steer'} if steer else set())
@@ -530,7 +536,8 @@ class InputClient:
                         if new_instance_identity:
                             self.identity_epoch_active=True
                 return value
-            if value['epoch']!=payload['epoch']: raise InputUnavailable('input_epoch_changed')
+            if value['epoch']!=payload['epoch']:
+                raise InputUnavailable('input_epoch_changed',session_failure='response_epoch_changed' if operation=='session' else None)
             if operation=='queue':
                 if payload['action']=='capability':
                     valid=set(value)=={'contract','epoch','native_queue'} and value['native_queue'] is True
@@ -713,6 +720,7 @@ class InputClient:
         body_limit=MAX_PREVIEW_JSON_BYTES if operation=='preview' else MAX_JSON_BYTES
         connection=http.client.HTTPConnection('127.0.0.1',self.port,timeout=timeout)
         timer=None; deadline=time.monotonic()+timeout
+        request_started=False
         try:
             connection.connect(); sock=connection.sock
             def expire():
@@ -746,19 +754,28 @@ class InputClient:
                     except http_operator.AdmissionError:
                         raise InputUnavailable('input_request_denied') from None
             if attachment_label:headers['X-ORRERY-Attachment-Label']=attachment_label
+            request_started=True  # A raise from request() may follow partial transmission.
             connection.request('POST','/_mobile/terminal/'+operation,body=data,headers={
                 'Host':f'127.0.0.1:{self.port}','Origin':f'http://127.0.0.1:{self.port}',
                 'X-ORRERY-Mobile-Contract':CONTRACT,'Content-Type':'application/json','Connection':'close',**headers})
             response=connection.getresponse(); lengths=response.headers.get_all('Content-Length',[])
+            if operation=='session' and response.status==403:
+                # A cockpit refusal can also be raised after dispatch; never call it unsent.
+                raise InputUnavailable('input_unavailable',session_failure='response_denied')
             if (response.status not in ({200,403} if operation in ATTACHMENT_JSON_LIMITS or operation in {'preview','keys'} else {200}) or response.getheader('Content-Type','').split(';')[0]!='application/json'
                     or response.headers.get_all('Transfer-Encoding',[]) or response.headers.get_all('Content-Encoding',[])
                     or response.getheader('Cache-Control')!='no-store' or len(lengths)!=1
                     or re.fullmatch(r'[0-9]{1,5}',lengths[0]) is None or not 0<int(lengths[0])<=body_limit):
-                raise InputUnavailable('input_unavailable')
+                raise InputUnavailable('input_unavailable',session_failure='response_invalid' if operation=='session' and response.status==200 else None)
             body=response.read(body_limit+1)
             if len(body)!=int(lengths[0]) or time.monotonic()>=deadline:
-                raise InputUnavailable('input_unavailable')
-            value=decode_json(body,max_bytes=body_limit)
+                raise InputUnavailable('input_unavailable',session_failure=(
+                    'response_timeout' if time.monotonic()>=deadline else 'response_invalid') if operation=='session' else None)
+            try:
+                value=decode_json(body,max_bytes=body_limit)
+            except InputUnavailable as error:
+                if operation=='session':error.session_failure='response_invalid'
+                raise
             if response.status!=200:
                 reason=value.get('error')
                 error=InputUnavailable(reason if attachment_error(operation,reason) or key_error(operation,reason) else 'input_unavailable')
@@ -768,8 +785,12 @@ class InputClient:
             return value
         except InputUnavailable:
             raise
-        except (OSError,http.client.HTTPException,ValueError):
-            raise InputUnavailable('input_unavailable') from None
+        except (OSError,http.client.HTTPException,ValueError) as error:
+            failure=None
+            if operation=='session':
+                failure=('not_sent_transport' if not request_started else
+                         'response_timeout' if isinstance(error,TimeoutError) else 'outcome_unknown')
+            raise InputUnavailable('input_unavailable',session_failure=failure) from None
         finally:
             if timer is not None: timer.cancel()
             connection.close()
