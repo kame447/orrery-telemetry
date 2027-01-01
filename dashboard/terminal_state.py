@@ -582,13 +582,25 @@ def _codex_mcp_wait(lines):
     # Words can wrap in the title, labels or footer. Require the complete menu
     # at the end of the pane and treat an unfinished example as code.
     body = " ".join(" ".join(lines[start + 1:]).split())
-    title = re.match(r'Allow the [\w.-]+ MCP server to run tool "[\w.-]+"\? ', body)
+    title = re.match(r'Allow the [\w.-]+ MCP server to run tool "[\w.-]+"\?', body)
     if not title:
         return False
+    # Require the exact fixed descriptions or the compact labels alone.
+    # Whitespace normalization permits their line wraps, not arbitrary prose.
     options = re.search(
         r" (?:› )?1\. Allow (?:› )?2\. Allow for this session "
         r"(?:› )?3\. Always allow (?:› )?4\. Cancel enter to submit \| esc to cancel$", body)
-    if not options or options[0].count("› ") != 1 or options.start() <= title.end():
+    if options is None:
+        options = re.search(
+            r" (?:› )?1\. Allow Run the tool and continue "
+            r"(?:› )?2\. Allow for this session Run the tool and remember this choice for this session "
+            r"(?:› )?3\. Always allow Run the tool and remember this choice for future tool calls "
+            r"(?:› )?4\. Cancel Cancel this tool call enter to submit \| esc to cancel$", body)
+    if not options or options[0].count("› ") != 1 or options.start() < title.end():
+        return False
+    # A second menu-like option before the complete suffix is ambiguous.
+    if re.search(r"(?:^| )(?:(?:› )?[1-4]\. (?:Allow|Always allow|Cancel))(?= |$)",
+                 body[title.end():options.start()]):
         return False
     return not any(i >= start for i in pane_fenced_rows(lines, include_unmatched=True))
 

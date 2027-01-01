@@ -48,3 +48,59 @@ def test_no_stale_menu_alert(text):
     evidence = human_wait.observe(text, "codex", state)
     assert getattr(evidence, "kind", None) != 'approval'
     assert terminal_state.approval_menu(text.splitlines()) is None
+
+
+
+# Exact description strings in the old official Codex tool-approval UI.
+DESCRIBED = (SAMPLE.replace('› 1. Allow', '› 1. Allow Run the tool and continue')
+             .replace('2. Allow for this session',
+                      '2. Allow for this session Run the tool and remember this choice for this session')
+             .replace('3. Always allow',
+                      '3. Always allow Run the tool and remember this choice for future tool calls')
+             .replace('4. Cancel', '4. Cancel Cancel this tool call'))
+
+
+def _without_arguments(text):
+    return '\n'.join(row for row in text.splitlines()
+                     if not row.startswith(('repository:', 'title:')))
+
+
+@pytest.mark.parametrize("text", [
+    _without_arguments(SAMPLE),
+    DESCRIBED,
+    _without_arguments(DESCRIBED),
+    DESCRIBED.replace('Run the tool and remember this choice for this session',
+                      'Run the tool and remember\n     this choice for this session'),
+    DESCRIBED.replace('Always allow Run the tool', 'Always\n    allow Run the tool'),
+    DESCRIBED.replace('› 1.', '  1.').replace('  4.', '› 4.'),
+])
+def test_official_descriptions_and_zero_arguments_are_waiting(text):
+    assert terminal_state.approval_menu(text.splitlines()) == (
+        "codex", ("Codex MCP approval",))
+    state = server._runtime_activity(text)[0]
+    evidence = human_wait.observe(text, "codex", state)
+    assert state == 'ask'
+    assert evidence.kind == 'approval'
+    for secret in ('private-marker-123', 'test/fixture', 'create_issue', 'Run the tool'):
+        assert secret not in repr(evidence)
+
+
+@pytest.mark.parametrize("text", [
+    DESCRIBED.replace('Run the tool and continue', 'arbitrary description'),
+    DESCRIBED.replace('Run the tool and continue', 'Run the tool and…'),
+    DESCRIBED.replace('Run the tool and continue', ''),
+    DESCRIBED.replace('Run the tool and continue',
+                      'Run the tool and remember this choice for future tool calls'),
+    DESCRIBED.replace('  2. Allow', '› 2. Allow'),
+    DESCRIBED.replace('› 1. Allow', '  1. Allow'),
+    DESCRIBED.replace('  3. Always allow', '  2. Always allow'),
+    DESCRIBED.replace('› 1. Allow', '  1. Allow\n› 1. Allow'),
+    '~~~\n' + DESCRIBED,
+    chr(96)*3 + '\n' + _without_arguments(DESCRIBED) + '\n' + chr(96)*3,
+    DESCRIBED + '\n› Draft',
+])
+def test_malformed_fixed_description_does_not_alert(text):
+    assert terminal_state.approval_menu(text.splitlines()) is None
+    state = server._runtime_activity(text)[0]
+    evidence = human_wait.observe(text, "codex", state)
+    assert getattr(evidence, "kind", None) != 'approval'
