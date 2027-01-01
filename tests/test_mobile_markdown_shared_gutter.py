@@ -44,7 +44,10 @@ def test_markdown_gutter_is_not_added_twice_and_selection_keeps_layout(phone):
     _, js, wait, state = phone
     document_fixture(phone,text=BODY)
     open_document(js,wait)
-    wait("!!document.querySelector('.conversation-preview-markdown > .doc-comment-marks')")
+    wait("!!document.querySelector('.conversation-preview-markdown > .doc-comment-marks')"
+         " && getComputedStyle(document.querySelector('.conversation-preview-markdown > .doc-comment-marks')).position==='absolute'"
+         " && !!document.querySelector('link[data-doc-comments-css]')?.sheet")
+    assert js("CSS.supports('selector(:dir(ltr))') && document.querySelector('.conversation-preview-body.can-quote').matches(':dir(ltr)')") is True
     narrow=js("matchMedia('(max-width:600px)').matches")
     before=layout(js)
     assert before['bodyPadding'] == 52
@@ -85,6 +88,10 @@ def test_stale_markdown_pin_is_retained_in_notes_without_readding_the_gutter(pho
     _, js, wait, state = phone
     document_fixture(phone,text=BODY)
     open_document(js,wait)
+    wait("!!document.querySelector('.conversation-preview-markdown > .doc-comment-marks')"
+         " && getComputedStyle(document.querySelector('.conversation-preview-markdown > .doc-comment-marks')).position==='absolute'"
+         " && !!document.querySelector('link[data-doc-comments-css]')?.sheet")
+    assert js("CSS.supports('selector(:dir(ltr))') && document.querySelector('.conversation-preview-body.can-quote').matches(':dir(ltr)')") is True
     select_first(js,wait)
     save_pin(js,wait)
     before=layout(js)
