@@ -97,3 +97,21 @@ console.log(JSON.stringify({valid:good.length,rejected:invalid.length,widgets:3}
         capture_output=True, text=True, check=True, timeout=10,
     )
     assert json.loads(result.stdout) == {'valid': 3, 'rejected': 23, 'widgets': 3}
+
+
+def test_slider_integer_and_exact_key_boundaries():
+    cases = json.loads("[{\"name\":\"step_zero_invalid\",\"source\":\"{\\\"version\\\":1,\\\"type\\\":\\\"slider\\\",\\\"title\\\":\\\"Brightness\\\",\\\"label\\\":\\\"Brightness\\\",\\\"unit\\\":\\\"%\\\",\\\"min\\\":0,\\\"max\\\":10,\\\"step\\\":0,\\\"value\\\":0}\",\"expected\":false},{\"name\":\"value_above_max_invalid\",\"source\":\"{\\\"version\\\":1,\\\"type\\\":\\\"slider\\\",\\\"title\\\":\\\"Volume\\\",\\\"label\\\":\\\"Volume\\\",\\\"unit\\\":\\\"\\\",\\\"min\\\":10,\\\"max\\\":20,\\\"step\\\":2,\\\"value\\\":22}\",\"expected\":false},{\"name\":\"unknown_extra_key_invalid\",\"source\":\"{\\\"version\\\":1,\\\"type\\\":\\\"slider\\\",\\\"title\\\":\\\"Speed\\\",\\\"label\\\":\\\"Speed\\\",\\\"unit\\\":\\\"km/h\\\",\\\"min\\\":0,\\\"max\\\":100,\\\"step\\\":5,\\\"value\\\":50,\\\"id\\\":\\\"speed-1\\\"}\",\"expected\":false},{\"name\":\"valid_minimum_range\",\"source\":\"{\\\"version\\\":1,\\\"type\\\":\\\"slider\\\",\\\"title\\\":\\\"A\\\",\\\"label\\\":\\\"B\\\",\\\"unit\\\":\\\"\\\",\\\"min\\\":0,\\\"max\\\":1,\\\"step\\\":1,\\\"value\\\":0}\",\"expected\":true},{\"name\":\"valid_max_1000_steps\",\"source\":\"{\\\"version\\\":1,\\\"type\\\":\\\"slider\\\",\\\"title\\\":\\\"Range\\\",\\\"label\\\":\\\"Range\\\",\\\"unit\\\":\\\"\\\",\\\"min\\\":-500,\\\"max\\\":500,\\\"step\\\":1,\\\"value\\\":500}\",\"expected\":true}]")
+    script = r"""
+const assert=require('node:assert/strict');
+require(process.argv[1]);
+const api=globalThis.OrreryConversationIntelligentUI;
+for(const c of JSON.parse(process.argv[2])){
+    assert.equal(api.parse(c.source)!==null,c.expected,c.name);
+}
+console.log(JSON.stringify({checked:JSON.parse(process.argv[2]).length}));
+"""
+    result = subprocess.run(
+        ['node', '-e', script, str(MODULE), json.dumps(cases)],
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    assert json.loads(result.stdout) == {'checked': 5}
