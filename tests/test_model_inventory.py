@@ -954,3 +954,16 @@ def test_command_two_servers_and_empty_drops_load_stay_enabled(monkeypatch):
     users2 = {(KEY, 'iris'): [dict(name='Nova', state='working')]}
     inv2 = c.inventory(servers, native, users2)
     assert not inv2[0]['models'][1]['review']['blocked']
+
+
+def test_gpu_util_validation_additional_boundaries(monkeypatch):
+    values = [True, -1, float('inf'), float('-inf'), 100.0001, 99.999]
+    gpus = [dict(label=f'GPU{i}', used=123, total=456, util=value) for i, value in enumerate(values)]
+    original = [dict(gpu) for gpu in gpus]
+    raw = [dict(provider='shop', url_index=0, models=[], gpus=gpus)]
+    monkeypatch.setattr(server.model_controller, 'read', lambda *args, **kwargs: raw, raising=False)
+    monkeypatch.setattr(server.model_controller, 'writable', lambda: False, raising=False)
+    projected = server.model_controller.inventory({}, native, {})[0]['gpus']
+    assert [gpu['util'] for gpu in projected] == [None, None, None, None, None, 99.999]
+    assert all(gpu['used'] == 123 and gpu['total'] == 456 for gpu in projected)
+    assert raw[0]['gpus'] == original
