@@ -1,6 +1,18 @@
 /* Phone dashboard, with page-local history for authenticated Mail Readers. */
 (function(){
 'use strict';
+const readerIntelligentUIPreferenceKey='orrery.reader-intelligent-ui.v1';
+// Store only the local user's explicit boolean setting, never Reader content.
+window.OrreryMobileReaderIntelligentUIPreference=Object.freeze({
+ read:()=>window.localStorage.getItem(readerIntelligentUIPreferenceKey)==='1',
+ write(enabled){
+  if(typeof enabled!=='boolean')throw Error('invalid_preference');
+  const value=enabled?'1':'0';
+  window.localStorage.setItem(readerIntelligentUIPreferenceKey,value);
+  if(window.localStorage.getItem(readerIntelligentUIPreferenceKey)!==value)throw Error('preference_not_saved');
+ }
+});
+if(typeof window.dispatchEvent==='function'&&typeof Event==='function')window.dispatchEvent(new Event('orrery-reader-intelligent-ui-preference-ready'));
 // Keep IME candidate keys out of shortcuts in both the shell and Reader panes.
 window.addEventListener('keydown',event=>{
  if(!event.isComposing||!['Escape','Enter','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(event.key))return;

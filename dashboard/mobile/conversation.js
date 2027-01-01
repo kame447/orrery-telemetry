@@ -665,12 +665,18 @@ const intelligentUIUpgradeDeferred=new Set();
 let findScope=null,findSuspended=false,findResetting=false;
 function intelligentUIPreference(){
  if(intelligentUIStorageFailed)return false;
- try{return window.localStorage.getItem(intelligentUIKey)==='1';}
- catch(_){intelligentUIStorageFailed=true;queueMicrotask(refreshIntelligentUI);return false;}
+ const prefs=window.OrreryMobileReaderIntelligentUIPreference;
+ if(typeof prefs?.read!=='function')return false;
+ try{return prefs.read()===true;}
+ catch(_){
+  intelligentUIStorageFailed=true;
+  if(intelligentUILastActive===true||intelligentUIWidgetCount>0)Promise.resolve().then(()=>refreshIntelligentUI());
+  return false;
+ }
 }
 function intelligentUIState(){
- const enabled=intelligentUIPreference(),flags=document.documentElement.dataset;
- const available=!!window.OrreryConversationIntelligentUI&&typeof MutationObserver==='function'&&(!finder||typeof finder.searching==='boolean');
+ const enabled=intelligentUIPreference(),flags=document.documentElement?.dataset||{},prefs=window.OrreryMobileReaderIntelligentUIPreference;
+ const available=typeof prefs?.read==='function'&&typeof prefs?.write==='function'&&!!window.OrreryConversationIntelligentUI&&typeof MutationObserver==='function'&&(!finder||typeof finder.searching==='boolean');
  const demoSafe=flags.demoSync==='ready'&&!['on','pending','failed'].includes(flags.demo)&&window.OrreryDemo?.on!==true;
  return {enabled,active:enabled&&available&&demoSafe&&!findSuspended&&finder?.searching!==true,available,storageFailed:intelligentUIStorageFailed,paused:enabled&&!demoSafe};
 }
@@ -740,6 +746,7 @@ function refreshIntelligentUI(preserve=true,fresh=null,retrying=false){
  if(findResetting)return;
  const enabled=intelligentUIState().active,room=intelligentUIWidgetCount<INTELLIGENT_UI_WIDGET_LIMIT;
  intelligentUILastActive=enabled;
+ if(!enabled&&!preserve&&!intelligentUIWidgetCount){intelligentUIUpgradeDeferred.clear();return;}
  // Ordinary batches consider only fresh retained rows. Releasing capacity
  // must not promote old overflow above a reader's place.
  if(!enabled||!room||preserve&&!retrying)intelligentUIUpgradeDeferred.clear();
@@ -769,16 +776,16 @@ function refreshIntelligentUI(preserve=true,fresh=null,retrying=false){
  if(preserve||!enabled&&entries.length)window.dispatchEvent(new Event('orrery-intelligent-ui-change'));
 }
 function setIntelligentUIPreference(enabled){
+ const prefs=window.OrreryMobileReaderIntelligentUIPreference;
+ if(typeof prefs?.write!=='function')return intelligentUIState();
  try{
-  const value=enabled===true?'1':'0';
-  window.localStorage.setItem(intelligentUIKey,value);
-  if(window.localStorage.getItem(intelligentUIKey)!==value)throw Error('preference_not_saved');
-  intelligentUIStorageFailed=false;
+  prefs.write(enabled===true);intelligentUIStorageFailed=false;
  }catch(_){intelligentUIStorageFailed=true;}
  refreshIntelligentUI();return intelligentUIState();
 }
 window.addEventListener('storage',event=>{if(event.key===intelligentUIKey||event.key===null)refreshIntelligentUI();});
-if(typeof MutationObserver==='function')new MutationObserver(()=>{
+window.addEventListener('orrery-reader-intelligent-ui-preference-ready',()=>refreshIntelligentUI());
+if(typeof MutationObserver==='function'&&document.documentElement)new MutationObserver(()=>{
  const active=intelligentUIState().active;
  if(active!==intelligentUILastActive||!active&&intelligentUIWidgetCount>0)refreshIntelligentUI();
 }).observe(document.documentElement,{attributes:true,attributeFilter:['data-demo','data-demo-sync']});
