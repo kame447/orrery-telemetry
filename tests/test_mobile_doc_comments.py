@@ -705,8 +705,12 @@ def test_pin_wire_and_expired_uploads():
 
 
 
-@pytest.mark.parametrize('replacement', ['different paragraph', 'original quote'])
-@pytest.mark.parametrize('phone', [(390, 844)], indirect=True)
+@pytest.mark.parametrize(
+    ('phone', 'replacement'),
+    [((390, 844), 'different paragraph'), ((390, 844), 'original quote')],
+    indirect=['phone'],
+    ids=['different-paragraph', 'same-quote'],
+)
 def test_markdown_redraw_without_changes_never_reuses_old_pin_offset(phone, replacement):
     _, js, _, _ = phone
     js((MOBILE / 'conversation_doc_comments.js').read_text())
