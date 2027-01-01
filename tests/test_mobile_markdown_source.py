@@ -10,19 +10,53 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def bundled():
     header, source = (ROOT / 'dashboard/mobile/conversation_markdown.js').read_bytes().split(b'\n', 1)
-    assert header.startswith(b'// Source: gyroid-eth/orrery bridge/conversation_markdown.js @ 5dd166ab ')
+    assert header == (b'// Source: gyroid-eth/orrery bridge/conversation_markdown.js @ 5dd166ab '
+                      b'(Apache License 2.0 with the Commons Clause License Condition v1.0). '
+                      b'Reviewed Orrery #442 Intelligent UI fence-hook overlay.')
     return source
 
 
+def reverse_intelligent_ui_overlay(source):
+    def once(data, new, old):
+        assert data.count(new) == 1
+        return data.replace(new, old, 1)
+
+    start = b'  // Reader-only Intelligent UI projection. Every attempt shares one budget\n'
+    end = b'  // `tight`: a list item without blank lines; its text needs no paragraph.\n'
+    assert source.count(start) == source.count(end) == 1
+    a, b = source.index(start), source.index(end)
+    assert a < b
+    assert hashlib.sha256(source[a:b]).hexdigest() == '2e88195cc87c091d6811f9e438723f0ff3f5c9c3a7cb2ba5079e471c0c2c3659'
+    source = source[:a] + source[b:]
+    source = once(source, b'copyText=text,literal=false){\n', b'copyText=text){\n')
+    source = once(source, b'if(literal)code.textContent=text;else renderText(text,code);',
+                  b'renderText(text,code);')
+    source = once(source, b"m.language.slice(0,40),copyValue,m.info==='orrery-ui');",
+                  b"m.language.slice(0,40),copyValue);")
+    source = once(source,
+                  b'  function blocks(lines,host,depth,tight=false,options={},uiBudget=null){\n',
+                  b'  function blocks(lines,host,depth,tight=false,options={}){\n')
+    source = once(source,
+                  b'        const widget=depth===0?intelligentFence(m.info,value,closed,host,uiBudget):null;\n'
+                  b'        if(widget){host.appendChild(widget);continue;}\n',
+                  b'')
+    return once(source,
+                b'    const uiBudget=options.intelligentUI===true&&!options.obsidian?{blocks:0,bytes:0}:null;\n'
+                b'    blocks(options.obsidian?stripObsidianComments(body):body,host,0,false,options,uiBudget);\n',
+                b'    blocks(options.obsidian?stripObsidianComments(body):body,host,0,false,options);\n')
+
+
 def test_bundled_parser_has_the_reviewed_upstream_digest():
-    assert hashlib.sha256(bundled()).hexdigest() == 'acacd8c2449fe03063961cb70704ae0aa1dea1b1d0a4e7622c97412eef971dfe'
+    source = bundled()
+    assert hashlib.sha256(source).hexdigest() == '60ac2d7ff7cb125266989a7bd00a815c2d9f3e7b16d958f5dcb5a7c276b405df'
+    assert hashlib.sha256(reverse_intelligent_ui_overlay(source)).hexdigest() == 'acacd8c2449fe03063961cb70704ae0aa1dea1b1d0a4e7622c97412eef971dfe'
 
 
 def test_bundled_parser_matches_upstream_byte_for_byte():
     source = os.environ.get('ORRERY_MARKDOWN_SOURCE')
     if not source or not Path(source).is_file():
         pytest.skip('ORRERY_MARKDOWN_SOURCE is not available')
-    assert bundled() == Path(source).read_bytes()
+    assert reverse_intelligent_ui_overlay(bundled()) == Path(source).read_bytes()
 
 
 @pytest.mark.parametrize('name,blob,digest',[
