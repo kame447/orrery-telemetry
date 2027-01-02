@@ -292,7 +292,7 @@ function replyMic(input){
  return mic;
 }
 function refreshDeck(){
- const r=rows().find(item=>item.uid===selected);
+ let r; for (const s of sources.values()) for (const item of s.rows) if (item.uid === selected) r = item;
  if(!r||r.closed||face?.row?.uid!==r.uid||face.row.revision!==r.revision||
     !recording&&face.querySelector('.sticker-field input:focus:enabled')===null)return render();
  // Keep the keyboard, caret and composition on an unchanged question.

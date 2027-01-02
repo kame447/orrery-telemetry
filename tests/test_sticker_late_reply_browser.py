@@ -87,6 +87,25 @@ def test_stale_recovers_without_roster(phone, event):  # noqa: F811
     assert js('reads===2&&sent.length===0')
 
 
+def test_stale_recovery_keeps_last_duplicate_selected_row(phone):  # noqa: F811
+    _, js, wait, _ = phone
+    open_deck(js, wait, 200)
+    js("window.field=document.activeElement;field.setSelectionRange(3,3)")
+    fail_list_once(js, wait)
+    assert js("revision===3&&rows.length===1&&rows[0].revision===2")
+    # Characterize a synthetic duplicate at the accepted listing boundary,
+    # not a claim that the real server sends duplicate rows. The last copy
+    # wins, not the one with the newer timestamp or greater revision.
+    js("""window.rows=[{...rows[0],revision:3,created:1797999999},rows[0]];
+      window.dispatchEvent(new Event('online'))""")
+    wait("reads===2&&!document.querySelector('.sticker-deck').textContent.includes('Stale')", timeout=1)
+    assert js("document.querySelector('.sticker-field input')===field&&document.activeElement===field")
+    assert js("field.value") == TEXT
+    assert js("field.selectionStart===3&&field.selectionEnd===3&&!field.disabled")
+    assert js("rows.length===2&&rows[0].revision===revision&&rows[1].revision===2")
+    assert js('sent.length===0')
+
+
 def test_late_list_cannot_reopen_a_sent_sticker(phone):  # noqa: F811
     _, js, wait, _ = phone
     open_deck(js, wait, 200)
