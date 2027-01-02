@@ -479,6 +479,106 @@ def test_lab_quota_remains_separate_when_accounts_change() -> None:
         """) is True
 
 
+def test_usage_cards_share_one_index_per_render_and_refresh_accounts() -> None:
+    now = 1_767_225_570
+    payload = {"server_time": now, "fresh_seconds": 45, "providers": [
+        {"provider": p, "status": "available", "windows": [
+            {"window_seconds": 18000, "remaining_percent": v, "status": "available",
+             "observed_at": now - 5, "resets_at": now + 9000}]}
+        for p, v in (("claude", 64), ("codex", 80), ("codex:lab", 40), ("antigravity", 55))
+    ] + [{"provider": "dsh", "status": "available", "windows": [], "balance_usd": "8.40",
+          "balance_available": True, "observed_at": now - 5}]}
+    assert _run_usage_node(json.dumps(payload), """
+        ClassList.prototype.remove = function(...xs) {
+          this.el.className = this.el.className.split(/\\s+/).filter(x => x && !xs.includes(x)).join(' ');
+        };
+        ClassList.prototype.replace = function(from, to) {
+          if (!this.contains(from)) return false;
+          this.remove(from); this.add(to); return true;
+        };
+        StyleMap.prototype.removeProperty = function(k) { delete this.map[k]; };
+        El.prototype.cloneNode = function(deep) {
+          const clone = new El(this.tagName, this.ns);
+          clone.attrs = {...this.attrs}; clone.dataset = {...this.dataset};
+          clone.style.map = {...this.style.map}; clone._text = this._text;
+          if (deep) clone.children = this.children.map(child =>
+            child instanceof TextNode ? new TextNode(child.textContent) : child.cloneNode(true));
+          return clone;
+        };
+        const readings = byId.get('usage-readings'), original = [...readings.children];
+        let grids = [], frames = [], indexes = 0, mapped = 0;
+        const counts = [];
+        const grid = () => new El('span');
+        const iframe = g => ({contentDocument:{querySelector: () => g}});
+        const priorQuery = sandbox.document.querySelectorAll, priorArray = sandbox.Array;
+        sandbox.document.querySelectorAll = sel => sel === '.provider-grid' ? grids :
+          sel === '.workspace-reader-frame' ? frames : [];
+        sandbox.Array = {
+          isArray: Array.isArray,
+          from(value, map, thisArg) {
+            if (value !== readings.children) return Array.from(value, map, thisArg);
+            indexes++;
+            return Array.from(value, (item, i) => { mapped++; return map.call(thisArg, item, i); });
+          }
+        };
+        const capture = fn => {
+          indexes = mapped = 0; fn(); counts.push([indexes,mapped]);
+        };
+        const check = targets => {
+          const keys = ['claude','codex','codex:lab','antigravity','dsh'];
+          for (const g of targets) {
+            assert.deepEqual(g.children.map(c => c.dataset.provider), keys);
+            assert.deepEqual(g.children.map(c => c.querySelector('b').textContent),
+              ['64%','80%','40%','55%','$8.40']);
+            assert.ok(g.children.every(c => !readings.children.includes(c)));
+          }
+          assert.equal(new Set(targets.flatMap(g => g.children)).size, targets.length * keys.length);
+          assert.ok(original.every((row,i) => readings.children[i] === row));
+        };
+        try {
+          capture(tick);
+          grids = [grid(), grid()];
+          capture(tick); check(grids);
+          grids.push(grid(), grid());
+          const visible = grid(), hidden = grid();
+          visible.offsetWidth = 100; hidden.offsetWidth = 0;
+          frames = [iframe(visible), iframe(hidden)];
+          capture(tick); check([...grids, visible]);
+          assert.equal(hidden.children.length, 0);
+          const direct = grid();
+          capture(() => sandbox.OrreryUsage.summary(direct)); check([direct]);
+
+          frames = [];
+          advance(60000);
+          const nextTime = payload.server_time + 60;
+          const nextWindow = (provider, remaining) => ({provider,status:'available',windows:[
+            {window_seconds:18000,remaining_percent:remaining,status:'available',
+             observed_at:nextTime-5,resets_at:nextTime+9000}]});
+          payload = {server_time:nextTime,fresh_seconds:45,providers:[
+            nextWindow('claude',10),nextWindow('codex',70),nextWindow('codex',20),
+            nextWindow('opencode-go',55),payload.providers.at(-1)]};
+          indexes = mapped = 0; tick(); await settled(); counts.push([indexes,mapped]);
+          for (const g of grids) {
+            assert.deepEqual(g.children.map(c => c.dataset.provider),['claude','codex','opencode-go','dsh']);
+            assert.equal(g.children[1].querySelector('b').textContent,'20%');
+            assert.equal(g.children[0].dataset.usageTier,'low');
+          }
+          assert.equal(api.remaining('codex:lab'),null);
+          assert.equal(api.remaining('codex'),20);
+          advance(15000);
+          capture(tick);
+          payload = null;
+          indexes = mapped = 0; documentListeners.visibilitychange(); await settled();
+          counts.push([indexes,mapped]);
+          assert.ok(grids.every(g => g.children.length === 0 && g.textContent === 'Usage unavailable'));
+          assert.deepEqual(counts,[[0,0],[1,5],[1,5],[1,5],[2,10],[1,5],[1,5]]);
+          return true;
+        } finally {
+          sandbox.Array = priorArray; sandbox.document.querySelectorAll = priorQuery;
+        }
+        """) is True
+
+
 def test_mobile_css_shared_usage_palette() -> None:
     css = MOBILE_CSS.read_text(encoding="utf-8")
     assert ".usage-bar-meter" in css

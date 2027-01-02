@@ -190,7 +190,10 @@
   let origin = strip;
   const info = document.querySelector('[data-home=info]');
   function acknowledge() { info?.removeAttribute('data-low'); }
-  function summary(grid) {
+  function indexedReadings() {
+    return new Map(Array.from(readings.children, item => [item.dataset.provider, item]));
+  }
+  function summary(grid, index = indexedReadings) {
     if (!grid) return;
     if (!readings.children.length) {
       grid.classList.remove('two-rows');
@@ -198,7 +201,7 @@
       grid.textContent = readings.textContent;
       return;
     }
-    const available = new Map(Array.from(readings.children, item => [item.dataset.provider, item]));
+    const available = index();
     const order = ['claude','codex','codex:lab','antigravity','opencode-go','dsh'];
     grid.replaceChildren(...order.filter(key => available.has(key)).map(key => {
       const item = available.get(key);
@@ -236,13 +239,16 @@
     for (const {target} of entries) fitSummary(target);
   });
   function cards() {
+    // Every grid in this synchronous render reads the same header rows.
+    let indexed;
+    const index = () => indexed ??= indexedReadings();
     for (const grid of document.querySelectorAll('.provider-grid')) {
-      summary(grid);
+      summary(grid, index);
       if (grid.offsetWidth) acknowledge();
     }
     for(const frame of document.querySelectorAll('.workspace-reader-frame')){
       const grid = frame.contentDocument?.querySelector('.reader-tools .provider-grid');
-      if (grid?.offsetWidth) { summary(grid); acknowledge(); }
+      if (grid?.offsetWidth) { summary(grid, index); acknowledge(); }
     }
     const time = document.querySelector('#orbit-usage small');
     if (time) time.textContent = snapshot?.providers.some(entry=>entry.updating) ? 'Updating' : readTime.hidden ? '' : readTime.textContent;
