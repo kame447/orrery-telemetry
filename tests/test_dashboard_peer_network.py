@@ -49,6 +49,83 @@ console.log(JSON.stringify({active: m.active, offActive: off.active, keys: m.nod
     assert got["edges"] == [{"source": "CobaltNoether@node-b", "target": "LocalA", "count": 3}, {"source": "LocalA", "target": "SwiftBoltzmann@node-b", "count": 1}] and got["spawn"] == [{"source": "CobaltNoether@node-b", "target": "SwiftBoltzmann@node-b", "count": 1}]
 
 
+def test_merge_peer_snapshot_resolves_machine_style_once_per_record_and_call() -> None:
+    got = _node("""
+const c = require('./dashboard/network_core.js');
+const tracked = (raw, color) => {
+  const watch = {reads: 0, color, record: {...raw}};
+  // A stable getter counts style normalization without changing its value.
+  Object.defineProperty(watch.record, 'color', {enumerable: true, get() {
+    watch.reads++;
+    return watch.color;
+  }});
+  return watch;
+};
+const local = tracked({id:'local', name:'Local', slug:'local', isLocal:true, shareable:true, tone_token:'local'}, '#ABCDEF');
+const peerB = tracked({id:'p-b', name:'Peer B', slug:'b', isLocal:false, shareable:true, glyph_id:'emoji', emoji:'🍎', tone_token:'peer-b'}, '#112233');
+const peerC = tracked({id:'p-c', name:'Peer C', slug:'c', isLocal:false, shareable:true, glyph_id:'hexagon', tone_token:'peer-c'}, undefined);
+const denied = tracked({id:'p-d', name:'Denied', slug:'d', isLocal:false, shareable:false}, '#222222');
+const nodes = [
+  ...Array.from({length:6}, (_,i)=>({name:'Local'+i, state:'run', running:true})),
+  {name:'Remote1@b', state:'gone', running:false},
+  {name:'Remote2@b', state:'gone', running:false},
+];
+const remote = (name, machine) => ({name, qualified_name:name+'@'+machine.slug,
+  machine_id:machine.id, machine_slug:machine.slug, isLocal:false, shareable:true, running:true});
+const snap = {configured:true, machines:[local.record,peerB.record,peerC.record,denied.record],
+  agents:[...['Remote1','Remote2','Remote3','Remote4'].map(n=>remote(n,peerB.record)),
+    remote('Other',peerC.record), remote('Excluded',denied.record)], messages:[]};
+const reads = () => [local.reads,peerB.reads,peerC.reads,denied.reads];
+const styles = result => Object.fromEntries(result.nodes.map(n=>[n.name,
+  [n.machineId,n.machineGlyphId,n.machineEmoji,n.machineColor,n.machineTone,n.isRemote]]));
+const edges = [], spawn = [];
+const first = c.mergePeerSnapshot(nodes,edges,spawn,snap), firstReads = reads();
+const firstStyles = styles(first);
+// Reusing the record object on a later poll must not reuse its old style.
+peerB.color = '#334455';
+peerB.record.emoji = '🧪';
+const next = c.mergePeerSnapshot(nodes,edges,spawn,snap), nextReads = reads();
+const off = c.mergePeerSnapshot(nodes,edges,spawn,{configured:false});
+const offIdentity = !off.active && off.nodes===nodes && off.edges===edges && off.spawn===spawn;
+const offReads = reads();
+// A legacy record can be considered local by fallback and remote by slug,
+// so the local and remote normalization must stay distinct.
+const legacy = tracked({id:'legacy',name:'Legacy',slug:'legacy',tone:'local',shareable:true}, undefined);
+const fallback = c.mergePeerSnapshot([{name:'LocalA'},{name:'RemoteA@legacy'}],[],[],
+  {configured:true,machines:[legacy.record],agents:[]});
+// Distinct records can share an ID. Never cache presentation by ID alone.
+const one = tracked({id:'same',name:'One',slug:'one',isLocal:false,shareable:true,glyph_id:'square'}, '#112233');
+const two = tracked({id:'same',name:'Two',slug:'two',isLocal:false,shareable:true,glyph_id:'circle'}, '#445566');
+const alias = c.mergePeerSnapshot([{name:'A@one'},{name:'B@one'},{name:'C@two'}],[],[],
+  {configured:true,machines:[one.record,two.record],agents:[]});
+console.log(JSON.stringify({firstReads,nextReads,offReads,offIdentity,firstStyles,nextStyles:styles(next),
+  oldStylesKept:JSON.stringify(styles(first))===JSON.stringify(firstStyles),
+  fallbackReads:legacy.reads,fallbackStyles:styles(fallback),aliasReads:[one.reads,two.reads],aliasStyles:styles(alias)}));""")
+    # Old normalization read the local style six times, peer B six times and
+    # peer C once. The share-disabled record must not be read.
+    assert got["firstReads"] == [1, 1, 1, 0], got
+    assert got["nextReads"] == got["offReads"] == [2, 2, 2, 0], got
+    assert got["offIdentity"] and got["oldStylesKept"], got
+    first = {f"Local{i}": ["local", "diamond", None, "#abcdef", "local", False] for i in range(6)}
+    first.update({f"Remote{i}@b": ["p-b", "emoji", "🍎", "#112233", "peer-b", True] for i in range(1, 5)})
+    first["Other@c"] = ["p-c", "hexagon", None, "#63c98a", "peer-c", True]
+    assert got["firstStyles"] == first, got
+    updated = dict(first)
+    updated.update({f"Remote{i}@b": ["p-b", "emoji", "🧪", "#334455", "peer-b", True] for i in range(1, 5)})
+    assert got["nextStyles"] == updated, got
+    assert got["fallbackReads"] == 2
+    assert got["fallbackStyles"] == {
+        "LocalA": ["legacy", "diamond", None, "#f2b65a", "local", False],
+        "RemoteA@legacy": ["legacy", "triangle", None, "#f2b65a", "local", True],
+    }
+    assert got["aliasReads"] == [1, 1]
+    assert got["aliasStyles"] == {
+        "A@one": ["same", "square", None, "#112233", "peer-a", True],
+        "B@one": ["same", "square", None, "#112233", "peer-a", True],
+        "C@two": ["same", "circle", None, "#445566", "peer-a", True],
+    }
+
+
 def test_build_elements_and_paint_clouds_only_when_machine_tagged() -> None:
     got = _node("""
 const c = require('./dashboard/network_core.js');
