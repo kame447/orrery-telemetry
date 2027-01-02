@@ -334,19 +334,22 @@ class NetworkView{
   const measured=g.actState==='work'&&Number.isFinite(g.decodeTps)&&g.decodeTps>0;
   const u=measured?Math.min(1,Math.max(0,Math.log2(g.decodeTps/4)/6)):0;
   const spin=measured?(4.60-4.10*u).toFixed(2)+'s':'';
-  const ring=spin!==node.style.getPropertyValue('--decode-spin')?node.querySelector('.motion-ring'):null;
+  const glow=measured?(0.04+0.30*u).toFixed(3):'';
+  const spinChanged=spin!==node.style.getPropertyValue('--decode-spin');
+  const glowChanged=glow!==node.style.getPropertyValue('--decode-ring-glow');
+  const ring=spinChanged?node.querySelector('.motion-ring'):null;
   const animation=ring?.getAnimations?.().find(animation=>animation.animationName==='motion-spin');
   const oldDuration=animation?.effect?.getTiming().duration;
   const time=animation?.currentTime;
 
   if(measured){
-   node.dataset.decodeActive='1';
-   node.style.setProperty('--decode-spin',spin);
-   node.style.setProperty('--decode-ring-glow',(0.04+0.30*u).toFixed(3));
+   if(node.dataset.decodeActive!=='1')node.dataset.decodeActive='1';
+   if(spinChanged)node.style.setProperty('--decode-spin',spin);
+   if(glowChanged)node.style.setProperty('--decode-ring-glow',glow);
   }else{
-   delete node.dataset.decodeActive;
-   node.style.removeProperty('--decode-spin');
-   node.style.removeProperty('--decode-ring-glow');
+   if(node.dataset.decodeActive!==undefined)delete node.dataset.decodeActive;
+   if(spinChanged)node.style.removeProperty('--decode-spin');
+   if(glowChanged)node.style.removeProperty('--decode-ring-glow');
   }
 
   if(!Number.isFinite(time)||!Number.isFinite(oldDuration)||oldDuration<=0)return;
@@ -921,7 +924,7 @@ class NetworkView{
      delete g._roleShift;
     }
    }
-   core.paint(this.map,this.elements,this.params.NSIZE);
+   core.paint(this.map,this.elements,this.params.NSIZE,false,true);
   }
   // Labels have a width only while shown. Zoom scales text and pill together,
   // so measuring again for each zoom would force layout throughout a pinch.
