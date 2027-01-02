@@ -420,6 +420,9 @@ def collect_claude(reader, session_id, path, sub=False, cutoff=None, until=None)
         out["usage"] = [_usage_row(r.get("input"), r.get("cache_read"), r.get("cache_write"), r.get("output"),
                                    r.get("reasoning"))
                         for r in requests.values()]
+    else:
+        out["reasons"].update(model_requests="missing", tokens="missing")
+        out["warnings"].append("claude_request_observation_missing")
     return out
 
 
