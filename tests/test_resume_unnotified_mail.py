@@ -89,3 +89,14 @@ def test_resume_does_not_claim_none_when_it_cannot_tell(resume, mail, tmp_path, 
         state.write_text("{broken", encoding="utf-8")
     out = _start(resume, tmp_path, db)
     assert UNKNOWN in out and UNREAD not in out
+
+
+def test_resume_keeps_the_known_count_when_a_notice_id_exceeds_sqlite_range(resume, mail, tmp_path):
+    db = _mail_db(tmp_path / "mail.sqlite3", {9001: (None, None)})
+    state = _notify_state(resume[0], [
+        (NAME, str(1 << 63), ABSENT), (NAME, 9001, ABSENT)])
+    before = (state.read_bytes(), db.read_bytes())
+    out = _start(resume, tmp_path, db)
+    assert f"{UNREAD}が、少なくとも 1 件あります" in out
+    assert UNKNOWN not in out
+    assert (state.read_bytes(), db.read_bytes()) == before

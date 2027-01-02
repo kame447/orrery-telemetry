@@ -30,7 +30,7 @@ def read_state(agent, message_id, *, database=None):
         number = int(message_id)
     except (TypeError, ValueError):
         return None
-    if number <= 0:
+    if not 1 <= number <= (1 << 63) - 1:
         return None
     path = Path(database).expanduser() if database is not None else database_path()
     try:

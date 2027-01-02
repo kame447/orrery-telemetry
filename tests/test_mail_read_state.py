@@ -62,3 +62,29 @@ def test_duplicate_names_across_projects_are_unknown(tmp_path, both_recipients, 
             connection.execute('INSERT INTO message_recipients VALUES (7, 2, ?, NULL)',
                                (None if first_read else stamp,))
     assert read_state('Reader', 7, database=path) is None
+
+
+@pytest.mark.parametrize("agent,message_id,expected", [
+    ("Reader", 0, None),
+    ("Reader", -1, None),
+    ("Reader", (1 << 63) - 2, "unread"),
+    ("Reader", (1 << 63) - 1, "read"),
+    ("Reader", 1 << 63, None),
+    ("Other", 8, "unread"),
+    ("Reader", 8, None),
+    ("Twin", 9, None),
+], ids=["zero", "negative", "max-minus-one", "max", "max-plus-one",
+        "other-owner-valid", "other-owner-not-reader", "duplicate-name"])
+def test_signed_sqlite_receipt_ids_keep_owner_isolation(tmp_path, agent, message_id, expected):
+    path = _database(tmp_path / "mail.sqlite3")
+    maximum = (1 << 63) - 1
+    with sqlite3.connect(path) as connection:
+        connection.execute("ALTER TABLE agents ADD COLUMN project_id INTEGER NOT NULL DEFAULT 1")
+        connection.executemany("INSERT INTO agents VALUES (?, ?, ?)", [
+            (2, "Other", 1), (3, "Twin", 1), (4, "Twin", 2)])
+        connection.executemany("INSERT INTO messages VALUES (?)", [
+            (maximum - 1,), (maximum,), (8,), (9,)])
+        connection.executemany("INSERT INTO message_recipients VALUES (?, ?, ?, ?)", [
+            (maximum - 1, 1, None, None), (maximum, 1, None, "fixture-ack"),
+            (8, 2, None, None), (9, 3, None, None)])
+    assert read_state(agent, str(message_id), database=path) == expected
