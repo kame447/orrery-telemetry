@@ -97,6 +97,87 @@ def reopen_immediately(js):
     })""")
 
 
+def test_unchanged_model_inventory_skips_detached_rows_only_with_initial_demo_off(phone):
+    client, js, wait, state = prepare(phone)
+    state['snapshot']['model_inventory'] = True
+    refresh(js)
+    wait("!document.querySelector('#model-open').hidden&&document.documentElement.dataset.demoSync==='ready'")
+    assert js("document.documentElement.dataset.demo===undefined&&window.OrreryDemo===undefined")
+    tap(client, js, '#model-open')
+    wait("document.querySelectorAll('#model-list .model-item').length===12")
+    js("""(()=>{
+      const descriptor=Object.getOwnPropertyDescriptor(Element.prototype,'className');
+      if(!descriptor?.set||!descriptor.configurable)throw Error('fixture needs className setter');
+      const probe=window.modelBuildProbe={created:0,started:0,finished:new Set(),offset:0,
+        descriptor,fetch:window.fetch,now:Date.now,
+        nodes:[...document.querySelectorAll('#model-list .model-item')],
+        summary:document.querySelector('#model-list summary')};
+      probe.summary.focus();
+      Object.defineProperty(Element.prototype,'className',{...descriptor,set(value){
+        if(value==='model-item')probe.created++;
+        return descriptor.set.call(this,value);
+      }});
+      window.fetch=async function(...args){
+        const serial=args[0]==='/view/model-inventory'?++probe.started:0;
+        const response=await probe.fetch.apply(this,args);
+        if(serial){
+          const decode=response.json.bind(response);
+          response.json=async(...rest)=>{
+            const body=await decode(...rest);
+            // Let the inventory await/render/finally microtasks finish before observing the count.
+            setTimeout(()=>probe.finished.add(serial),0);
+            return body;
+          };
+        }
+        return response;
+      };
+    })()""")
+    try:
+        assert js("document.activeElement===modelBuildProbe.summary")
+
+        def poll():
+            assert js("document.querySelector('#model-sheet').open&&!document.hidden&&!document.querySelector('.model-review')")
+            wait("modelBuildProbe.started===modelBuildProbe.finished.size")
+            started = js("modelBuildProbe.started")
+            before = state['get_calls'].count('/view/model-inventory')
+            js("""(async()=>{
+              const p=modelBuildProbe;p.created=0;p.offset+=6000;
+              Date.now=()=>p.now()+p.offset;
+              (await import('/machine-resources.js')).observe([{key:''}],new Set());
+              return true;
+            })()""")
+            wait(f"modelBuildProbe.finished.has({started + 1})")
+            assert js("modelBuildProbe.started") == started + 1
+            assert js("document.querySelector('#model-sheet').open&&!document.hidden&&!document.querySelector('.model-review')")
+            assert state['get_calls'].count('/view/model-inventory') == before + 1
+            return js("modelBuildProbe.created")
+
+        assert js("document.documentElement.dataset.demoSync==='ready'&&document.documentElement.dataset.demo===undefined&&window.OrreryDemo===undefined")
+        assert poll() == 0
+        assert js("document.documentElement.dataset.demoSync==='ready'&&document.documentElement.dataset.demo===undefined&&window.OrreryDemo===undefined")
+        assert js("""(()=>{const nodes=[...document.querySelectorAll('#model-list .model-item')];
+          return nodes.length===modelBuildProbe.nodes.length&&nodes.every((node,i)=>node===modelBuildProbe.nodes[i])
+            &&document.activeElement===modelBuildProbe.summary;})()""")
+        # A late, inert Demo API must keep the existing build path even for equal data.
+        js("modelBuildProbe.lateApi={on:false,mask:value=>String(value)};window.OrreryDemo=modelBuildProbe.lateApi;void 0")
+        assert poll() == 12
+        assert js("document.querySelector('#model-list .model-item')===modelBuildProbe.nodes[0]")
+        js("if(window.OrreryDemo===modelBuildProbe.lateApi)delete window.OrreryDemo;void 0")
+        assert js("window.OrreryDemo===undefined")
+        state['inventory']['inventory'][0]['models'][0]['users'][0]['state'] = 'waiting'
+        assert poll() == 12
+        wait("document.querySelector('#model-list').textContent.includes('Vega · waiting')")
+        assert js("document.querySelector('#model-list .model-item')!==modelBuildProbe.nodes[0]")
+        assert not state.get('controls')
+    finally:
+        js("""(()=>{const p=modelBuildProbe;
+          Object.defineProperty(Element.prototype,'className',p.descriptor);
+          window.fetch=p.fetch;Date.now=p.now;
+          if(p.lateApi&&window.OrreryDemo===p.lateApi)delete window.OrreryDemo;
+          delete window.modelBuildProbe;
+        })()""")
+
+
 def test_reopen_discards_unconfirmed_load(phone):
     client,js,wait,state=prepare(phone)
     state['snapshot']['model_inventory']=True

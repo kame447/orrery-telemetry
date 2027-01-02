@@ -135,6 +135,11 @@ function render(host){
  if(!viewing()||review?.host===host)return;
  const data=host.data;
  const job=data?.job;
+ let revision;
+ if(document.documentElement.dataset.demoSync==='ready'&&document.documentElement.dataset.demo===undefined&&window.OrreryDemo===undefined){
+  revision=JSON.stringify([data,host.receipt,host.pending,document.documentElement.dataset.demo]);
+  if(host.revision===revision)return;
+ }
  const running=job&&!['done','error'].includes(job.phase);
  const busy=running||host.pending;
  const content=document.createDocumentFragment();
@@ -222,7 +227,9 @@ function render(host){
   content.append(section);
  }
  // Keep keyboard focus and tap targets in place across unchanged reads.
- const revision=JSON.stringify([data,host.receipt,host.pending,document.documentElement.dataset.demo]);
+ if(revision===undefined){
+  revision=JSON.stringify([data,host.receipt,host.pending,document.documentElement.dataset.demo]);
+ }
  if(host.revision!==revision){
   host.node.replaceChildren(content);
   host.revision=revision;
