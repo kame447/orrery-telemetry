@@ -702,3 +702,64 @@ def test_pin_wire_and_expired_uploads():
     draft.attachments=[file];
     assert.match(expiredAttachment(draft),/^Overall:/);
     """)
+
+
+
+@pytest.mark.parametrize(
+    ('phone', 'replacement'),
+    [((390, 844), 'different paragraph'), ((390, 844), 'original quote')],
+    indirect=['phone'],
+    ids=['different-paragraph', 'same-quote'],
+)
+def test_markdown_redraw_without_changes_never_reuses_old_pin_offset(phone, replacement):
+    _, js, _, _ = phone
+    js((MOBILE / 'conversation_doc_comments.js').read_text())
+    js("""(()=>{
+      // Exercise the actual session using DOM paragraphs and stored fixture notes.
+      delete window.OrreryDocumentChanges;
+      const host=document.createElement('dialog'),head=document.createElement('header');
+      document.body.append(host);host.append(head);host.showModal();
+      const doc=document.createElement('div'),marks=document.createElement('div');
+      doc.style.width='240px';marks.style.position='relative';
+      const paragraph=document.createElement('p');paragraph.textContent='original quote';
+      const following=document.createElement('p');following.textContent='following text';
+      doc.append(paragraph,following);host.append(doc,marks);
+      const key='orrery.mobile.pins.v1:fixture-relocate',path='/fixture.md';
+      const note={id:'text',agent:'SampleAgent',path,storagePath:path,kind:'text',
+        heading:'Original section',text:'original quote',comment:'keep instruction',
+        offsets:{start:0,end:'original quote'.length},attachments:[]};
+      const area={id:'area',agent:'SampleAgent',path,storagePath:path,kind:'area',
+        heading:'Area control',text:'area',comment:'keep area',box:[0,0,2000,2000],attachments:[]};
+      localStorage.setItem(key,JSON.stringify({notes:[note,area]}));
+      const before=localStorage.getItem(key);
+      const session=OrreryMobileDocComments.createSession({agent:'SampleAgent',path,host,head,
+        getDocEl:()=>doc,getMarksHost:()=>marks,terminal:{pinKey:()=>key}});
+      window.fixturePins=()=>[...marks.querySelectorAll('[data-pin]')].map(n=>n.dataset.pin);
+      window.fixtureHighlights=()=>marks.querySelectorAll('.doc-comment-hl').length;
+      window.redrawFixture=value=>{
+        const fresh=document.createElement('div'),p=document.createElement('p');
+        p.textContent=value;fresh.append(p);
+        session.relocate(undefined,fresh);
+        doc.replaceChildren(...fresh.childNodes);
+        session.paintMarks();
+      };
+      window.fixtureUnchanged=()=>localStorage.getItem(key)===before;
+      window.showFixtureNotes=()=>head.querySelector('.doc-comment-badge').click();
+    })()""")
+    assert js("fixturePins()") == ['text', 'area']
+    assert js("fixtureHighlights()") > 0
+    # The former paragraph is deleted; optionally an identical quote occurs in
+    # an unrelated replacement paragraph. Neither justifies a stale pin.
+    js("redrawFixture(" + json.dumps(replacement) + ")")
+    assert js("fixturePins()") == ['area']
+    assert js("fixtureHighlights()") == 0
+    assert js("fixtureUnchanged()")
+    # A later update cannot resurrect an offset discarded during this session.
+    js("redrawFixture('original quote')")
+    assert js("fixturePins()") == ['area']
+    assert js("fixtureUnchanged()")
+    js("showFixtureNotes()")
+    assert js("[...document.querySelectorAll('.doc-comment-quote')].map(n=>n.textContent)") == [
+        'original quote', 'Selected area']
+    assert js("[...document.querySelectorAll('.doc-comment-edit')].map(n=>n.value)") == [
+        'keep instruction', 'keep area']
