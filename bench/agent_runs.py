@@ -420,6 +420,9 @@ def collect_claude(reader, session_id, path, sub=False, cutoff=None, until=None)
         out["usage"] = [_usage_row(r.get("input"), r.get("cache_read"), r.get("cache_write"), r.get("output"),
                                    r.get("reasoning"))
                         for r in requests.values()]
+    else:
+        out["reasons"].update(model_requests="missing", tokens="missing")
+        out["warnings"].append("claude_request_observation_missing")
     return out
 
 
@@ -558,6 +561,9 @@ def collect_agy(reader, session_id, path, cutoff=None, until=None):
     if planner_without_usage:
         out["reasons"].update(model_requests="missing", tokens="missing")
         out["warnings"].append(f"planner_steps_without_usage:{planner_without_usage}")
+    elif not out["usage"]:
+        out["reasons"]["model_requests"] = "missing"
+        out["warnings"].append("agy_usage_missing")
     return out
 
 
@@ -619,8 +625,8 @@ def _tokens(collected):
     reasoning = None if harness == "agy" else column("reasoning")
     if harness == "codex":
         # Codex input_tokens already includes cached (and cache-write) input.
-        uncached = None if in_ is None or cr is None else [
-            i - c - (w or 0) for i, c, w in zip(in_, cr, cw or [0] * len(in_))]
+        uncached = None if in_ is None or cr is None or cw is None else [
+            i - c - w for i, c, w in zip(in_, cr, cw)]
         context = in_
     else:
         uncached = in_
@@ -1393,6 +1399,8 @@ def prepare_aggregate_manifest(result, evidence, *, result_sha256):
     def count(metric):
         if not isinstance(metric, dict):
             return null("missing") if metric is None else null("invalid")
+        if not {"value", "reason"} <= metric.keys():
+            return null("invalid")
         projected = {key: metric.get(key) for key in ("value", "reason")}
         try:
             _aggregate_count(projected)

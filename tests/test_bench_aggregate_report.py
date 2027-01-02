@@ -587,6 +587,47 @@ def test_prepare_aggregate_holds_unproven_source_without_parent_fallback():
     assert before["scope"] == "unknown" and before["metrics"]["request_observations"] == ar.null("missing")
 
 
+@pytest.mark.parametrize("metric,expected", [
+    pytest.param(..., ar.null("missing"), id="absent-metric"),
+    pytest.param(None, ar.null("missing"), id="null-metric"),
+    pytest.param({"value": 0}, ar.null("invalid"), id="missing-reason"),
+    pytest.param({"reason": "missing"}, ar.null("invalid"), id="missing-value"),
+    pytest.param({}, ar.null("invalid"), id="empty-record"),
+    pytest.param({"value": 0, "reason": None, "detail": "fixture-private detail"},
+                 ar.ok(0), id="observed-zero"),
+    pytest.param({"value": None, "reason": "missing", "detail": "fixture-private detail"},
+                 ar.null("missing"), id="explicit-missing"),
+    pytest.param({"value": None, "reason": "invalid", "detail": "fixture-private detail"},
+                 ar.null("invalid"), id="explicit-invalid"),
+])
+def test_prepare_aggregate_preserves_only_complete_metric_records(metric, expected):
+    result, sidecar, bind = source_result_and_evidence()
+    tokens = result["runs"][0]["total_including_subagents"]["tokens"]
+    if metric is ...:
+        del tokens["cache_write"]
+    else:
+        tokens["cache_write"] = metric
+    bind()
+    manifest = prepare_fixture(result, sidecar)
+    before = manifest["pairs"][0]["before"]
+    assert before["source_status"] == "complete"
+    assert before["metrics"]["cache_write_recorded_tokens"] == expected
+    assert "fixture-private" not in json.dumps(manifest)
+    report = ar.analyze_aggregate_report(manifest)["pairs"][0]
+    assert report["status"] == "synthetic_comparable"
+    assert report["deltas"]["input_tokens"] == -10000
+    assert report["deltas"]["cache_write_recorded_tokens"] == (0 if expected == ar.ok(0) else None)
+    assert report["delta_percent"]["cache_write_recorded_tokens"] is None
+
+    # Whole-source uncertainty is independent of the individual metric shape.
+    sidecar["pairs"][0]["before"]["source_status"] = "unknown"
+    held = ar.analyze_aggregate_report(prepare_fixture(result, sidecar))["pairs"][0]
+    assert held["status"] == "hold_source_incomplete"
+    assert held["before"]["metrics"] == report["before"]["metrics"]
+    assert all(value is None for value in held["deltas"].values())
+    assert all(value is None for value in held["delta_percent"].values())
+
+
 def test_prepare_aggregate_rejects_mismatched_or_conflicting_evidence():
     result, sidecar, bind = source_result_and_evidence()
     result["runs"][0]["condition"] = "different"

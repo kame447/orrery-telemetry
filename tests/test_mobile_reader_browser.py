@@ -8,6 +8,132 @@ import pytest
 from mobile_reader_browser import AREA, MAIL_MARKDOWN, assert_mail_markdown, fail_snapshot_fetch, phone  # noqa: F401
 
 
+def touch_terminal_action(client, js, wait, selector):
+    point = """(()=>{
+      const button=document.querySelector(SELECTOR);if(!button||button.disabled)return null;
+      const r=button.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;
+      return r.width>0&&r.height>0&&x>=0&&x<innerWidth&&y>=0&&y<innerHeight&&
+        button.contains(document.elementFromPoint(x,y))?{x,y}:null;
+    })()""".replace('SELECTOR', json.dumps(selector))
+    wait("!!(" + point + ")")
+    client.call('Input.dispatchTouchEvent', type='touchStart',
+                touchPoints=[dict(**js(point), radiusX=5, radiusY=5, force=1)])
+    client.call('Input.dispatchTouchEvent', type='touchEnd', touchPoints=[])
+
+
+def assert_terminal_reads_only(state):
+    for operation, payload in state['calls']:
+        assert (operation in ('targets', 'preview') or
+                operation in ('image', 'file') and payload.get(operation) is None or
+                operation == 'queue' and payload.get('action') == 'capability'), operation
+
+
+@pytest.mark.parametrize('phone', [
+    {'terminal_initial_failure': True, 'terminal_recheck_test': True},
+    {'read_only': True, 'terminal_recheck_test': True},
+], indirect=True, ids=['initial-unavailable', 'policy-disabled'])
+def test_history_only_terminal_access_recheck_requires_explicit_reopen(phone):
+    client, js, wait, state = phone
+    wait("document.querySelector('.reader-terminal-retry')!==null")
+    assert js("!document.querySelector('.reader-icon[data-tab=terminal]')")
+    assert js("window.fixtureTerminalReady===true")
+    def checks():
+        return state['get_calls'].count('/view/terminal')
+    before = checks()
+    assert before == 1 and state['calls'] == []
+    if state.get('read_only'):
+        touch_terminal_action(client, js, wait, '.reader-terminal-retry')
+        wait("document.querySelector('.terminal-message').textContent.includes('Nothing sent.')")
+        assert checks() == before + 1
+        assert not js("OrreryMobileTerminal.inputAvailable()")
+        assert state['calls'] == []
+        # Only the synthetic capability changes; no operational setting is touched.
+        state['read_only'] = False
+        before = checks()
+    else:
+        # First retry is interrupted by a visibility change before any reply.
+        js("""(()=>{
+          window.fixtureFetch=window.fetch.bind(window);window.fixtureProbe=0;
+          window.fetch=(url,...args)=>{
+            if(String(url)!=='/view/terminal')return fixtureFetch(url,...args);
+            fixtureProbe++;
+            if(fixtureProbe===1)return new Promise((_,reject)=>args[0].signal.addEventListener('abort',()=>reject(new Error('fixture hidden')),{once:true}));
+            return fixtureFetch(url,...args);
+          };
+        })()""")
+        touch_terminal_action(client, js, wait, '.reader-terminal-retry')
+        wait("document.querySelector('.reader-terminal-retry').disabled")
+        js("""(()=>{
+          let hidden=true;
+          Object.defineProperty(document,'hidden',{configurable:true,get:()=>hidden});
+          document.dispatchEvent(new Event('visibilitychange'));
+          hidden=false;document.dispatchEvent(new Event('visibilitychange'));
+          delete document.hidden;
+        })()""")
+        wait("!document.querySelector('.reader-terminal-retry').disabled&&document.querySelector('.terminal-message').textContent.includes('Check again')")
+        assert js("fixtureProbe") == 1 and checks() == before
+        assert state['calls'] == []
+        js("window.fetch=fixtureFetch")
+    js("(()=>{const b=document.querySelector('.reader-terminal-retry');b.click();b.click()})()")
+    wait("document.querySelector('.terminal-message').textContent.includes('Close and reopen')")
+    assert checks() == before + 1
+    assert js("OrreryMobileTerminal.inputAvailable()")
+    assert js("!document.querySelector('.reader-icon[data-tab=terminal]')")
+    assert state['calls'] == []
+    # After the successful check, visibility alone still cannot select a pane.
+    js("""(()=>{
+      window.fixtureFetch=window.fetch.bind(window);window.fixtureProbe=0;
+      window.fetch=(url,...args)=>{
+        if(String(url)==='/view/terminal')fixtureProbe++;
+        return fixtureFetch(url,...args);
+      };
+      let hidden=true;
+      Object.defineProperty(document,'hidden',{configurable:true,get:()=>hidden});
+      document.dispatchEvent(new Event('visibilitychange'));
+      hidden=false;document.dispatchEvent(new Event('visibilitychange'));
+      delete document.hidden;
+    })()""")
+    assert js("fixtureProbe") == 0 and state['calls'] == []
+    js("window.fetch=fixtureFetch")
+    assert js("document.querySelector('.terminal-message').textContent.includes('Close and reopen')")
+    # A separate explicit selection uses the ordinary pane verification path.
+    js("OrreryMobileTerminal.close();OrreryMobileTerminal.open('SampleAgent',null,'terminal')")
+    wait("document.querySelector('#terminal-output')?.textContent==='Generated terminal tail\\nReady.'")
+    assert js("document.querySelector('#terminal-title').textContent") == 'SampleAgent'
+    selected = [p for op, p in state['calls'] if op == 'targets']
+    assert selected and selected[-1]['name'] == 'SampleAgent' and selected[-1]['epoch'] == 'fixture-epoch'
+    previews = [p for op, p in state['calls'] if op == 'preview']
+    assert previews and previews[-1]['choice'] == 'fixture-choice' and previews[-1]['epoch'] == 'fixture-epoch'
+    assert_terminal_reads_only(state)
+
+
+MCP_REVIEW_TEXT = ('Field 1/1\nAllow GitHub to run tool "github.fixture_action"?\n'
+                   '› 1. Allow\n  2. Allow for this session\n  3. Always allow\n'
+                   '  4. Cancel\nenter to submit | esc to cancel')
+
+
+@pytest.mark.parametrize('phone', [
+    {'agent_fields': {'act_state': 'ask'}, 'preview_text': MCP_REVIEW_TEXT},
+    {'agent_fields': {'act_state': 'work'}, 'preview_text': MCP_REVIEW_TEXT},
+], indirect=True, ids=['awaiting-review', 'ordinary-work'])
+def test_unparsed_review_offers_terminal_view_not_a_choice(phone):
+    client, js, wait, state = phone
+    wait("document.querySelector('#terminal-text')&&!document.querySelector('#terminal-text').disabled")
+    js("(()=>{const field=document.querySelector('#terminal-text');field.value='Keep my draft';field.dispatchEvent(new Event('input'))})()")
+    wait("OrreryMobileTerminal.currentIncarnation()===':fixture-epoch'")
+    expected = json.dumps(state['agent_fields']['act_state'])
+    wait("(()=>{const a=OrreryMobileAgent.forName('SampleAgent');return a?.running===true&&!a.stale&&a.state===" + expected + "})()")
+    assert js("document.querySelector('.reader-question-choice')===null")
+    if state['agent_fields']['act_state'] == 'ask':
+        touch_terminal_action(client, js, wait, '.reader-approval-terminal')
+        wait("document.querySelector('#terminal-output')?.textContent===" + json.dumps(MCP_REVIEW_TEXT))
+        assert js("document.querySelector('#terminal-title').textContent") == 'SampleAgent'
+        assert js("document.querySelector('#terminal-text').value") == 'Keep my draft'
+    else:
+        assert js("document.querySelector('.reader-approval-terminal')===null")
+    assert_terminal_reads_only(state)
+
+
 def capture_reader_poll(js, wait):
     # Run the real scheduled callback without sleeping through each 13s cycle.
     js("""(() => {

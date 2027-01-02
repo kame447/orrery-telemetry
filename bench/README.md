@@ -531,8 +531,8 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
     `cache_write_input_tokens`; the historical observed records contained 0,
     and `tokens.cache_write` passes through the client-recorded value. A recorded
     zero is not proof of provider-side zero. If any request lacks cache-write,
-    the legacy uncached-input residual omits cache-write for the entire set;
-    it is not a verified true uncached-input total.
+    `uncached_input` is `missing` rather than calculated with zero. An observed
+    residual still depends on the client-recorded write, not a provider receipt.
   - agy: `input_tokens` is the uncached part (`cache_read_tokens` grows
     separately); `cache_write` is `unsupported`.
   **Reasoning**: Claude and Codex `output` includes reasoning/thinking. The
