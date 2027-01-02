@@ -92,3 +92,72 @@ def test_normal_interval_and_hidden_link_changes(phone):
       navigator.connection.dispatchEvent(new Event('change'))""")
     time.sleep(.35)
     assert js('reads')==[]
+
+
+def test_hidden_late_snapshot_body_does_not_repaint_before_recovery(phone):
+    _, js, wait, state = phone
+    wait("document.querySelector('#terminal-text')?.disabled===false")
+    js("""(()=>{
+      const field=document.querySelector('#terminal-text');
+      field.value='Keep the hidden draft';field.dispatchEvent(new Event('input',{bubbles:true}));
+      const originalFetch=window.fetch, originalUpdate=OrreryMobileNetwork.prototype.update;
+      const hidden=Object.getOwnPropertyDescriptor(document,'hidden');
+      const probe=window.lateSnapshotProbe={originalFetch,originalUpdate,hidden,armed:true,
+        requests:0,renders:[],released:false,overridden:false};
+      probe.show=()=>{
+        if(!probe.overridden)return;
+        if(hidden)Object.defineProperty(document,'hidden',hidden);else delete document.hidden;
+        probe.overridden=false;document.dispatchEvent(new Event('visibilitychange'));
+      };
+      window.fetch=async(url,options,...rest)=>{
+        if(!String(url).startsWith('/view/snapshot?'))return originalFetch.call(window,url,options,...rest);
+        probe.requests++;
+        if(!probe.armed)return originalFetch.call(window,url,options,...rest);
+        probe.armed=false;probe.signal=options.signal;
+        const response=await originalFetch.call(window,url,options,...rest);
+        const value=await response.json();
+        // The response arrived, but its body completes even after the abort.
+        return {ok:response.ok,status:response.status,json:()=>new Promise(resolve=>{
+          probe.release=()=>{probe.released=true;resolve({...value,_fixture_hidden_snapshot:'late'});};
+        })};
+      };
+      OrreryMobileNetwork.prototype.update=function(data,...args){
+        if(data?._fixture_hidden_snapshot)probe.renders.push([data._fixture_hidden_snapshot,document.hidden]);
+        return originalUpdate.call(this,data,...args);
+      };
+      OrreryMobileAgents.refresh();
+    })()""")
+    original_marker = state['snapshot'].get('_fixture_hidden_snapshot')
+    try:
+        wait("typeof lateSnapshotProbe.release==='function'", 12)
+        assert js("!document.hidden&&lateSnapshotProbe.requests===1&&!lateSnapshotProbe.signal.aborted")
+        js("""Object.defineProperty(document,'hidden',{value:true,configurable:true});
+          lateSnapshotProbe.overridden=true;document.dispatchEvent(new Event('visibilitychange'));""")
+        assert js("document.hidden&&lateSnapshotProbe.signal.aborted")
+        # poll() has no further await after json(): the Promise barrier also
+        # waits for the resumed poll to finish its render (if any) and finally.
+        js("lateSnapshotProbe.release();Promise.resolve().then(()=>Promise.resolve())")
+        assert js("lateSnapshotProbe.released&&lateSnapshotProbe.requests===1")
+        assert js("lateSnapshotProbe.renders") == []
+        assert js("document.querySelector('#terminal-text').value") == 'Keep the hidden draft'
+
+        state['snapshot']['_fixture_hidden_snapshot'] = 'fresh'
+        js("lateSnapshotProbe.show()")
+        wait("lateSnapshotProbe.renders.some(([tag,hidden])=>tag==='fresh'&&!hidden)", 12)
+        assert js("lateSnapshotProbe.renders.every(([tag,hidden])=>tag==='fresh'&&!hidden)")
+        assert js("document.querySelector('#terminal-text').value") == 'Keep the hidden draft'
+        assert not [op for op, body in state['calls']
+                    if op in ('prepare','commit','keys','interrupt')
+                    or op == 'queue' and body.get('action') != 'capability']
+    finally:
+        if original_marker is None:
+            state['snapshot'].pop('_fixture_hidden_snapshot', None)
+        else:
+            state['snapshot']['_fixture_hidden_snapshot'] = original_marker
+        js("""(()=>{
+          const probe=lateSnapshotProbe;
+          if(probe.release&&!probe.released)probe.release();
+          probe.show();window.fetch=probe.originalFetch;
+          OrreryMobileNetwork.prototype.update=probe.originalUpdate;
+          delete window.lateSnapshotProbe;
+        })()""")

@@ -12,6 +12,7 @@ NODE_IDS = (
     "tests/test_mobile_reader_browser.py::test_expanded_terminal_tail_fills_phone_and_retains_all_120_lines[Claude-phone0]",
     "tests/test_mobile_reader_browser.py::test_expanded_terminal_tail_fills_phone_and_retains_all_120_lines[Codex-phone0]",
     "tests/test_mobile_reader_browser.py::test_pending_send_cannot_change_pane_or_discard_its_receipt[commit-unknown]",
+    "tests/test_mobile_reconnect.py::test_hidden_late_snapshot_body_does_not_repaint_before_recovery",
     "tests/test_mobile_reader_browser.py::test_only_a_reader_at_the_end_follows_a_growing_input_bar[end]",
     "tests/test_mobile_reader_browser.py::test_only_a_reader_at_the_end_follows_a_growing_input_bar[earlier]",
     "tests/test_mobile_reader_browser.py::test_tool_group_keyboard_keeps_position_open_state_and_nodes_on_poll",
