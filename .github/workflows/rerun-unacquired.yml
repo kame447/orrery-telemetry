@@ -31,6 +31,8 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           EVENT: ${{ github.event.workflow_run.event }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_PULL_REQUESTS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
         run: |
           set -euo pipefail
           # 回し直すのは、GitHub が runner を割り当てられずに cancel した job があるときだけ。
@@ -55,8 +57,34 @@ jobs:
           case "$EVENT" in
             pull_request)
               # fork の PR は commits/<sha>/pulls に出ないので、開いている PR の head で見る
+              # Without a complete run head, no PR can establish that it is current.
+              if [[ -z "${HEAD_SHA:-}" || -z "${BRANCH:-}" || -z "${HEAD_REPO:-}" ]]; then
+                echo "the workflow head identity is incomplete; not rerunning"
+                exit 0
+              fi
+              # A source head can belong to PRs targeting different bases. Require the
+              # original run's single complete PR identity, or leave it for manual review.
+              if ! original=$(printf '%s\n' "${RUN_PULL_REQUESTS:-null}" | jq -ce --arg sha "$HEAD_SHA" --arg branch "$BRANCH" '
+                  def posint: type == "number" and . > 0 and floor == .;
+                  def commit: type == "string" and test("^[0-9a-f]{40}$");
+                  def ref: type == "string" and length > 0;
+                  select(type == "array" and length == 1) | .[0]
+                  | select((.number | posint) and (.head.repo.id | posint)
+                      and (.base.repo.id | posint) and (.head.sha | commit)
+                      and (.base.sha | commit) and (.head.ref | ref) and (.base.ref | ref)
+                      and .head.sha == $sha and .head.ref == $branch)
+                  | {number, head: {sha: .head.sha, ref: .head.ref, repo: .head.repo.id},
+                      base: {sha: .base.sha, ref: .base.ref, repo: .base.repo.id}}'); then
+                echo "the original pull request identity is unavailable; not rerunning (manual review)"
+                exit 0
+              fi
               current=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
-                --jq "[.[] | select(.head.sha == \"$HEAD_SHA\")] | length" | paste -sd+ | bc)
+                | jq -rs --argjson original "$original" --arg head_repo "$HEAD_REPO" '
+                    [.[][] | select(.number == $original.number
+                        and .head.sha == $original.head.sha and .head.ref == $original.head.ref
+                        and .head.repo.id == $original.head.repo and .head.repo.full_name == $head_repo
+                        and .base.sha == $original.base.sha and .base.ref == $original.base.ref
+                        and .base.repo.id == $original.base.repo)] | if length == 1 then 1 else 0 end')
               ;;
             push)
               current=$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq "select(.object.sha == \"$HEAD_SHA\") | 1" || true)
