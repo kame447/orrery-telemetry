@@ -64,6 +64,87 @@ def test_the_node_and_the_menus_show_act_disp(phone):
     assert js("testNetwork.elements.node.get('Agent0').grp.classList.contains('act-work')")
 
 
+def test_context_menu_meter_refresh_only_writes_changed_or_drifted_aria(phone):
+    _, js, wait, state = phone
+    graph(js, wait, state)
+    wait("""document.documentElement.dataset.demoSync==='ready'&&!OrreryPeople.masked()&&
+      Boolean(OrreryMobileIdentity.roster())&&
+      document.querySelectorAll('#graph-working-agents .graph-status-agent .agent-context-meter[aria-valuenow="70"]').length===3""")
+    js("""(()=>{
+      const buttons=[...document.querySelectorAll('#graph-working-agents .graph-status-agent')];
+      const rows=buttons.map(button=>({button,name:OrreryPeople.target(button),
+        meter:button.querySelector('.agent-context-meter'),valueWrites:0,descriptionWrites:0}));
+      const byName=new Map(rows.map(row=>[row.name,row]));
+      if(byName.size!==3||!['Agent0','Agent1','Agent2'].every(name=>byName.has(name)))
+        throw Error('fixture needs all three agent meters');
+      const priorityOnly=byName.get('Agent1').meter.firstElementChild.style;
+      priorityOnly.setProperty('width','70%','important');
+      if(priorityOnly.width!=='70%'||priorityOnly.getPropertyPriority('width')!=='important')
+        throw Error('fixture needs same-width priority drift');
+      const drift=byName.get('Agent2');
+      drift.meter.setAttribute('aria-valuenow','9');
+      drift.meter.title='Fixture drift';
+      drift.meter.firstElementChild.style.width='9%';
+      drift.button.setAttribute('aria-description','Fixture drift');
+      window.meterWriteProbe={rows,restore:[]};
+      for(const row of rows){
+        for(const [element,attr,counter] of [[row.meter,'aria-valuenow','valueWrites'],
+          [row.button,'aria-description','descriptionWrites']]){
+          const own=Object.getOwnPropertyDescriptor(element,'setAttribute'),original=element.setAttribute;
+          meterWriteProbe.restore.push(()=>{if(own)Object.defineProperty(element,'setAttribute',own);else delete element.setAttribute;});
+          Object.defineProperty(element,'setAttribute',{configurable:true,writable:true,value:function(key,value){
+            if(key===attr)row[counter]++;
+            return original.call(this,key,value);
+          }});
+        }
+      }
+    })()""")
+    try:
+        assert js("meterWriteProbe.rows.every(row=>row.valueWrites===0&&row.descriptionWrites===0)")
+        state['snapshot']['agents'][0]['ctx_used'] = 41
+        js("OrreryMobileAgents.refresh()")
+        wait("meterWriteProbe.rows.find(row=>row.name==='Agent0').meter.getAttribute('aria-valuenow')==='59'", 12)
+        result = js("""(()=>{
+          const rows=meterWriteProbe.rows,live=[...document.querySelectorAll('#graph-working-agents .graph-status-agent')];
+          return rows.map(row=>({name:row.name,valueWrites:row.valueWrites,descriptionWrites:row.descriptionWrites,
+            retained:live.includes(row.button)&&row.button.querySelector('.agent-context-meter')===row.meter,
+            value:row.meter.getAttribute('aria-valuenow'),title:row.meter.title,
+            width:row.meter.firstElementChild.style.width,priority:row.meter.firstElementChild.style.getPropertyPriority('width'),
+            description:row.button.getAttribute('aria-description'),
+            low:row.meter.classList.contains('is-low'),warm:row.meter.classList.contains('is-warm')}));
+        })()""")
+        expected = []
+        for name, value, writes in [('Agent0', 59, 1), ('Agent1', 70, 0), ('Agent2', 70, 1)]:
+            label = f'Context remaining: {value}%'
+            expected.append(dict(name=name, valueWrites=writes, descriptionWrites=writes, retained=True,
+                                 value=str(value), title=label, width=f'{value}%', priority='', description=label,
+                                 low=False, warm=False))
+        assert sorted(result, key=lambda row: row['name']) == expected
+        # A missing observation removes the old meter, without replacing the row.
+        state['snapshot']['agents'][1]['ctx_used'] = None
+        js("OrreryMobileAgents.refresh()")
+        wait("""(()=>{const row=meterWriteProbe.rows.find(row=>row.name==='Agent1');
+          return !row.button.querySelector('.agent-context-meter')&&!row.button.hasAttribute('aria-description');})()""", 12)
+        assert js("""(()=>{const row=meterWriteProbe.rows.find(row=>row.name==='Agent1');
+          return row.button.isConnected&&!row.meter.isConnected&&row.descriptionWrites===0;})()""")
+        # Restore a known remaining percentage and require a fresh warm meter.
+        state['snapshot']['agents'][1]['ctx_used'] = 80
+        js("OrreryMobileAgents.refresh()")
+        wait("""(()=>{const row=meterWriteProbe.rows.find(row=>row.name==='Agent1');
+          return row.button.querySelector('.agent-context-meter')?.getAttribute('aria-valuenow')==='20';})()""", 12)
+        assert js("""(()=>{
+          const row=meterWriteProbe.rows.find(row=>row.name==='Agent1'),meter=row.button.querySelector('.agent-context-meter');
+          return row.button.isConnected&&meter!==row.meter&&!row.meter.isConnected&&row.descriptionWrites===1
+            &&meter.title==='Context remaining: 20%'&&meter.firstElementChild.style.width==='20%'
+            &&meter.firstElementChild.style.getPropertyPriority('width')===''
+            &&row.button.getAttribute('aria-description')===meter.title
+            &&!meter.classList.contains('is-low')&&meter.classList.contains('is-warm');
+        })()""")
+        assert js("meterWriteProbe.rows.filter(row=>row.name!=='Agent1').every(row=>row.valueWrites===1&&row.descriptionWrites===1)")
+    finally:
+        js("meterWriteProbe.restore.forEach(restore=>restore());delete window.meterWriteProbe;void 0")
+
+
 def test_edges_roster_and_repeated_scope_selection_reconcile(phone):
     _,js,wait,state=phone
     graph(js,wait,state)

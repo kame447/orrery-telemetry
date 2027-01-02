@@ -1076,13 +1076,13 @@ function paintGroupMeters(group,remainingByName){
    meter=contextMeterValue(remaining);
    button.insertBefore(meter,button.querySelector('.graph-status-flag')||null);
   }else{
-   meter.setAttribute('aria-valuenow',remaining);
-   meter.title='Context remaining: '+remaining+'%';
-   meter.firstElementChild.style.width=remaining+'%';
+   if(meter.getAttribute('aria-valuenow')!==String(remaining))meter.setAttribute('aria-valuenow',remaining);
+   if(meter.title!=='Context remaining: '+remaining+'%')meter.title='Context remaining: '+remaining+'%';
+   if(meter.firstElementChild.style.width!==remaining+'%'||meter.firstElementChild.style.getPropertyPriority('width')!=='')meter.firstElementChild.style.width=remaining+'%';
    meter.classList.toggle('is-low',remaining<20);
    meter.classList.toggle('is-warm',remaining>=20&&remaining<50);
   }
-  button.setAttribute('aria-description',meter.title);
+  if(button.getAttribute('aria-description')!==meter.title)button.setAttribute('aria-description',meter.title);
  }
 }
 function renderGraphCounts(data,observed,fresh){
