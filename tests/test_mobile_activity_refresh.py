@@ -63,7 +63,8 @@ def _same_name_activity_peers():
     return snap
 
 
-@pytest.mark.parametrize('phone', [dict(peer_snapshot=_same_name_activity_peers())], indirect=True)
+@pytest.mark.parametrize('phone', [dict(peer_snapshot=_same_name_activity_peers())], indirect=True,
+                         ids=['same-name'])
 def test_activity_status_filter_keeps_same_name_machines_separate(phone):
     import json
     import time
