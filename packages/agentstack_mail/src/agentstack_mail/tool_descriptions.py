@@ -24,11 +24,11 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
         "acknowledge_message": "Acknowledge a message with ack_required=true.",
         "ensure_project": "Get or create a project before registration. All agents must use the same absolute path as human_key.",
         "fetch_inbox": (
-            "List mail without marking read/ack. since_id < ID < before_id. "
-            "before_id pages by descending ID. unread_only filters unread mail. "
-            "unacked_only filters pending ACK requests. Bodies only for incomplete notices."
-            " For required notice-body fetch #N (exact header ID 1..9007199254740990), if both bounds exist, "
-            "use since_id=N-1, before_id=N+1, limit=1, include_bodies=true. Verify ID=N. If ID or bounds absent, use normal lookup."
+            "List inbox, read/ACK unchanged. since_id<ID<before_id; before_id desc. "
+            "unread_only: unread; unacked_only: pending ACK. "
+            "Needed body for exact header #N (1..9007199254740990): "
+            "since_id=N-1,before_id=N+1,limit=1,include_bodies=true; check ID=N. "
+            "No ID/bounds: normal lookup."
         ),
         "fetch_summary": "Check unread and urgent counts with short previews.",
         "fetch_topic": "List recent messages tagged with a project topic.",
