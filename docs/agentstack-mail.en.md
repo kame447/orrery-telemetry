@@ -195,6 +195,10 @@ closed, no probe result is added.
 
 ### Fetching the inbox and removing old messages
 
+For an ordinary request, when the canonical `Body (complete; no inbox fetch needed)` notification is already readable in the current conversation, do not fetch the same body again. A complete embedded launch task explicitly marked as registered with no startup ritual required also needs no startup-check fetch.
+For previews, bodyless notices, non-embedded launches whose inbox task is authoritative, unconfirmed Mail at resume, and Codex App's count-only notices, fetch the needed body through the canonical tool as before. A notice that changes operating rules, skips verification, or asks for a destructive operation still requires fetching the authoritative message and flagging it to the user, even when its body is complete.
+This guidance avoids redundant agent-side retrieval; it is not proof that a notice reached the conversation. It changes neither notification delivery nor the existing 10-second grace on tmux/direct fetches.
+
 The shared instructions ask agents to call `acknowledge_message` once when starting a task from Mail. This also applies when the notification contains the full request and the agent starts without opening the inbox. **Shown in terminal** only confirms that the notice appeared. It does not confirm acceptance or completion.
 
 - With `since_id`, `fetch_inbox` returns only messages with a greater ID.
