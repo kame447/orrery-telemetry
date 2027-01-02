@@ -1015,15 +1015,28 @@ class NetworkView{
  initControls(){
   const rows=document.getElementById('nctl-rows');
   const bindings=Object.fromEntries(Object.keys(core.defaults).map(k=>[k,{get:()=>this.params[k],set:v=>this.params[k]=v}]));
-  const tuning=core.tuning(bindings),scrubbers=new Map();
+  const tuning=core.tuning(bindings),scrubbers=new Map(),controlValues=new WeakMap();
   const save=()=>{try{localStorage.setItem('orrery.mobile.network',JSON.stringify(this.params));}catch(_){}};
   this.syncControls=()=>{
    const multi=this.isMultiMachine();
    for(const row of rows.children){
     const k=row.dataset.p,v=this.params[k];
     if(!k||!tuning[k])continue;
-    if(row.dataset.multimachine==='1')row.hidden=!multi;
-    row.querySelector('input').value=v;row.querySelector('.val').textContent=tuning[k].fmt(v);scrubbers.get(k)?.sync();
+    if(row.dataset.multimachine==='1'&&row.hidden===multi)row.hidden=!multi;
+    const input=row.querySelector('input'),label=row.querySelector('.val'),prior=controlValues.get(row);
+    // The native range may normalize an off-step value. Remember the
+    // actual value after syncing, while still repairing any later drift.
+    const track=input.parentElement,style=track.style;
+    if(prior&&prior.input===input&&prior.label===label&&prior.track===track&&Object.is(prior.raw,v)&&
+       prior.value===input.value&&prior.text===label.textContent&&
+       prior.min===input.min&&prior.max===input.max&&prior.step===input.step&&
+       prior.aria===input.getAttribute('aria-valuetext')&&prior.fraction===style.getPropertyValue('--om-range-fraction')&&
+       prior.priority===style.getPropertyPriority('--om-range-fraction'))continue;
+    input.value=v;label.textContent=tuning[k].fmt(v);scrubbers.get(k)?.sync();
+    controlValues.set(row,{input,label,track,raw:v,value:input.value,text:label.textContent,
+      min:input.min,max:input.max,step:input.step,aria:input.getAttribute('aria-valuetext'),
+      fraction:style.getPropertyValue('--om-range-fraction'),
+      priority:style.getPropertyPriority('--om-range-fraction')});
    }
   };
   for(const[k,p]of Object.entries(core.parameters)){

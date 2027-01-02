@@ -654,10 +654,22 @@ class El {
     this._className = '';
     this.classList = new ClassList(this);
     this.style = {
-      map: {},
-      setProperty: (k, v) => { this.style.map[k] = String(v); },
+      map: {}, priorities: {},
+      setProperty: (k, v, priority = '') => {
+        if (v === '' || v == null) { this.style.removeProperty(k); return; }
+        const p = String(priority).toLowerCase();
+        if (p !== '' && p !== 'important') return;
+        this.style.map[k] = String(v);
+        this.style.priorities[k] = p;
+      },
       getPropertyValue: k => this.style.map[k] || '',
-      removeProperty: k => { delete this.style.map[k]; },
+      getPropertyPriority: k => this.style.priorities[k] || '',
+      removeProperty: k => {
+        const previous = this.style.map[k] || '';
+        delete this.style.map[k];
+        delete this.style.priorities[k];
+        return previous;
+      },
     };
   }
   set className(v) {

@@ -514,10 +514,11 @@ def test_mobile_focus_24h_preserves_local_and_remote_clouds_and_intra_edges(tmp_
     got = _node(f"""
 const fs = require('fs');
 class StyleMap {{
-  constructor() {{ this.map = {{}}; }}
-  setProperty(k, v) {{ this.map[k] = String(v); }}
-  removeProperty(k) {{ delete this.map[k]; }}
+  constructor() {{ this.map = {{}}; this.priorities = {{}}; }}
+  setProperty(k, v, priority = '') {{ this.map[k] = String(v); this.priorities[k] = String(priority); }}
+  removeProperty(k) {{ delete this.map[k]; delete this.priorities[k]; }}
   getPropertyValue(k) {{ return this.map[k] || ''; }}
+  getPropertyPriority(k) {{ return this.priorities[k] || ''; }}
 }}
 class ClassList {{
   constructor(el) {{ this.el = el; }}
@@ -534,6 +535,7 @@ class El {{
     this.children = []; this.dataset = {{}}; this.textContent = ''; this.value = '';
     this.style = new StyleMap(); this.classList = new ClassList(this);
   }}
+  get parentElement() {{ return this.parent || null; }}
   get className() {{ return this.attrs.class || ''; }}
   set className(v) {{ this.attrs.class = String(v); }}
   setAttribute(k, v) {{ this.attrs[k] = String(v); }}

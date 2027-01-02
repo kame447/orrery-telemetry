@@ -64,6 +64,123 @@ def test_the_node_and_the_menus_show_act_disp(phone):
     assert js("testNetwork.elements.node.get('Agent0').grp.classList.contains('act-work')")
 
 
+def test_same_snapshot_does_not_resync_unchanged_graph_controls(phone):
+    _, js, wait, state = phone
+    graph(js, wait, state)
+    got = js("""(()=>{
+      const n=testNetwork, host=document.getElementById('nctl-rows');
+      const rows=[...host.children].filter(row=>row.dataset.p),
+        inputs=new Set(rows.map(row=>row.querySelector('input'))),
+        labels=new Set(rows.map(row=>row.querySelector('.val'))),
+        styles=new Set([...inputs].map(input=>input.parentElement.style)),
+        machines=rows.filter(row=>row.dataset.multimachine==='1');
+      const row=rows.find(row=>row.dataset.p==='NSIZE'),input=row.querySelector('input'),label=row.querySelector('.val');
+      const track=input.parentElement,fractionKey='--om-range-fraction';
+      const bounds={min:input.min,max:input.max,step:input.step};
+      const value=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value'),
+        set=CSSStyleDeclaration.prototype.setProperty,attr=Element.prototype.setAttribute;
+      const originalMulti=n.isMultiMachine,originalPoll=n.pollPeerSnapshot,base=n.params.NSIZE;
+      let multi=false;
+      n.isMultiMachine=()=>multi;n.pollPeerSnapshot=()=>{};
+      function measure(run){
+        const out={value:0,fraction:0,aria:0,labels:0,hidden:0};
+        const observer=new MutationObserver(()=>{});
+        observer.observe(host,{subtree:true,childList:true,attributes:true,attributeFilter:['hidden']});
+        Object.defineProperty(HTMLInputElement.prototype,'value',{...value,set(v){
+          if(inputs.has(this))out.value++;return value.set.call(this,v);
+        }});
+        CSSStyleDeclaration.prototype.setProperty=function(key,...args){
+          if(styles.has(this)&&key==='--om-range-fraction')out.fraction++;
+          return set.call(this,key,...args);
+        };
+        Element.prototype.setAttribute=function(key,...args){
+          if(inputs.has(this)&&key==='aria-valuetext')out.aria++;
+          return attr.call(this,key,...args);
+        };
+        try{
+          run();
+          for(const record of observer.takeRecords()){
+            if(record.type==='childList'&&labels.has(record.target))out.labels++;
+            if(record.attributeName==='hidden'&&machines.includes(record.target))out.hidden++;
+          }
+          return out;
+        }finally{
+          observer.disconnect();Object.defineProperty(HTMLInputElement.prototype,'value',value);
+          CSSStyleDeclaration.prototype.setProperty=set;Element.prototype.setAttribute=attr;
+        }
+      }
+      try{
+        n.syncControls();
+        const visible=!document.getElementById('graph-panel').hidden;
+        const unchanged=measure(()=>{n.update(n.snapshot);n.update(n.snapshot);});
+        n.params.NSIZE=base>20?10.2:24.2;
+        const changed=measure(()=>n.syncControls());
+        const synchronized=[input.value,label.textContent,input.getAttribute('aria-valuetext')];
+        const normalized=measure(()=>n.syncControls());
+        input.value=n.params.NSIZE>=20?'6':'28';label.textContent='fixture drift';
+        const repaired=measure(()=>n.syncControls());
+        const repairedValue=[input.value,label.textContent,input.getAttribute('aria-valuetext')];
+        const fraction=()=>track.style.getPropertyValue(fractionKey);
+        const baselineFraction=fraction(),native=input.value,aria=input.getAttribute('aria-valuetext');
+        const ratioMatches=()=>Math.abs(Number(fraction())-(input.valueAsNumber-Number(input.min))/(Number(input.max)-Number(input.min)))<1e-12;
+        // Each bound changes without changing the native value. These checks run
+        // synchronously, before the scrubber's own MutationObserver can repair it.
+        const boundChecks={};
+        for(const [key,next] of Object.entries({min:'5',max:'30',step:'2'})){
+          input[key]=next;
+          const isolated=input.value===native&&fraction()===baselineFraction&&input.getAttribute('aria-valuetext')===aria;
+          const writes=measure(()=>n.syncControls());
+          const correct=input[key]===next&&input.value===native&&ratioMatches()&&input.getAttribute('aria-valuetext')===aria;
+          const stable=measure(()=>n.syncControls());
+          input[key]=bounds[key];
+          const restored=measure(()=>n.syncControls());
+          const restoredValue=input.value===native&&fraction()===baselineFraction&&ratioMatches();
+          boundChecks[key]={isolated,writes,correct,stable,restored,restoredValue};
+        }
+        input.setAttribute('aria-valuetext','fixture aria drift');
+        const ariaDriftOnly=input.value===native&&label.textContent===repairedValue[1]&&fraction()===baselineFraction&&input.getAttribute('aria-valuetext')==='fixture aria drift';
+        const ariaRepair=measure(()=>n.syncControls()),ariaRestored=input.getAttribute('aria-valuetext')===aria;
+        track.style.setProperty(fractionKey,'0');
+        const fractionDriftOnly=input.value===native&&label.textContent===repairedValue[1]&&input.getAttribute('aria-valuetext')===aria&&fraction()==='0'&&baselineFraction!=='0';
+        const fractionRepair=measure(()=>n.syncControls()),fractionRestored=fraction()===baselineFraction&&ratioMatches();
+        track.style.setProperty(fractionKey,baselineFraction,'important');
+        const priorityDriftOnly=fraction()===baselineFraction&&track.style.getPropertyPriority(fractionKey)==='important';
+        const priorityRepair=measure(()=>n.syncControls());
+        const priorityRestored=fraction()===baselineFraction&&track.style.getPropertyPriority(fractionKey)==='';
+        const driftStable=measure(()=>n.syncControls());
+        multi=true;const reveal=measure(()=>n.syncControls()),shown=machines.every(row=>!row.hidden);
+        multi=false;const conceal=measure(()=>n.syncControls()),hidden=machines.every(row=>row.hidden);
+        return {count:rows.length,machines:machines.length,visible,unchanged,changed,normalized,
+          synchronized,repaired,repairedValue,boundChecks,ariaDriftOnly,ariaRepair,ariaRestored,
+          fractionDriftOnly,fractionRepair,fractionRestored,priorityDriftOnly,priorityRepair,priorityRestored,
+          driftStable,reveal,conceal,shown,hidden,
+          sameNodes:rows.every(row=>inputs.has(row.querySelector('input'))&&labels.has(row.querySelector('.val')))};
+      }finally{
+        for(const [key,original] of Object.entries(bounds))if(input[key]!==original)input[key]=original;
+        n.params.NSIZE=base;n.isMultiMachine=originalMulti;n.pollPeerSnapshot=originalPoll;n.syncControls();
+      }
+    })()""")
+    assert got["visible"] and got["count"] == 12 and got["machines"] == 5
+    unchanged = dict(value=0, fraction=0, aria=0, labels=0, hidden=0)
+    one = dict(value=1, fraction=1, aria=1, labels=1, hidden=0)
+    assert got["unchanged"] == got["normalized"] == unchanged, got
+    assert got["changed"] == got["repaired"] == one, got
+    assert got["synchronized"] == got["repairedValue"]
+    assert got["synchronized"][1] == got["synchronized"][2] in ("10", "24")
+    assert set(got["boundChecks"]) == {"min", "max", "step"}
+    for check in got["boundChecks"].values():
+        assert check["isolated"] and check["correct"] and check["restoredValue"], got
+        assert check["writes"] == check["restored"] == one, got
+        assert check["stable"] == unchanged, got
+    assert got["ariaDriftOnly"] and got["ariaRestored"], got
+    assert got["fractionDriftOnly"] and got["fractionRestored"], got
+    assert got["priorityDriftOnly"] and got["priorityRestored"], got
+    assert got["ariaRepair"] == got["fractionRepair"] == got["priorityRepair"] == one, got
+    assert got["driftStable"] == unchanged and got["sameNodes"], got
+    assert got["reveal"] == got["conceal"] == dict(unchanged, hidden=5), got
+    assert got["shown"] and got["hidden"]
+
+
 def test_edges_roster_and_repeated_scope_selection_reconcile(phone):
     _,js,wait,state=phone
     graph(js,wait,state)
