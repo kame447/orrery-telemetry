@@ -9,6 +9,7 @@ normal cleanup, dashboard resume, explicit purge, and expiry maintenance.
 from __future__ import annotations
 
 import argparse
+import copy
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import secrets
@@ -2236,6 +2237,73 @@ def _drop_protected_overlay_tables(overlay: dict[str, Any]) -> None:
                     del plugin_servers["agentstack"]
 
 
+# Only known policy and scheduling fields are excluded from server definition
+# identity. Treat new/unknown fields conservatively as a definition change.
+_MCP_NON_DEFINITION_FIELDS = frozenset({
+    "enabled", "required", "enabled_tools", "disabled_tools", "tools",
+    "default_tools_approval_mode", "startup_timeout_sec", "startup_timeout_ms",
+    "tool_timeout_sec",
+})
+
+
+def _codex_overlay_servers(config: dict) -> dict:
+    result = {}
+    servers = config.get("mcp_servers")
+    if isinstance(servers, dict):
+        for name, server in servers.items():
+            if isinstance(server, dict):
+                result[(name,)] = server
+    plugins = config.get("plugins")
+    if isinstance(plugins, dict):
+        for plugin_id, plugin in plugins.items():
+            servers = plugin.get("mcp_servers") if isinstance(plugin, dict) else None
+            if isinstance(servers, dict):
+                for name, server in servers.items():
+                    if isinstance(server, dict):
+                        result[(plugin_id, name)] = server
+    return result
+
+
+def _merge_codex_overlay(config: dict, overlay: dict) -> None:
+    """Apply the overlay without implicitly authorizing a different MCP server."""
+    _drop_protected_overlay_tables(overlay)
+    explicit = _codex_overlay_servers(overlay)
+    inherited = {
+        key: copy.deepcopy(server)
+        for key, server in _codex_overlay_servers(config).items()
+        if key in explicit
+    }
+    _deep_merge(config, overlay)
+    merged = _codex_overlay_servers(config)
+
+    def definition(server):
+        return {key: value for key, value in server.items()
+                if key not in _MCP_NON_DEFINITION_FIELDS}
+
+    for key, before in inherited.items():
+        after = merged.get(key)
+        if after is None or definition(before) == definition(after):
+            continue
+        selected = explicit[key]
+        # Preserve an operator's explicit override, but never carry an
+        # implicit approval from the source definition to a different one.
+        if (before.get("default_tools_approval_mode") == "approve"
+                and "default_tools_approval_mode" not in selected
+                and after.get("default_tools_approval_mode") == "approve"):
+            after["default_tools_approval_mode"] = "prompt"
+        previous_tools, current_tools = before.get("tools"), after.get("tools")
+        if not isinstance(previous_tools, dict) or not isinstance(current_tools, dict):
+            continue
+        selected_tools = selected.get("tools")
+        for name, previous in previous_tools.items():
+            current = current_tools.get(name)
+            decision = selected_tools.get(name) if isinstance(selected_tools, dict) else None
+            if (isinstance(previous, dict) and previous.get("approval_mode") == "approve"
+                    and isinstance(current, dict) and current.get("approval_mode") == "approve"
+                    and not (isinstance(decision, dict) and "approval_mode" in decision)):
+                current["approval_mode"] = "prompt"
+
+
 def _child_tools():
     """hooks/child_tools.py next to this file (the dashboard loads us by path)."""
     import importlib.util
@@ -3555,8 +3623,7 @@ def _build_home_unlocked(
                     Path(overlay_setting).read_text(encoding="utf-8")
                 )
                 config = _toml().loads(config_text)
-                _drop_protected_overlay_tables(overlay)
-                _deep_merge(config, overlay)
+                _merge_codex_overlay(config, overlay)
                 candidate = _emit_toml(config)
                 _toml().loads(candidate)
                 config_text = candidate

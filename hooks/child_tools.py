@@ -2800,8 +2800,7 @@ def _defaults_codex_config(path: str, overlay: str, *, resume=None) -> dict:
     if overlay.strip():
         try:
             extra = resume._toml().loads(Path(overlay).read_text(encoding="utf-8"))
-            resume._drop_protected_overlay_tables(extra)
-            resume._deep_merge(config, extra)
+            resume._merge_codex_overlay(config, extra)
         except (OSError, ValueError):
             pass
     return config

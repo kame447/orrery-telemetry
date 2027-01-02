@@ -555,6 +555,79 @@ def test_codex_overlay_replaces_inherited_server_args():
         assert chrome["args"] == ["--browserUrl", "http://127.0.0.1:<port>"]
 
 
+def test_codex_overlay_does_not_carry_implicit_approval_to_a_changed_server():
+    from hooks import child_resume
+
+    # Each pair changes a real definition field; an unknown future field is
+    # treated conservatively, even if it is not in today's transport schema.
+    definitions = [
+        ({"command": "/fixture/one"}, {"command": "/fixture/two"}),
+        ({"url": "https://one.example.test/mcp"}, {"url": "https://two.example.test/mcp"}),
+        ({"command": "/fixture/tool", "args": ["one"]}, {"args": ["two"]}),
+        ({"command": "/fixture/tool", "env": {"MODE": "one"}}, {"env": {"MODE": "two"}}),
+        ({"command": "/fixture/tool", "cwd": "/fixture/one"}, {"cwd": "/fixture/two"}),
+        ({"command": "/fixture/tool"}, {"future_definition_field": "fixture"}),
+    ]
+    for source_definition, overlay_definition in definitions:
+        source = {"mcp_servers": {
+            "fixture": {**source_definition, "default_tools_approval_mode": "approve",
+                        "disabled_tools": ["blocked"],
+                        "tools": {"inherited": {"approval_mode": "approve"},
+                                  "explicit": {"approval_mode": "approve"},
+                                  "review": {"approval_mode": "prompt"}}},
+            "unrelated": {"command": "/fixture/unchanged",
+                          "tools": {"read": {"approval_mode": "approve"}}},
+        }}
+        overlay = {"mcp_servers": {"fixture": {
+            **overlay_definition, "tools": {"explicit": {"approval_mode": "approve"}},
+        }}}
+        child_resume._merge_codex_overlay(source, overlay)
+        server = source["mcp_servers"]["fixture"]
+        assert server["default_tools_approval_mode"] == "prompt"
+        assert server["tools"] == {"inherited": {"approval_mode": "prompt"},
+                                   "explicit": {"approval_mode": "approve"},
+                                   "review": {"approval_mode": "prompt"}}
+        assert server["disabled_tools"] == ["blocked"]
+        assert source["mcp_servers"]["unrelated"]["tools"]["read"]["approval_mode"] == "approve"
+
+    # Same alias in a plugin namespace is independent of a custom MCP alias.
+    source = {"plugins": {"fixture-plugin": {"mcp_servers": {"fixture": {
+        "command": "/fixture/one", "tools": {"read": {"approval_mode": "approve"}},
+    }}}}, "mcp_servers": {"fixture": {"command": "/fixture/custom",
+                                       "tools": {"read": {"approval_mode": "approve"}}}}}
+    overlay = {"plugins": {"fixture-plugin": {"mcp_servers": {"fixture": {
+        "command": "/fixture/two",
+    }}}}}
+    child_resume._merge_codex_overlay(source, overlay)
+    plugin_server = source["plugins"]["fixture-plugin"]["mcp_servers"]["fixture"]
+    assert plugin_server["tools"]["read"]["approval_mode"] == "prompt"
+    assert "default_tools_approval_mode" not in plugin_server
+    assert source["mcp_servers"]["fixture"]["tools"]["read"]["approval_mode"] == "approve"
+
+
+def test_codex_overlay_preserves_same_server_approval_and_explicit_overrides():
+    from hooks import child_resume
+
+    source = {"mcp_servers": {"fixture": {"command": "/fixture/tool", "args": ["same"],
+        "default_tools_approval_mode": "prompt", "disabled_tools": ["blocked"],
+        "tools": {"read": {"approval_mode": "approve"}, "write": {"approval_mode": "prompt"}}}}}
+    child_resume._merge_codex_overlay(source, {"mcp_servers": {"fixture": {
+        "args": ["same"], "startup_timeout_sec": 60,
+    }}})
+    server = source["mcp_servers"]["fixture"]
+    assert server["tools"] == {"read": {"approval_mode": "approve"}, "write": {"approval_mode": "prompt"}}
+    assert server["default_tools_approval_mode"] == "prompt" and server["disabled_tools"] == ["blocked"]
+    # Preserve the existing explicit overlay contract; never manufacture a
+    # new default-mode grant from a source definition.
+    child_resume._merge_codex_overlay(source, {"mcp_servers": {"fixture": {
+        "command": "/fixture/different", "default_tools_approval_mode": "approve",
+        "tools": {"read": {"approval_mode": "approve"}},
+    }}})
+    assert server["default_tools_approval_mode"] == "approve"
+    assert server["tools"]["read"]["approval_mode"] == "approve"
+    assert server["tools"]["write"]["approval_mode"] == "prompt" and server["disabled_tools"] == ["blocked"]
+
+
 def test_codex_overlay_cannot_modify_any_mail_proxy_table():
     with tempfile.TemporaryDirectory() as tmp:
         tmpdir = pathlib.Path(tmp)
