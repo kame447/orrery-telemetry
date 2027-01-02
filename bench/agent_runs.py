@@ -926,10 +926,22 @@ def _mode_note(group):
     return "modes " + " ".join(f"{m}:{n}" for m, n in modes.items()) if set(modes) != {"-"} else ""
 
 
+def _has_unavailable_metric(scope):
+    # The report has scalar metric records plus a separate token group.
+    # An unsupported measurement is not a failed observation.
+    return any(isinstance(metric, dict) and "value" in metric
+               and metric["value"] is None and metric.get("reason") in REASONS
+               and metric["reason"] != "unsupported"
+               for section in (scope, scope.get("tokens", {}))
+               for metric in section.values())
+
+
 def render_table(result):
     columns = (("startup_seconds", "startup s"), ("work_seconds", "work s"), ("task_tool_calls", "task tools"),
                ("model_requests", "reqs"), ("tool_errors", "tool err"), ("tokens.output", "out tok"),
-               ("tokens.max_context", "max ctx"), ("tokens.cumulative_input", "cum in"), ("api_error_count", "api err"))
+               ("tokens.max_context", "max ctx"), ("tokens.cumulative_input", "cum in"),
+               ("tokens.uncached_input", "uncached in"), ("tokens.cache_read", "cache read"),
+               ("tokens.cache_write", "cache write"), ("api_error_count", "api err"))
     header = ["model", "task", "condition", "n", "ok"] + [title for _, title in columns] + ["note"]
     rows = [header]
     for group in result["groups"]:
@@ -942,12 +954,15 @@ def render_table(result):
     lines.insert(1, "  ".join("-" * w for w in widths))
     lines.append("tools/reqs/tokens/api err use total_including_subagents (runs whose total is n/a have no value). "
                  "cells: median [min-max] over runs with a value; '-' = no run had one. "
-                 "Runs with a null (non-unsupported) metric: " + str(sum(1 for r in result["runs"] if any(
-                     v["value"] is None and v["reason"] != "unsupported" for v in r["metrics"].values() if "value" in v))))
+                 "Runs with a null (non-unsupported) parent or total metric: " + str(sum(
+                     1 for r in result["runs"] if _has_unavailable_metric(r["metrics"])
+                     or _has_unavailable_metric(r["total_including_subagents"]))))
     for cell in result["pairs"]["medians"]:
         shown = ", ".join(f"{title} {_fmt_delta(cell['metrics'][m])}" for m, title in (
             ("work_seconds", "work s"), ("task_tool_calls", "task tools"), ("model_requests", "reqs"),
-            ("tokens.output_incl_reasoning", "out tok"), ("tokens.max_context", "max ctx")))
+            ("tokens.output_incl_reasoning", "out tok"), ("tokens.max_context", "max ctx"),
+            ("tokens.uncached_input", "uncached in"), ("tokens.cache_read", "cache read"),
+            ("tokens.cache_write", "cache write")))
         lines.append(f"pairs {cell['model']} {cell['task_id']} ({cell['delta']}, n={cell['n_pairs']}): "
                      f"median delta {shown}")
     return "\n".join(lines)

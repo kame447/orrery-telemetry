@@ -429,6 +429,41 @@ def test_pairs_null_when_a_side_is_null_and_bad_pairs_skipped(tmp_path):
     assert {s["pair_id"] for s in result["skipped"]} == {"p3", "p4"}
 
 
+def test_table_shows_observed_cache_and_uncached_tokens_without_filling_missing(tmp_path):
+    def record(pair_id, condition, counts):
+        rid = pair_id + condition
+        measured = {k: v for k, v in usage(*counts, 10).items() if v is not None}
+        return claude_run(tmp_path / rid, [assistant(8, rid, measured)],
+                          run_id=rid, condition=condition, pair_id=pair_id)
+    runs = [record("p1", "A", (0, 0, 0)), record("p1", "B", (0, 30, None)),
+            record("p2", "A", (None, 20, 0)), record("p2", "B", (10, None, None))]
+    result = analyze(runs, tmp_path)
+    groups = {group["condition"]: group["metrics"] for group in result["groups"]}
+    assert groups["A"]["tokens.cache_write"] == {"n": 2, "median": 0, "min": 0, "max": 0}
+    assert groups["B"]["tokens.cache_write"] == {"n": 0, "median": None, "min": None, "max": None}
+    assert [groups[label]["tokens.uncached_input"]["n"] for label in ("A", "B")] == [1, 2]
+    assert [groups[label]["tokens.cache_read"]["n"] for label in ("A", "B")] == [2, 1]
+    pairs, = result["pairs"]["medians"]
+    assert pairs["n_pairs"] == 2
+    assert pairs["metrics"]["tokens.uncached_input"] == {"n": 1, "median": 0}
+    assert pairs["metrics"]["tokens.cache_read"] == {"n": 1, "median": 30}
+    assert pairs["metrics"]["tokens.cache_write"] == {"n": 0, "median": None}
+
+    lines = ar.render_table(result).splitlines()
+    def cells(line):
+        return [part.strip() for part in line.split("  ") if part.strip()]
+    headers = cells(lines[0])
+    assert headers[headers.index("cum in") + 1:headers.index("api err")] == [
+        "uncached in", "cache read", "cache write"]
+    rows = {row["condition"]: row for line in lines[2:4]
+            for row in (dict(zip(headers, cells(line))),)}
+    columns = ("uncached in", "cache read", "cache write")
+    assert [rows["A"][column] for column in columns] == ["0 [0-0]", "10 [0-20]", "0 [0-0]"]
+    assert [rows["B"][column] for column in columns] == ["5 [0-10]", "30 [30-30]", "-"]
+    pair_line, = [line for line in lines if line.startswith("pairs m t (B - A, n=2):")]
+    assert pair_line.endswith("uncached in +0 (n=1), cache read +30 (n=1), cache write -")
+
+
 def test_coordination_tool_calls_are_split_from_task_tools(tmp_path):
     blocks = [tool_use(n, f"i{k}") for k, n in enumerate(
         ["Bash", "mcp__orrery-mail__send_message", "mcp__orrery_mail__fetch_inbox", "agentstack.x", "Edit"])]
@@ -439,6 +474,50 @@ def test_coordination_tool_calls_are_split_from_task_tools(tmp_path):
     assert run["total_including_subagents"]["task_tool_calls"]["value"] == 2
     table = ar.render_table(analyze([claude_run(tmp_path, [assistant(8, "r", usage(1, 0, 0, 1), blocks)])], tmp_path))
     assert "task tools" in table
+
+
+def test_table_counts_runs_with_unavailable_parent_or_total_metrics_once():
+    def observed(write_tokens):
+        scope = ar._scope_metrics({
+            "harness": "codex", "usage": [ar._usage_row(0, 0, write_tokens, 0, 0)],
+            "requests": 1, "tools": {}, "reasons": {}, "api_errors": None,
+        })
+        return {"startup_seconds": ar.ok(0), "work_seconds": ar.ok(0),
+                "tool_errors": ar.ok(0), **scope}
+
+    zero = observed(0)
+    missing = observed(None)
+    assert zero["tokens"]["cache_write"] == ar.ok(0)
+    assert missing["tokens"]["cache_write"] == ar.null("missing")
+    unsupported = ar._scope_null("unsupported")
+    assert unsupported["tokens"]["cache_write"] == ar.null("unsupported")
+    whole_missing = ar._scope_null("missing")
+    cases = [
+        (zero, zero, "parent_only", 0),  # no subagent file is needed
+        (missing, missing, "parent_only", 1),  # nested token, two scopes
+        (zero, whole_missing, "unavailable", 1),  # total-only missing
+        (zero, missing, "including_subagents", 1),  # total-only token
+        (zero, unsupported, "unavailable", 0),
+        ({**zero, "work_seconds": ar.null("invalid")}, zero, "parent_only", 1),
+        (missing, ar._scope_null("truncated"), "unavailable", 1),
+    ]
+    runs = []
+    for index, (parent, total, scope, expected) in enumerate(cases):
+        run = {
+            "run_id": str(index), "model": "m", "task_id": "t", "condition": "A",
+            "pair_id": None, "execution_mode": None, "success": None, "concurrent": False,
+            "metrics": parent, "total_including_subagents": total,
+            "scope": {"total": scope, "subagent_files": None},
+            "subagents": ar._scope_null("missing"),  # optional breakdown is not the table's scope
+        }
+        result = {"runs": [run], "groups": ar.summarize([run]), "pairs": ar.pair_deltas([run])}
+        before = json.dumps(result, sort_keys=True)
+        assert f"Runs with a null (non-unsupported) parent or total metric: {expected}" in ar.render_table(result)
+        assert json.dumps(result, sort_keys=True) == before
+        runs.append(run)
+
+    result = {"runs": runs, "groups": ar.summarize(runs), "pairs": ar.pair_deltas(runs)}
+    assert "Runs with a null (non-unsupported) parent or total metric: 5" in ar.render_table(result)
 
 
 def test_reasoning_tokens_per_harness(tmp_path):
