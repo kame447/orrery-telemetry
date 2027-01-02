@@ -1396,6 +1396,8 @@ def prepare_aggregate_manifest(result, evidence, *, result_sha256):
     def count(metric):
         if not isinstance(metric, dict):
             return null("missing") if metric is None else null("invalid")
+        if not {"value", "reason"} <= metric.keys():
+            return null("invalid")
         projected = {key: metric.get(key) for key in ("value", "reason")}
         try:
             _aggregate_count(projected)
