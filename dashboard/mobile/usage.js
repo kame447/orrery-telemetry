@@ -247,8 +247,49 @@
     const time = document.querySelector('#orbit-usage small');
     if (time) time.textContent = snapshot?.providers.some(entry=>entry.updating) ? 'Updating' : readTime.hidden ? '' : readTime.textContent;
   }
+  // Match the cockpit's estimated plan capacity (Plus = 1). This is a
+  // display unit, not an account identity, usage limit or routing decision.
+  const CODEX_PLAN_WEIGHTS = Object.freeze({plus:1, prolite:10, pro:20, promax:25, sci_plus:1});
+  const CODEX_PLAN_LABELS = Object.freeze({plus:'Plus', prolite:'Pro 100', pro:'Pro 200', promax:'Pro 500', sci_plus:'Researchers Plus'});
+  function codexCompactTotal(entries, now) {
+    const accounts = ['codex', 'codex:lab'].map(key => entries.filter(entry => entry.provider === key));
+    if (accounts.some(rows => rows.length !== 1)) return null;
+    const pair = accounts.map(rows => rows[0]);
+    const unknown = (detail, updating = false) => ({
+      percent: null, normalized: null, main: {state: 'unavailable'}, detail, updating,
+    });
+    if (pair.some(entry => entry.updating)) return unknown('Waiting for both accounts', true);
+    if (pair.some(entry => typeof entry.plan_type !== 'string' || !Object.hasOwn(CODEX_PLAN_WEIGHTS, entry.plan_type))) {
+      return unknown('Combined value unknown: plan not reported');
+    }
+    const known = pair.map(entry => (['available','stale'].includes(entry.status) && Array.isArray(entry.account_windows) ? entry.account_windows : [])
+      .filter(window => window && Number.isInteger(window.window_seconds) && window.window_seconds > 0
+        && Number.isFinite(window.remaining_percent) && window.remaining_percent >= 0 && window.remaining_percent <= 100
+        && ['available','stale'].includes(window.status) && Number.isFinite(window.observed_at)
+        && window.observed_at > 0 && window.observed_at <= now
+        && (window.resets_at == null || Number.isInteger(window.resets_at) && window.resets_at > now)));
+    const common = known[0].map(window => window.window_seconds).filter(seconds =>
+      known.every(windows => windows.filter(window => window.window_seconds === seconds).length === 1));
+    if (!common.length) return unknown('Combined value unknown: no shared account window');
+    const span = Math.max(...common);
+    const windows = known.map(rows => rows.find(window => window.window_seconds === span));
+    const weights = pair.map(entry => CODEX_PLAN_WEIGHTS[entry.plan_type]);
+    const weighted = windows.reduce((sum, window, i) => sum + window.remaining_percent * weights[i], 0);
+    const detail = 'estimated ' + duration(span) + ' combined capacity (largest plan = 100)'
+      + '; ' + pair.map((entry, i) => (i === 0 ? 'Default ' : 'lab ') + CODEX_PLAN_LABELS[entry.plan_type]
+        + (['sci_plus','promax'].includes(entry.plan_type) ? ' (assumed)' : '')).join(', ');
+    return {
+      percent: weighted / Math.max(...weights),
+      normalized: weighted / weights.reduce((sum, weight) => sum + weight, 0),
+      main: {state: windows.some(window => state(window, now) === 'stale') ? 'stale' : 'available',
+        observed_at: Math.min(...windows.map(window => window.observed_at))},
+      detail, updating: false,
+    };
+  }
+
   function render(showDetails = sheet.open) {
     if (!snapshot?.providers.length) {
+      left.clear();
       const message = snapshot === undefined ? 'Loading usage…' : 'Usage unavailable';
       if (readings.textContent !== message) readings.textContent = message;
       if (!readTime.hidden) readTime.hidden = true;
@@ -268,6 +309,7 @@
     left.clear();
     let oldest = Infinity, stale = false;
     const hasLab = snapshot.providers.some(entry => entry.provider === 'codex:lab');
+    const codexTotal = codexCompactTotal(snapshot.providers, now);
     for (const entry of snapshot.providers) {
       const [providerName, asset, alias] = providers[entry.provider];
       const account = entry.provider === 'codex' && hasLab ? 'Default' : alias;
@@ -279,47 +321,15 @@
       const main = binding || {...entry, state: state(entry, now)};
       const percent = binding?.remaining_percent ?? null;
       left.set(entry.provider, percent);
-      const value = entry.updating ? 'Updating' : main.state === 'unavailable' ? 'Unavailable'
-        : percent !== null ? Math.round(percent) + '%' : usd.format(entry.balance_usd);
-      let title = name + ' ' + value + (percent === null ? '' : ' remaining');
-      if (main.state !== 'unavailable') title += '. ' + observationLabel(main.state, main.observed_at, now);
-      if (entry.balance_available === false) title += '. Account unavailable';
-      let row = compactRows[rows.length];
-      if (row?.provider !== entry.provider || row.account !== account) {
-        const item = element('span', 'usage-compact');
-        item.dataset.provider = entry.provider;
-        const amount = element('b');
-        item.append(logo(asset));
-        if (account) item.append(element('small', '', account));
-        item.append(amount);
-        row = {provider: entry.provider, account, item, amount};
-      }
-      if (row.amount.textContent !== value) row.amount.textContent = value;
-      if (row.item.title !== title) row.item.title = title;
-      if (row.item.dataset.state !== main.state) row.item.dataset.state = main.state;
-      const item = row.item;
-      const pace = binding ? windowPacePct(binding, now, entry.provider) : null;
-      const tier = entry.balance_available === false ? 'low' : percent === null ? undefined
-        : pace === null || percent <= 20 ? remainingTier(percent) : paceTier(percent, pace);
-      if (item.dataset.usageTier !== tier) {
-        if (tier === undefined) delete item.dataset.usageTier;
-        else item.dataset.usageTier = tier;
-      }
-      if (pace !== null && !item.dataset.paceKnown) item.dataset.paceKnown = '1';
-      if (pace === null && item.dataset.paceKnown) delete item.dataset.paceKnown;
-      if (percent !== null && !entry.updating) {
-        if (main.state === 'available') {
-          const low = item.dataset.usageTier === 'low';
-          if (low && previousTier.get(entry.provider) === false && !sheet.open)
-            info?.setAttribute('data-low','');
-          previousTier.set(entry.provider, low);
-        }
-      }
-      rows.push(row);
-      labels.push(title);
-      if (main.state !== 'unavailable') {
-        oldest = Math.min(oldest, main.observed_at);
-        stale ||= main.state === 'stale';
+      const rawPace = binding ? windowPacePct(binding, now, entry.provider) : null;
+      const rawTier = entry.balance_available === false ? 'low' : percent === null ? undefined
+        : rawPace === null || percent <= 20 ? remainingTier(percent) : paceTier(percent, rawPace);
+      // Per-account limits and low reading notices retain their existing semantics.
+      if (percent !== null && !entry.updating && main.state === 'available') {
+        const low = rawTier === 'low';
+        if (low && previousTier.get(entry.provider) === false && !sheet.open)
+          info?.setAttribute('data-low','');
+        previousTier.set(entry.provider, low);
       }
       if (showDetails) {
         const providerReading = available.length ? {
@@ -327,6 +337,48 @@
           state: available.some(window => window.state === 'stale') ? 'stale' : 'available',
         } : main;
         sections.push(renderProvider(entry, now, name, asset, providerReading, windows, binding));
+      }
+      // The pair is one compact reading only. Do not replace the account details.
+      if (codexTotal && entry.provider === 'codex:lab') continue;
+      const combined = entry.provider === 'codex' ? codexTotal : null;
+      const compactAccount = combined ? null : account;
+      const compactName = combined ? providerName : name;
+      const compactMain = combined ? combined.main : main;
+      const compactPercent = combined ? combined.percent : percent;
+      const compactUpdating = combined ? combined.updating : entry.updating;
+      const value = compactUpdating ? 'Updating' : compactMain.state === 'unavailable' ? 'Unavailable'
+        : compactPercent !== null ? Math.round(compactPercent) + '%' : usd.format(entry.balance_usd);
+      let title = compactName + ' ' + value + (compactPercent === null ? '' : ' remaining');
+      if (combined) title += '. ' + combined.detail;
+      if (compactMain.state !== 'unavailable') title += '. ' + observationLabel(compactMain.state, compactMain.observed_at, now);
+      if (entry.balance_available === false) title += '. Account unavailable';
+      let row = compactRows[rows.length];
+      if (row?.provider !== entry.provider || row.account !== compactAccount) {
+        const item = element('span', 'usage-compact');
+        item.dataset.provider = entry.provider;
+        const amount = element('b');
+        item.append(logo(asset));
+        if (compactAccount) item.append(element('small', '', compactAccount));
+        item.append(amount);
+        row = {provider: entry.provider, account: compactAccount, item, amount};
+      }
+      if (row.amount.textContent !== value) row.amount.textContent = value;
+      if (row.item.title !== title) row.item.title = title;
+      if (row.item.dataset.state !== compactMain.state) row.item.dataset.state = compactMain.state;
+      const item = row.item;
+      const pace = combined ? null : rawPace;
+      const tier = combined ? (combined.normalized === null ? undefined : remainingTier(combined.normalized)) : rawTier;
+      if (item.dataset.usageTier !== tier) {
+        if (tier === undefined) delete item.dataset.usageTier;
+        else item.dataset.usageTier = tier;
+      }
+      if (pace !== null && !item.dataset.paceKnown) item.dataset.paceKnown = '1';
+      if (pace === null && item.dataset.paceKnown) delete item.dataset.paceKnown;
+      rows.push(row);
+      labels.push(title);
+      if (compactMain.state !== 'unavailable') {
+        oldest = Math.min(oldest, compactMain.observed_at);
+        stale ||= compactMain.state === 'stale';
       }
     }
     const hideReadTime = oldest === Infinity;
@@ -363,8 +415,10 @@
         throw new Error('Usage unavailable');
       }
       if (request !== controller) return;
-      snapshot = {...data, providers: data.providers.filter(entry =>
-        typeof entry?.provider === 'string' && Object.hasOwn(providers, entry.provider) && Array.isArray(entry.windows))};
+      const visible = data.providers.filter(entry =>
+        typeof entry?.provider === 'string' && Object.hasOwn(providers, entry.provider) && Array.isArray(entry.windows));
+      if (new Set(visible.map(entry => entry.provider)).size !== visible.length) throw new Error('Usage unavailable');
+      snapshot = {...data, providers: visible};
       receivedAt = {wall: Date.now(), mono: performance.now()};
       if (retry && snapshot.providers.some(entry => entry.updating)) {
         retryTimer = setTimeout(() => refresh(false), 2000);

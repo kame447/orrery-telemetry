@@ -422,11 +422,11 @@ def test_lab_quota_remains_separate_when_accounts_change() -> None:
     payload = {
         "server_time": 1000000, "fresh_seconds": 300,
         "providers": [
-            {"provider": "codex", "status": "available", "windows": [
+            {"provider": "codex", "status": "available", "plan_type": "prolite", "windows": [
                 {"window_seconds": 604800, "remaining_percent": 88, "observed_at": 999980,
                  "status": "available", "resets_at": 1100000},
             ]},
-            {"provider": "codex:lab", "status": "stale", "windows": [
+            {"provider": "codex:lab", "status": "stale", "plan_type": "plus", "windows": [
                 {"window_seconds": 18000, "remaining_percent": 0, "observed_at": 999500,
                  "status": "stale", "resets_at": 1001000},
                 {"window_seconds": 604800, "remaining_percent": 21, "observed_at": 999500,
@@ -439,22 +439,23 @@ def test_lab_quota_remains_separate_when_accounts_change() -> None:
             {"provider": "codex:private-example", "status": "unavailable", "windows": []},
         ],
     }
+    for entry in payload["providers"][:2]:
+        entry["account_windows"] = entry["windows"]
     assert _run_usage_node(json.dumps(payload), """
         const strip = byId.get('usage-strip'), rows = byId.get('usage-readings');
-        assert.equal(rows.children.length, 3);
-        const [primary, lab] = rows.children;
-        function unaffected(claudeIndex) {
-            const currentDefault = rows.children[0], currentClaude = rows.children[claudeIndex];
-            assert.equal(currentDefault.querySelector('b').textContent, '88%');
-            assert.equal(currentDefault.dataset.state, 'available');
-            assert.equal(currentClaude.querySelector('b').textContent, '73%');
-            assert.equal(currentClaude.dataset.state, 'available');
+        assert.equal(rows.children.length, 2); // one compact Codex reading, one Claude
+        const [combined, claude] = rows.children;
+        function unaffected() {
+            assert.equal(rows.children[1].querySelector('b').textContent, '73%');
+            assert.equal(rows.children[1].dataset.state, 'available');
         }
-        unaffected(2);
-        assert.equal(lab.querySelector('b').textContent, '0%');
-        assert.equal(lab.dataset.state, 'stale');
-        assert.ok(strip.getAttribute('aria-label').includes('Codex · Default 88% remaining'));
-        assert.ok(strip.getAttribute('aria-label').includes('Codex · lab 0% remaining. Stale'));
+        unaffected();
+        assert.equal(combined.querySelector('b').textContent, '90%');
+        assert.equal(combined.dataset.state, 'stale');
+        assert.match(combined.title, /largest plan = 100/);
+        assert.match(strip.getAttribute('aria-label'), /Codex 90% remaining.*Stale/);
+        assert.equal(api.remaining('codex'), 88);
+        assert.equal(api.remaining('codex:lab'), 0);
         strip.click();
         assert.equal(details.children.length, 3);
         assert.equal(details.children[0].querySelector('h3').textContent, 'Codex · Default');
@@ -465,16 +466,80 @@ def test_lab_quota_remains_separate_when_accounts_change() -> None:
         const refresh = async () => { documentListeners.visibilitychange(); await settled(); };
         payload.providers[1] = {provider: 'codex:lab', status: 'unavailable', windows: []};
         await refresh();
-        assert.equal(rows.children[0], primary);
-        unaffected(2);
-        assert.equal(lab.querySelector('b').textContent, 'Unavailable');
+        assert.equal(rows.children[0], combined);
+        unaffected();
+        assert.equal(combined.querySelector('b').textContent, 'Unavailable');
+        assert.equal(api.remaining('codex'), 88);
+        assert.equal(api.remaining('codex:lab'), null);
         assert.equal(details.children[1].querySelector('.usage-window'), null);
         payload.providers.splice(1, 1);
         await refresh();
         assert.equal(rows.children.length, 2);
-        unaffected(1);
+        unaffected();
+        assert.equal(rows.children[0].querySelector('b').textContent, '88%');
+        assert.equal(rows.children[0].dataset.state, 'available');
         assert.equal(details.children[0].querySelector('h3').textContent, 'Codex');
         assert.doesNotMatch(strip.getAttribute('aria-label'), /Default|lab|private-example/);
+        return true;
+        """) is True
+
+
+def test_codex_compact_capacity_uses_reported_plans_and_shared_account_windows() -> None:
+    payload = {"server_time": 1000000, "fresh_seconds": 300, "providers": []}
+    assert _run_usage_node(json.dumps(payload), """
+        const rows = byId.get('usage-readings');
+        function reading(provider, plan, percent, span = 604800, accountPercent = percent) {
+            const window = {window_seconds: span, remaining_percent: percent,
+                observed_at: 999980, status: 'available', resets_at: 1100000};
+            return {provider, status: 'available', plan_type: plan,
+                windows:[window], account_windows:[{...window, remaining_percent: accountPercent}]};
+        }
+        const refresh = async () => { documentListeners.visibilitychange(); await settled(); };
+        for (const [first, second, pct, accountPct, expected] of [
+            ['prolite','plus',79,79,'89%'],
+            ['pro','plus',79,79,'84%'],
+            ['plus','prolite',79,79,'108%'],
+            ['pro','pro',79,79,'179%'],
+            ['prolite','plus',78.46,78.5,'89%'],
+            ['prolite','plus',79.44,79.4,'89%'],
+            ['prolite','plus',79.46,79.5,'90%'],
+            ['prolite','plus',0,0,'10%'],
+            ['prolite','plus',100,100,'110%'],
+            ['prolite',undefined,79,79,'Unavailable'],
+            ['prolite','private-plan',79,79,'Unavailable'],
+        ]) {
+            payload.providers = [reading('codex',first,pct,604800,accountPct), reading('codex:lab',second,100)];
+            await refresh();
+            assert.equal(rows.children.length,1);
+            assert.equal(rows.children[0].querySelector('b').textContent,expected);
+            assert.equal(api.remaining('codex'),pct);
+            assert.equal(api.remaining('codex:lab'),100);
+        }
+        payload.providers = [reading('codex','prolite',79), reading('codex:lab','plus',100,18000)];
+        // A matching supplementary detail cannot establish an account window.
+        payload.providers[1].windows = payload.providers[0].windows;
+        await refresh();
+        assert.equal(rows.children[0].querySelector('b').textContent,'Unavailable');
+        payload.providers = [reading('codex','prolite',79), reading('codex:lab','plus',100)];
+        payload.providers[1].account_windows[0].resets_at = 1000000;
+        await refresh();
+        assert.equal(rows.children[0].querySelector('b').textContent,'Unavailable');
+        assert.equal(api.remaining('codex:lab'),100);
+        payload.providers[0].account_windows.push(reading('codex','prolite',50,18000).account_windows[0]);
+        payload.providers[1].account_windows.push(reading('codex:lab','plus',20,18000).account_windows[0]);
+        await refresh();
+        assert.equal(rows.children[0].querySelector('b').textContent,'52%');
+        payload.providers = [reading('codex','prolite',79), reading('codex:lab','plus',100)];
+        payload.providers[1].updating = true;
+        await refresh();
+        assert.equal(rows.children[0].querySelector('b').textContent,'Updating');
+        payload.providers = [reading('codex','prolite',79)];
+        await refresh();
+        assert.equal(rows.children[0].querySelector('b').textContent,'79%');
+        payload.providers.push(reading('codex','pro',100));
+        await refresh();
+        assert.equal(rows.textContent,'Usage unavailable');
+        assert.equal(api.remaining('codex'),null);
         return true;
         """) is True
 

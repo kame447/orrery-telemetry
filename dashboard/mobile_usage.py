@@ -7,6 +7,7 @@ import re
 
 # Fixed phone keys only: never pass through arbitrary named-account IDs.
 _CODEX_PROVIDERS = ('codex', 'codex:lab')
+_CODEX_PLANS = frozenset(('plus', 'prolite', 'pro', 'promax', 'sci_plus'))
 PROVIDERS = ('claude', *_CODEX_PROVIDERS, 'antigravity', 'opencode-go', 'dsh')
 FRESH_SECONDS = 300
 _MAX_EPOCH = 253402300799  # Last second of 9999, within JavaScript Date range.
@@ -63,6 +64,28 @@ def _windows(provider, rows, observed, stale, now):
     return [by_duration[duration][1] for duration in durations[:12]]
 
 
+def _codex_account_windows(provider, rows, observed, stale, now):
+    # Account limits only; do not reveal provider-supplied IDs or labels, or
+    # substitute a fresh supplementary bucket for a previous ordinary one.
+    ordinary = [row for row in rows if isinstance(row, dict)
+                and type(row.get('window_seconds')) is int
+                and 0 < row['window_seconds'] <= 366 * 86400
+                and row['window_seconds'] % 60 == 0
+                and row.get('id') == f"codex-{row['window_seconds'] // 60}m"] if isinstance(rows, list) else []
+    counts = {}
+    for row in ordinary:
+        duration = row['window_seconds']
+        counts[duration] = counts.get(duration, 0) + 1
+    projected = _windows(provider, [row for row in ordinary if counts[row['window_seconds']] == 1],
+                         observed, stale, now)
+    # Cockpit rounds the Telemetry bucket to one decimal before combining.
+    # Only the aggregate's projection follows that convention.
+    for window in projected:
+        if window['remaining_percent'] is not None:
+            window['remaining_percent'] = round(float(window['remaining_percent']), 1)
+    return projected
+
+
 def _provider(provider, raw, now):
     reading = {'provider': provider, 'status': 'unavailable', 'windows': []}
     if provider in _CODEX_PROVIDERS and raw.get('reason') == 'refresh_in_progress':
@@ -85,6 +108,11 @@ def _provider(provider, raw, now):
         return reading
     windows = _windows(provider, raw.get('buckets'), observed, stale, now)
     reading['windows'] = windows
+    if provider in _CODEX_PROVIDERS:
+        plan = raw.get('plan_type')
+        if isinstance(plan, str) and plan in _CODEX_PLANS:
+            reading['plan_type'] = plan
+        reading['account_windows'] = _codex_account_windows(provider, raw.get('buckets'), observed, stale, now)
     if any(window['status'] == 'available' for window in windows):
         reading['status'] = 'available'
     elif any(window['status'] == 'stale' for window in windows):

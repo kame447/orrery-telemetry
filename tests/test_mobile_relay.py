@@ -216,6 +216,39 @@ def test_reader_serves_24_parallel_asset_requests():
                 assert response.read()
 
 
+def test_codex_compact_projection_keeps_only_reported_plan_and_ordinary_windows():
+    from dashboard.mobile_usage import project
+    now = 1000000
+    def row(provider, plan, buckets):
+        return dict(provider=provider, status='ok', observed_at=now, plan_type=plan, buckets=buckets)
+    def window(bucket, percent, **extra):
+        return dict(id=bucket, label='private@example.test', window_seconds=604800,
+                    remaining_percent=percent, observed_at=now - 1, **extra)
+    raw = {'providers': [
+        row('codex', 'prolite', [window('codex-10080m', 79, value_status='previous'),
+                               window('extra-10080m', 10)]),
+        row('codex:lab', 'plus', [window('codex-10080m', 100)]),
+    ]}
+    before = json.dumps(raw)
+    primary, lab = project(raw, now=now)['providers']
+    assert primary['plan_type'] == 'prolite' and lab['plan_type'] == 'plus'
+    assert primary['windows'][0]['remaining_percent'] == 10  # unchanged account detail choice
+    assert primary['account_windows'][0]['remaining_percent'] == 79
+    assert primary['account_windows'][0]['status'] == 'stale'
+    assert lab['account_windows'][0]['remaining_percent'] == 100
+    assert 'private@example.test' not in json.dumps([primary, lab])
+    assert json.dumps(raw) == before
+    raw['providers'][0]['buckets'] = [window('codex-10080m', 78.46)]
+    primary = project(raw, now=now)['providers'][0]
+    assert primary['windows'][0]['remaining_percent'] == 78.46
+    assert primary['account_windows'][0]['remaining_percent'] == 78.5
+    raw['providers'][0]['buckets'].append(window('codex-10080m', 20, resets_at=now + 100))
+    assert project(raw, now=now)['providers'][0]['account_windows'] == []
+    for invalid in ('private@example.test', 'unknown-plan', ['plus'], None):
+        raw['providers'][1]['plan_type'] = invalid
+        assert 'plan_type' not in project(raw, now=now)['providers'][1]
+
+
 def test_usage_projects_only_public_readings_through_the_owner_route():
     now = int(time.time())
     private = 'account@example.test'
@@ -286,11 +319,17 @@ def test_usage_projects_only_public_readings_through_the_owner_route():
             claude, codex, lab, antigravity, go, dsh = payload['providers']
             assert codex['provider'] == 'codex'
             assert lab == dict(provider='codex:lab', status='available', windows=[
-                dict(window_seconds=18000, status='available', observed_at=now - 10,
-                     resets_at=None, remaining_percent=72),
-                dict(window_seconds=604800, status='stale', observed_at=now - 10,
-                     resets_at=None, remaining_percent=0),
-            ])
+                 dict(window_seconds=18000, status='available', observed_at=now - 10,
+                      resets_at=None, remaining_percent=72),
+                 dict(window_seconds=604800, status='stale', observed_at=now - 10,
+                      resets_at=None, remaining_percent=0),
+             ], account_windows=[
+                 dict(window_seconds=18000, status='available', observed_at=now - 10,
+                      resets_at=None, remaining_percent=72),
+                 dict(window_seconds=604800, status='stale', observed_at=now - 10,
+                      resets_at=None, remaining_percent=0),
+             ])
+            assert codex['account_windows'] == []  # arbitrary IDs are not account windows
             assert claude['windows'] == [
                 dict(window_seconds=18000, status='available', observed_at=now - 20,
                      resets_at=now + 300, remaining_percent=64),

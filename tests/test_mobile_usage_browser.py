@@ -175,14 +175,21 @@ def test_usage_identifies_default_and_lab_in_strip_and_sheet(phone):
         dict(provider=provider, status='available', windows=[
             dict(window_seconds=604800, remaining_percent=percent, status='available',
                  observed_at=now - 20, resets_at=now + 500_000),
-        ]) for provider, percent in (('claude', 73), ('codex', 88), ('codex:lab', 27), ('antigravity', 44))
+        ]) for provider, percent in (('claude', 73), ('codex', 79), ('codex:lab', 100), ('antigravity', 44))
     ] + [dict(provider='dsh', status='available', windows=[], balance_usd='1.98',
               balance_available=True, observed_at=now - 35)])
+    for entry in fixture['usage']['providers']:
+        if entry['provider'] in ('codex', 'codex:lab'):
+            entry['plan_type'] = 'prolite' if entry['provider'] == 'codex' else 'plus'
+            entry['account_windows'] = entry['windows']
     js('location.reload()')
-    wait("document.querySelector('#usage-readings')?.innerText.includes('88%')")
+    wait("document.querySelector('#usage-readings')?.innerText.includes('89%')")
     assert js("""Array.from(document.querySelectorAll('.usage-compact'), row => [
         row.querySelector('small')?.innerText, row.querySelector('b').innerText
-    ])""") == [[None, '73%'], ['Default', '88%'], ['lab', '27%'], [None, '44%'], [None, '$1.98']]
+    ])""") == [[None, '73%'], [None, '89%'], [None, '44%'], [None, '$1.98']]
+    assert js("document.querySelector('.usage-compact[data-provider=codex]').title.includes('largest plan = 100')")
+    assert js("OrreryMobileUsage.remaining('codex')") == 79
+    assert js("OrreryMobileUsage.remaining('codex:lab')") == 100
     assert js("""(() => {
         const strip = document.querySelector('#usage-strip').getBoundingClientRect();
         return document.body.scrollWidth === innerWidth && [...document.querySelectorAll('.usage-compact')]
@@ -191,4 +198,4 @@ def test_usage_identifies_default_and_lab_in_strip_and_sheet(phone):
     js("document.getElementById('usage-strip').click()")
     assert js("""Array.from(document.querySelectorAll('.usage-provider'), section => [
         section.querySelector('h3').innerText, section.querySelector('.is-binding .usage-window-pct')?.innerText
-    ]).slice(1, 3)""") == [['Codex · Default', '88%'], ['Codex · lab', '27%']]
+    ]).slice(1, 3)""") == [['Codex · Default', '79%'], ['Codex · lab', '100%']]
