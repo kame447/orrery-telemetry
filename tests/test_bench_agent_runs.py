@@ -422,6 +422,43 @@ def test_agy_step_without_usage_is_null_not_zero(tmp_path):
     assert val(run, "tool_calls_total") == (0, None)
 
 
+@pytest.mark.parametrize("case", ["empty", "input-only", "non-model-planner", "model-error-only", "after-window"])
+def test_agy_unobserved_requests_are_missing_not_zero(tmp_path, case):
+    user = agy_step(0, "USER_INPUT", 3, None, source="USER_EXPLICIT")
+    steps = [] if case == "empty" else [user]
+    options = {}
+    if case == "non-model-planner":
+        steps.append(agy_step(1, sec=4, source="USER_EXPLICIT"))
+    elif case == "model-error-only":
+        steps.append(agy_step(1, "GENERIC", 4, None, status="ERROR"))
+    elif case == "after-window":
+        options["report_sent_at"] = ts(6)
+        steps += [agy_step(2, "USER_INPUT", 7, None, source="USER_EXPLICIT"),
+                  agy_step(3, sec=8)]
+    run = one(agy_run(tmp_path, steps, **options), tmp_path)
+    assert run["binding"]["status"] == "bound"
+    assert "agy_usage_missing" in run["warnings"]
+    assert run["scope"]["total"] == "parent_only"
+    for scope in (run["metrics"], run["total_including_subagents"]):
+        assert scope["model_requests"] == ar.null("missing")
+        assert all(value == ar.null("missing") for value in scope["tokens"].values())
+        assert scope["tool_calls_total"] == ar.ok(0)
+    assert run["metrics"]["tool_errors"] == ar.ok(1 if case == "model-error-only" else 0)
+    if case == "after-window":
+        assert run["window"] == {"end_rule": "first_inbound_input_after_report_sent_at",
+                                 "records_excluded_after_window": 2}
+
+
+def test_agy_observed_zero_usage_is_a_request(tmp_path):
+    run = one(agy_run(tmp_path, [agy_step(0, usage_=(0, 0), out=0)]), tmp_path)
+    assert run["warnings"] == []
+    for scope in (run["metrics"], run["total_including_subagents"]):
+        assert scope["model_requests"] == ar.ok(1)
+        assert scope["tokens"]["cumulative_input"] == ar.ok(0)
+        assert scope["tokens"]["cache_read"] == ar.ok(0)
+        assert scope["tokens"]["output"] == ar.ok(0)
+
+
 @pytest.mark.parametrize("bad", [True, -1, 1.0, "5", [], {}])
 def test_agy_malformed_cache_read_never_becomes_numeric(bad):
     records = [agy_step(2, usage_=(100, 0), out=20),

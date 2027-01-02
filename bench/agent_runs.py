@@ -558,6 +558,9 @@ def collect_agy(reader, session_id, path, cutoff=None, until=None):
     if planner_without_usage:
         out["reasons"].update(model_requests="missing", tokens="missing")
         out["warnings"].append(f"planner_steps_without_usage:{planner_without_usage}")
+    elif not out["usage"]:
+        out["reasons"]["model_requests"] = "missing"
+        out["warnings"].append("agy_usage_missing")
     return out
 
 
