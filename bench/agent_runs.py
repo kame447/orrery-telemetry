@@ -83,7 +83,7 @@ def _int(value):
 
 # --------------------------------------------------------------------- manifest
 
-def load_manifest(path):
+def load_manifest(path, *, strict=False):
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as handle:
@@ -95,7 +95,18 @@ def load_manifest(path):
     if len(raw) > MAX_MANIFEST:
         raise ManifestError("manifest is too large")
     try:
-        return json.loads(raw)
+        if not strict:
+            return json.loads(raw)
+        def unique_pairs(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ManifestError("duplicate aggregate JSON key")
+                result[key] = value
+            return result
+        def reject_constant(_value):
+            raise ManifestError("nonfinite aggregate JSON value")
+        return json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
     except (ValueError, RecursionError):
         raise ManifestError("manifest is not valid JSON") from None
 
@@ -964,9 +975,235 @@ def write_json(path, data):
         handle.write("\n")
 
 
+# -------------------------------------------------------- supplied aggregates
+AGGREGATE_SCHEMA = "paired_agent_usage_v1"
+AGGREGATE_PHASES = ("A", "B", "C1", "C2", "C3", "D")
+AGGREGATE_TRANSITIONS = tuple(zip(AGGREGATE_PHASES, AGGREGATE_PHASES[1:]))
+AGGREGATE_METRICS = ("request_observations", "physical_requests", "input_tokens",
+                     "cache_read_tokens", "cache_write_recorded_tokens",
+                     "cache_write_provider_tokens", "output_tokens")
+AGGREGATE_SHARED = ("fixture_sha256", "oracle_sha256", "settings_sha256",
+                    "account_sha256", "collector_sha256", "prompt_sha256", "window_sha256")
+AGGREGATE_PER_RUN = ("run_sha256", "launch_sha256", "session_sha256",
+                     "source_sha256", "effective_tools_sha256",
+                     "effective_context_sha256", "revision_sha256")
+AGGREGATE_ENUMS = {
+    "origin": ("synthetic", "authorized_aggregate"),
+    "source_status": ("complete", "incomplete", "unknown"),
+    "surface": ("direct_parentless", "direct_narrow", "bridge_narrow", "unknown"),
+    "scope": ("parent_only", "including_subagents", "unknown"),
+    "cache_stratum": ("cold", "warm", "unknown"),
+    "request_basis": ("physical_receipts", "claude_request_ids", "codex_usage_advances",
+                      "agy_planner_steps", "unknown"),
+    "provider_write_basis": ("provider_usage_receipts", "unknown"),
+    "input_basis": ("includes_cache", "uncached", "raw_provider", "unknown"),
+    "output_basis": ("includes_reasoning", "raw_provider", "unknown"),
+    "start_source": ("api-request", "first_assistant_record", "task_started",
+                     "first_step", "provider_receipt", "unknown"),
+}
+AGGREGATE_NULL_REASONS = (*REASONS, "unverified", "not_measured")
+_AGGREGATE_LABEL = re.compile(r"[A-Za-z0-9_.:-]{1,80}\Z")
+_AGGREGATE_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _aggregate_shape(value, fields):
+    if type(value) is not dict or set(value) != set(fields):
+        raise ManifestError("aggregate report has an invalid object shape")
+
+
+def _aggregate_count(value):
+    _aggregate_shape(value, ("value", "reason"))
+    number, reason = value["value"], value["reason"]
+    if number is None:
+        if type(reason) is not str or reason not in AGGREGATE_NULL_REASONS:
+            raise ManifestError("aggregate missing metric needs a fixed reason")
+    elif not (_int(number) and number <= 2**53 - 1 and reason is None):
+        raise ManifestError("aggregate metric must be an exact nonnegative count or null")
+
+
+def _aggregate_arm(arm, phase):
+    if arm is None:
+        return
+    _aggregate_shape(arm, ("phase", "harness", "model", "effort", "provenance",
+                           "quality", "metrics", *AGGREGATE_ENUMS))
+    if arm["phase"] != phase or arm["harness"] not in HARNESSES:
+        raise ManifestError("aggregate phase or harness is invalid")
+    for key in ("model", "effort"):
+        value = arm[key]
+        if value is not None and (type(value) is not str or not _AGGREGATE_LABEL.fullmatch(value)):
+            raise ManifestError("aggregate model/effort label is invalid")
+    for key, choices in AGGREGATE_ENUMS.items():
+        if type(arm[key]) is not str or arm[key] not in choices:
+            raise ManifestError("aggregate evidence definition is invalid")
+    observed_basis = {"claude-code": "claude_request_ids", "codex": "codex_usage_advances",
+                      "agy": "agy_planner_steps"}[arm["harness"]]
+    if arm["request_basis"] not in (observed_basis, "physical_receipts", "unknown"):
+        raise ManifestError("aggregate request basis does not match harness")
+    proof = arm["provenance"]
+    _aggregate_shape(proof, (*AGGREGATE_SHARED, *AGGREGATE_PER_RUN))
+    for value in proof.values():
+        if value is not None and (type(value) is not str or not _AGGREGATE_DIGEST.fullmatch(value)):
+            raise ManifestError("aggregate provenance must be an opaque digest or null")
+    metrics = arm["metrics"]
+    _aggregate_shape(metrics, AGGREGATE_METRICS)
+    for value in metrics.values():
+        _aggregate_count(value)
+    if (arm["request_basis"] != "physical_receipts"
+            and metrics["physical_requests"]["value"] is not None):
+        raise ManifestError("request observations do not prove physical requests")
+    if (arm["request_basis"] == "physical_receipts"
+            and all(metrics[key]["value"] is not None for key in
+                    ("physical_requests", "request_observations"))
+            and metrics["physical_requests"]["value"] != metrics["request_observations"]["value"]):
+        raise ManifestError("physical request observations conflict")
+    if metrics["cache_write_provider_tokens"]["value"] is not None and (
+            arm["provider_write_basis"] != "provider_usage_receipts"
+            or arm["source_status"] != "complete" or proof["source_sha256"] is None):
+        raise ManifestError("provider cache write needs declared provider usage receipts")
+    quality = arm["quality"]
+    _aggregate_shape(quality, ("tests_passed", "tests_total", "missing_changes",
+                               "extra_changes", "unknown_hold", "oracle_confirmed"))
+    for key in ("tests_passed", "tests_total", "missing_changes", "extra_changes"):
+        if quality[key] is not None and not (_int(quality[key]) and quality[key] <= 2**53 - 1):
+            raise ManifestError("aggregate quality count is invalid")
+    if (quality["tests_passed"] is not None and quality["tests_total"] is not None
+            and quality["tests_passed"] > quality["tests_total"]):
+        raise ManifestError("aggregate quality counts conflict")
+    if (quality["unknown_hold"] is not None and type(quality["unknown_hold"]) is not bool
+            or type(quality["oracle_confirmed"]) is not bool):
+        raise ManifestError("aggregate quality witness is invalid")
+
+
+def _aggregate_pair_status(before, after, after_phase):
+    if after_phase == "C3":
+        if before is not None and after is not None and before["surface"] != after["surface"]:
+            return "hold_incomparable"
+        surface = (after or before or {}).get("surface")
+        if surface in ("direct_narrow", "bridge_narrow"):
+            return "not_applicable"
+    if before is None or after is None:
+        return "not_measured"
+    if after_phase == "D":
+        return "hold_native_unimplemented"
+    if any(arm["source_status"] != "complete" for arm in (before, after)):
+        return "hold_source_incomplete"
+    # Unverified provider write is an unavailable metric, not a reason to
+    # suppress otherwise comparable observed counts. Compare its basis below.
+    common = ("harness", "model", "effort", *(k for k in AGGREGATE_ENUMS if k != "provider_write_basis"))
+    if any(before[k] is None or after[k] is None or before[k] == "unknown"
+           or after[k] == "unknown" for k in common):
+        return "hold_missing_provenance"
+    if any(before[k] != after[k] for k in common):
+        return "hold_incomparable"
+    a, b = before["provenance"], after["provenance"]
+    if any(value is None for proof in (a, b) for value in proof.values()):
+        return "hold_missing_provenance"
+    if any(a[key] != b[key] for key in AGGREGATE_SHARED):
+        return "hold_incomparable"
+    if any(a[key] == b[key] for key in ("run_sha256", "launch_sha256", "session_sha256")):
+        return "hold_reused_run"
+    for arm in (before, after):
+        if arm["quality"] != {"tests_passed": 7, "tests_total": 7, "missing_changes": 0,
+                              "extra_changes": 0, "unknown_hold": True, "oracle_confirmed": True}:
+            return "hold_quality"
+    return "synthetic_comparable" if before["origin"] == "synthetic" else "supplied_comparable"
+
+
+def analyze_aggregate_report(manifest):
+    """Compare explicitly supplied anonymous arms, never open a transcript.
+
+    Source identities, verification flags and digests are declarations from the
+    caller, not independently authenticated provider receipts or billed usage.
+    """
+    _aggregate_shape(manifest, ("schema", "pairs"))
+    pairs = manifest["pairs"]
+    if manifest["schema"] != AGGREGATE_SCHEMA or type(pairs) is not list or not 1 <= len(pairs) <= MAX_RUNS:
+        raise ManifestError("aggregate report schema or pair count is invalid")
+    result, seen_pairs = [], set()
+    seen_identities = {key: {} for key in ("run_sha256", "launch_sha256", "session_sha256")}
+    aliases = {"model": {}, "effort": {}}
+
+    def redacted_arm(arm):
+        if arm is None:
+            return None
+        public = {key: arm[key] for key in ("phase", "harness", "model", "effort",
+                                             "quality", "metrics", *AGGREGATE_ENUMS)}
+        public["missing_provenance"] = sorted(key for key, value in arm["provenance"].items()
+                                              if value is None)
+        for kind, labels in aliases.items():
+            if arm[kind] is not None:
+                public[kind] = labels.setdefault(arm[kind], f"{kind}-{len(labels) + 1}")
+        return public
+
+    for pair in pairs:
+        _aggregate_shape(pair, ("pair_id", "before_phase", "after_phase", "before", "after"))
+        ident = pair["pair_id"]
+        if type(ident) is not str or not _AGGREGATE_LABEL.fullmatch(ident) or ident in seen_pairs:
+            raise ManifestError("aggregate pair identity is invalid or repeated")
+        seen_pairs.add(ident)
+        if (pair["before_phase"], pair["after_phase"]) not in AGGREGATE_TRANSITIONS:
+            raise ManifestError("aggregate phases are not a declared adjacent comparison")
+        a, b = pair["before"], pair["after"]
+        for arm, phase in ((a, pair["before_phase"]), (b, pair["after_phase"])):
+            _aggregate_arm(arm, phase)
+            if arm is not None:
+                for key, identities in seen_identities.items():
+                    ident = arm["provenance"][key]
+                    if ident is not None:
+                        if ident in identities and identities[ident] != arm:
+                            raise ManifestError("conflicting aggregate run, launch or session identity")
+                        identities[ident] = arm  # Exact arm can be the reference for the next pair.
+        status = _aggregate_pair_status(a, b, pair["after_phase"])
+        deltas, delta_percent = {}, {}
+        for key in AGGREGATE_METRICS:
+            left = a["metrics"][key]["value"] if a is not None else None
+            right = b["metrics"][key]["value"] if b is not None else None
+            comparable = status in ("synthetic_comparable", "supplied_comparable")
+            if key == "cache_write_provider_tokens" and a is not None and b is not None:
+                comparable = comparable and a["provider_write_basis"] == b["provider_write_basis"]
+            deltas[key] = right - left if comparable and left is not None and right is not None else None
+            delta_percent[key] = (round(100 * deltas[key] / left, 6)
+                                  if deltas[key] is not None and left > 0 else None)
+        result.append({"pair_index": len(result) + 1,
+                       "before_phase": pair["before_phase"], "after_phase": pair["after_phase"],
+                       "before": redacted_arm(a), "after": redacted_arm(b),
+                       "status": status, "deltas": deltas, "delta_percent": delta_percent})
+    return {"schema": AGGREGATE_SCHEMA, "evidence": "caller_supplied_only", "pairs": result}
+
+
+def render_aggregate_report(result):
+    lines = ["Supplied anonymous aggregates only; no transcript, model or billed-usage verification."]
+    for pair in result["pairs"]:
+        a, b = pair["before"], pair["after"]
+        arm = a or b or {}
+        lines.append(f"pair {pair['pair_index']} {arm.get('harness', '-')} {arm.get('model') or '-'} "
+                     f"{pair['before_phase']} -> {pair['after_phase']}: {pair['status']}")
+        for key in AGGREGATE_METRICS:
+            def shown(value):
+                if value is None:
+                    return "not_measured"
+                metric = value["metrics"][key]
+                return str(metric["value"]) if metric["value"] is not None else metric["reason"]
+            delta = pair["deltas"][key]
+            percent = pair["delta_percent"][key]
+            suffix = f" ({percent:+g}%)" if percent is not None else ""
+            lines.append(f"  {key}: {shown(a)} -> {shown(b)}; delta {delta if delta is not None else '-'}{suffix}")
+        for arm in (a, b):
+            if arm is not None:
+                q = arm["quality"]
+                lines.append(f"  {arm['phase']} quality {q['tests_passed']}/{q['tests_total']}, "
+                             f"missing/extra {q['missing_changes']}/{q['extra_changes']}, "
+                             f"unknown HOLD {q['unknown_hold']}, confirmed {q['oracle_confirmed']}; "
+                             f"{arm['origin']}, {arm['source_status']}, {arm['scope']}, {arm['cache_stratum']}; "
+                             f"request/input/output basis {arm['request_basis']}/{arm['input_basis']}/{arm['output_basis']}; "
+                             f"provider-write basis {arm['provider_write_basis']}")
+    return "\n".join(lines)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("manifest")
+    parser.add_argument("--aggregate-report", action="store_true", help="report supplied anonymous pairs without opening transcripts")
     parser.add_argument("--json", action="store_true", help="print the full JSON result instead of the table")
     parser.add_argument("--out", help="also write the JSON result here (the only file this tool writes)")
     parser.add_argument("--max-bytes", type=int, default=MAX_BYTES, help="read cap per transcript")
@@ -976,8 +1213,13 @@ def main(argv=None):
     if args.max_bytes <= 0:
         parser.error("--max-bytes must be positive")
     try:
-        result = analyze_manifest(load_manifest(args.manifest), home=args.home, max_bytes=args.max_bytes,
-                                  execution_mode=args.execution_mode)
+        if args.aggregate_report:
+            if args.home is not None or args.execution_mode is not None or args.max_bytes != MAX_BYTES:
+                parser.error("transcript options do not apply to --aggregate-report")
+            result = analyze_aggregate_report(load_manifest(args.manifest, strict=True))
+        else:
+            result = analyze_manifest(load_manifest(args.manifest), home=args.home, max_bytes=args.max_bytes,
+                                      execution_mode=args.execution_mode)
     except ManifestError as error:
         print(f"agent_runs: {error}", file=sys.stderr)
         return 2
@@ -991,7 +1233,7 @@ def main(argv=None):
         json.dump(result, sys.stdout, ensure_ascii=False, indent=2, sort_keys=True)
         sys.stdout.write("\n")
     else:
-        print(render_table(result))
+        print(render_aggregate_report(result) if args.aggregate_report else render_table(result))
     return 0
 
 

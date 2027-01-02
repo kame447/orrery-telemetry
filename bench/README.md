@@ -204,6 +204,73 @@ python bench/agent_runs.py manifest.json --json --out result.json
 python bench/agent_runs.py manifest.json --execution-mode seq_AB
 ```
 
+### Paired supplied-aggregate report (no transcripts or model calls)
+
+Use the same instrument with an explicit anonymous aggregate file:
+
+```bash
+python bench/agent_runs.py aggregate.json --aggregate-report
+python bench/agent_runs.py aggregate.json --aggregate-report --json
+```
+
+The top-level object is `{"schema":"paired_agent_usage_v1","pairs":[...]}`.
+Each pair contains an opaque `pair_id`, `before_phase`, `after_phase`,
+and `before`/`after` arm (or null for a run not measured). Output replaces
+pair/model/effort labels with local ordinals and omits provenance digests;
+only names of missing provenance fields are shown. Ordinals are not stable across reports.
+Explicit adjacent
+phases are A (original), B (previous self-optimization), C1 (short long-Mail
+preview), C2 (targeted fetch), C3 (parentless description), D (native transport,
+not implemented). These are not provider rankings. C3 is not applicable to
+narrow surfaces. Missing arms never count as zero.
+
+An arm supplies the following **anonymous declarations**, with exact names:
+- `phase`, `harness` (claude-code/codex/agy), `model`, `effort` (bounded
+  canonical labels or null), `origin` (synthetic/authorized_aggregate),
+  `source_status` (complete/incomplete/unknown);
+- `surface` (direct_parentless/direct_narrow/bridge_narrow/unknown),
+  `scope` (parent_only/including_subagents/unknown),
+  `cache_stratum` (cold/warm/unknown), `request_basis` (physical_receipts,
+  claude_request_ids, codex_usage_advances, agy_planner_steps, unknown),
+  `provider_write_basis` (provider_usage_receipts/unknown),
+  `input_basis` (includes_cache/uncached/raw_provider/unknown),
+  `output_basis` (includes_reasoning/raw_provider/unknown),
+  `start_source` (api-request/first_assistant_record/task_started/first_step/
+  provider_receipt/unknown);
+- `provenance`: lower-case SHA-256 digests (or null if unknown) called
+  fixture_sha256, oracle_sha256, settings_sha256, account_sha256,
+  collector_sha256, prompt_sha256, window_sha256 (shared logical conditions),
+  run_sha256, launch_sha256, session_sha256, source_sha256,
+  effective_tools_sha256, effective_context_sha256, revision_sha256
+  (per-arm evidence). Use opaque, privately derived identifiers, not raw paths,
+  account names, conversation identifiers, prompts or logs;
+- `metrics`: request_observations, physical_requests, input_tokens,
+  cache_read_tokens, cache_write_recorded_tokens, cache_write_provider_tokens,
+  output_tokens. Each is `{"value": 0, "reason": null}` or
+  `{"value": null, "reason": "missing"}` with the fixed reasons
+  unsupported/missing/truncated/unbound/ambiguous/invalid/unverified/not_measured.
+  Only the physical-receipt basis may supply physical requests. Logged cache
+  write zero is not evidence of provider zero. Numeric provider-write counts require
+  declared provider usage receipts, complete source and its opaque evidence digest;
+  the declaration is not independently authenticated here. Use null when unverified;
+- `quality`: tests_passed, tests_total, missing_changes, extra_changes (counts
+  or null), unknown_hold (boolean or null), oracle_confirmed (boolean). For the
+  fixed seven-known/one-unknown fixture, comparable arms need 7/7, no missing
+  or extra changes, unknown HOLD and confirmed independent oracle.
+
+Pairs require matching harness, model, effort, surface, scope, cache stratum,
+measurement definitions, and shared condition digests; source must be complete,
+and per-arm evidence present. Effective context/tools/revision may differ by
+the intended intervention. The same exact arm can be referenced in adjacent
+pairs, but conflicting evidence for one run, launch or session identity is rejected.
+There is no pooling.
+Malformed input is rejected; missing, incompatible, failed or unverified quality
+gives no delta. Raw counts are still shown, with null and its reason distinct
+from zero. Percent deltas are rounded to six decimal places and null for zero
+or missing baseline. Historical B without effective build evidence is reference-only.
+No source receipt is authenticated here, no counters are inferred from model
+turns or other harnesses, and no billed usage or price is estimated.
+
 ### Manifest (`schema_version: 1`)
 
 ```json
