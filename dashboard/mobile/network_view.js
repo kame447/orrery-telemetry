@@ -295,7 +295,7 @@ class NetworkView{
    Number.isFinite(a.decode_tps)?a.decode_tps:null,ringAgentKey(a),a.node_kind,this.mailChoiceKey(a.name)]));
   const countKey=JSON.stringify(scopeMail.map(([,edge])=>edge.count));
   if(layoutKey!==this.layoutKey){
-   this.layoutKey=layoutKey;this.rebuild();
+   this.layoutKey=layoutKey;this.rebuild(visible);
   }else{
    if(renderKey!==this.renderKey)this.refreshMetadata();
    if(countKey!==this.countKey){
@@ -643,10 +643,10 @@ class NetworkView{
   for(const peer of direct)for(const name of neighbors.get(peer))focus.add(name);
   return focus;
  }
- rebuild(){
+ rebuild(visible){
   if(!this.snapshot)return;
   const agents=new Map(this.graphAgents.map(a=>[a.name,a]));
-  const names=[...this.visibleNames()];
+  const names=[...(visible??this.visibleNames())];
   const keep=new Set(names),old=this.map,world=this.world(names.length);
   this.map=new Map();
   names.forEach((n,i)=>{
