@@ -3242,9 +3242,9 @@ async function request(operation,payload,controller,timeout=8000,steer=false,rel
   throw Object.assign(Error(check?'Could not check this session.':'Result unknown. Check the session before trying again.'),{session:true,unknown:!check});
  }finally{clearTimeout(timer);}
 }
-async function readCapability(controller){
- const value=await request('',null,controller,8000,true);
- if(relayPrefix&&value.enabled===false)throw Object.assign(Error('peer_input_disabled'),{peerDisabled:true});
+async function readCapability(controller,relay=relayPrefix){
+ const value=await request('',null,controller,8000,true,relay);
+ if(relay&&value.enabled===false)throw Object.assign(Error('peer_input_disabled'),{peerDisabled:true});
  if(value.api!==31||value.supported!=='legacy-managed-pane'||
     value.enabled!==true||value.ack!=='tmux-command-accepted'||typeof value.epoch!=='string'||!value.epoch)throw Error('unavailable');
  return Object.freeze({...value});
@@ -3255,6 +3255,33 @@ async function readTargets(controller){
  if(!Array.isArray(data.targets)||data.targets.length>128)throw Error('unavailable');
  if(data.targets.some(t=>t.name!==targetName||typeof t.choice!=='string'||typeof t.pane_label!=='string'))throw Error('unavailable');
  return data;
+}
+async function recheckTerminalAccess(){
+ // Recheck access only. This does not select a pane or resume a draft.
+ if(!sheet.open||document.hidden||phase!=='history-only'||noTerminal()||!identityVerified()||
+    hasDraft()||prepared||receipt||attachmentController||pendingAttachmentSelection||operationController)return;
+ const g=generation,who=name,relay=relayPrefix,controller=new AbortController();
+ operationController=controller;
+ const current=()=>operationController===controller&&generation===g&&sheet.open&&!document.hidden&&
+   name===who&&relayPrefix===relay&&phase==='history-only'&&!noTerminal()&&identityVerified()&&
+   !hasDraft()&&!prepared&&!receipt&&!attachmentController&&!pendingAttachmentSelection;
+ message='Checking terminal access…';render();
+ try{
+  const next=await readCapability(controller,'');
+  if(!current())return;
+  // Only the local policy/capability may enable subsequent ordinary Reader
+  // selection. Do not reuse the current history-only recipient or pane.
+  localCapability=next;capability=null;enabled=true;
+  const mode=document.querySelector('body>header>span');if(mode)mode.textContent=history?'History · Terminal':'Terminal enabled';
+  message='Terminal access verified. Close and reopen this agent from the current list.';
+ }catch(_){
+  if(current())message='Could not verify terminal access. Check Phone access on the desktop. Nothing sent.';
+ }finally{
+  if(operationController===controller){
+   operationController=null;
+   if(generation===g&&sheet.open&&!document.hidden&&phase==='history-only')render();
+  }
+ }
 }
 function cancelIntent(){
  preparedReference=null;
@@ -3407,7 +3434,7 @@ async function open(n,identity=null,initialTab=null,onClose=null,verifyIdentity=
  render();await list();
 }
 async function list(){
- if(busy()||phase==='unknown'||!identityVerified())return;
+ if(busy()||phase==='unknown'||phase==='history-only'||!identityVerified())return;
  if(noTerminal()){phase='history-only';render();return;}
  stop('pane');cancelIntent();dropDraft();if(phase==='changed')replyReference=null;choices=[];choice=null;target=null;output='';preview=null;previewOK=false;phase='loading';message='';render();
  const g=generation,controller=new AbortController();operationController=controller;
@@ -3439,7 +3466,7 @@ async function list(){
  }
  finally{if(g===generation)operationController=null;}
 }
-function switchTab(value){if(busy()||value===tab||!history||(!enabled||noTerminal())&&value==='terminal')return;stopCommentDictation();voice?.close();tab=value;render();}
+function switchTab(value){if(busy()||value===tab||!history||(!enabled||noTerminal()||phase==='history-only')&&value==='terminal')return;stopCommentDictation();voice?.close();tab=value;render();}
 // Tab swipes belong only to reading surfaces; native scroll and selection win.
 let readerSwipe=null;
 function swipeAvailable(){
@@ -3803,8 +3830,10 @@ const inputValid=()=>modelSwitch?.empty()&&!draftText()?true:preview?.question
  :!!pinCard()||(isNotesDraft()||validText(draftText()))&&validText(inputText())&&referenceCurrent(replyReference);
 
 let questionSelection={token:null,choices:new Set()};
+const canOpenReviewTerminal=()=>enabled&&phase!=='history-only'&&!noTerminal()&&identityVerified()&&!busy();
 function refreshApproval(host,approval){
- const signature=JSON.stringify([approval.state,approval.token,approval.message,phase]);
+ const terminalAccess=canOpenReviewTerminal();
+ const signature=JSON.stringify([approval.state,approval.token,approval.message,phase,terminalAccess]);
  if(host.dataset.approval===signature)return;
  delete host.dataset.question;
  host.dataset.approval=signature;host.classList.add('reader-question-approval');host.replaceChildren();host.hidden=!canSubmit();
@@ -3816,8 +3845,8 @@ function refreshApproval(host,approval){
   const detail=(approval.message||'').replace(/^Approval needs terminal review\s*[—-]?\s*/,'');
   if(detail)host.append(make('p','reader-approval-message',detail));
   if(tab!=='terminal'){
-   const open=action('Open terminal','reader-approval-terminal',()=>{if(enabled)switchTab('terminal');});
-   open.disabled=!enabled;host.append(open);
+   const open=action('Open terminal','reader-approval-terminal',()=>{if(canOpenReviewTerminal())switchTab('terminal');});
+   open.disabled=!terminalAccess;host.append(open);
   }
   return;
  }
@@ -3846,11 +3875,21 @@ function refreshQuestion(){
   questionSelection={token:question?.token,choices:new Set((question?.choices||[]).filter(item=>item.checked&&item.input!==true).map(item=>item.id))};
  }
  if(previewOK&&preview?.approval){refreshApproval(host,preview.approval);return;}
- const signature=JSON.stringify([question?.token,phase,[...questionSelection.choices]]);
+ // A roster status can offer a way to inspect the terminal, never an
+ // approval choice. It may be stale or have no recognized request.
+ const reviewAgent=window.OrreryMobileAgent?.forName(name);
+ const reviewLink=!question&&previewOK&&!!target&&!!choice&&tab==='conversation'&&canOpenReviewTerminal()&&
+    reviewAgent?.running===true&&reviewAgent.state==='ask'&&!reviewAgent.stale;
+ const signature=JSON.stringify([question?.token,phase,[...questionSelection.choices],!!reviewLink]);
  if(host.dataset.question===signature)return;
  host.dataset.approval='';host.classList.remove('reader-question-approval');
- host.dataset.question=signature;host.replaceChildren();host.hidden=!question||!canSubmit();
+ host.dataset.question=signature;host.replaceChildren();host.hidden=reviewLink?false:!question||!canSubmit();
  if(host.hidden)return;
+ if(reviewLink){
+  host.append(make('p','reader-approval-message','Check the current request in the terminal.'),
+    action('Open terminal','reader-approval-terminal',()=>{if(canOpenReviewTerminal())switchTab('terminal');}));
+  return;
+ }
  host.classList.toggle('reader-question-approval',consent);
  host.append(make('strong','',consent?'Awaiting confirmation':'Waiting for your answer'),make('p','reader-question-prompt',question.body));
  if(question.mode==='other'){
@@ -5297,7 +5336,7 @@ function readerBar(){
   title.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();title.click();}};
  }
  for(const value of ['conversation','terminal','close']){
-  if(value==='terminal'&&(!enabled||noTerminal()))continue;
+  if(value==='terminal'&&(!enabled||noTerminal()||phase==='history-only'))continue;
   const finds=value==='conversation'&&tab===value&&conversation()?.findBox?.();
   const [label,path]=finds?['Find in conversation','m21 21-4.3-4.3M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0']:icons[value],b=action('','reader-icon '+(value==='close'?'terminal-close':''),()=>value==='close'?(tab==='conversation'&&conversation()?.dismissPreview?.()?undefined:close()):value===tab&&finds?conversation().find():switchTab(value));b.setAttribute('aria-label',label);b.title=label;
   const svg=document.createElementNS('http://www.w3.org/2000/svg','svg'),line=document.createElementNS('http://www.w3.org/2000/svg','path');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');line.setAttribute('d',path);svg.append(line);b.append(svg);
@@ -5734,7 +5773,14 @@ function render({restoreFocus=true}={}){
    queueMicrotask(()=>ready(conversation(),baseName,relayPrefix));
   }
   const warning=make('p','terminal-message',message);warning.setAttribute('role','status');sheet.append(warning);
-  if(phase==='history-only')return;
+  if(phase==='history-only'){
+   if(!noTerminal()&&identityVerified()){
+    const check=action('Check terminal access','reader-terminal-retry',()=>void recheckTerminalAccess());
+    check.disabled=!!operationController||hasDraft()||!!prepared||!!receipt||!!attachmentController||!!pendingAttachmentSelection;
+    sheet.append(check);
+   }
+   return;
+  }
  }
  if(phase==='loading'){if(!reading)scroll.append(make('p','terminal-help','Finding selectable panes…'));if(history)readerInputBar();return;}
  if(phase==='choose'){
@@ -5835,7 +5881,14 @@ function pauseView(){
  const confirm=q('.terminal-confirm');if(confirm)confirm.disabled=true;
 }
 function resumeView(){
- if(!sheet.open||document.hidden||!enabled)return;
+ if(!sheet.open||document.hidden)return;
+ if(phase==='history-only'){
+  if(message==='Checking terminal access…'){
+   message='Terminal access check stopped. Check again. Nothing sent.';render();
+  }
+  return;
+ }
+ if(!enabled)return;
  if(moved){moved.until=Date.now()+30000;void follow();return;}
  if(phase==='changed')return;
  if(pendingSavedIdentity){verifyPendingIdentity();return;}

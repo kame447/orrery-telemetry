@@ -5297,10 +5297,14 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
                 # Flag-gated: the frozen differential behavior writes
                 # metadata-only signals.
                 if settings.notifications.include_body:
-                    # Match the proxy notification formatter and the legacy watcher.
-                    snippet_limit = 2000
-                    message_meta["body_snippet"] = (body_md or "")[:snippet_limit]
-                    message_meta["body_truncated"] = len(body_md or "") > snippet_limit
+                    # Preserve complete short bodies. Long bodies require a
+                    # full inbox fetch, so avoid repeating a large preview.
+                    notice_body = body_md or ""
+                    complete_limit = 2000
+                    truncated = len(notice_body) > complete_limit
+                    snippet_limit = 256 if truncated else complete_limit
+                    message_meta["body_snippet"] = notice_body[:snippet_limit]
+                    message_meta["body_truncated"] = truncated
                 if (peer_delivery is not None and peer_mail_runtime is not None
                         and peer_mail_runtime.peer_access(peer_delivery[0]) != _PEER_ACCESS_FULL):
                     message_meta["peer_note"] = _PEER_MAIL_ONLY_NOTE

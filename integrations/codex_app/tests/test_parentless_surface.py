@@ -22,6 +22,7 @@ from agentstack_codex_app.mcp_server import (
     TOOL_DEFINITIONS,
     TOOL_TABLE,
     _dispatch,
+    _full_tool_definitions,
 )
 from agentstack_codex_app.snapshot import SnapshotStore
 
@@ -193,6 +194,66 @@ def test_fixed_binding_arguments_are_hidden_from_the_upstream_schema(tmp_path):
         assert "project_key" not in properties
         assert "registration_token" not in properties
         assert "sender_token" not in properties
+
+
+def test_parentless_catalog_compacts_only_known_frozen_read_descriptions():
+    fixture = Path(__file__).resolve().parents[3] / "packages/agentstack_mail/fixtures/live-tools-list.json"
+    known = {
+        row["name"]: row for row in json.loads(fixture.read_text(encoding="utf-8"))["tools"]
+        if row["name"] in {"search_messages", "summarize_thread"}
+    }
+    assert set(known) == {"search_messages", "summarize_thread"}
+    upstream = {**FullMail().tool_schemas(), **known}
+    before = json.dumps(upstream, sort_keys=True)
+    definitions = _full_tool_definitions(upstream)
+    by_name = {row["name"]: row for row in definitions}
+    assert list(by_name) == list(TOOL_TABLE)
+    assert len(definitions) == 30
+    assert json.dumps(upstream, sort_keys=True) == before
+
+    expected = {
+        "search_messages": (
+            "Search this bound project's subjects and bodies (SQLite FTS5). "
+            'Phrases: "build plan"; prefixes: migrat*; boolean: plan AND users; urgent AND deployment. '
+            "Best bm25 matches first; limit defaults to 20 (raise for broad queries). "
+            "Returns [{id,subject,importance,ack_required,created_ts,thread_id,from}]."
+        ),
+        "summarize_thread": (
+            "Summarize this bound project's thread_id. "
+            "Single ID: {thread_id,summary:{participants[],key_points[],action_items[]},examples[]}. "
+            "Comma-separated IDs: {threads:[{thread_id,summary}],aggregate:{top_mentions[],key_points[],action_items[]}}. "
+            "include_examples=true (single only): up to 3 sample messages. "
+            "llm_mode=true refines with AI if enabled; llm_model overrides model. "
+            "per_thread_limit: max messages per thread (multi-thread)."
+        ),
+    }
+    for row in TOOL_DEFINITIONS:
+        assert by_name[row["name"]] is row
+    for name in by_name.keys() - expected.keys() - set(NARROW_TOOL_NAMES):
+        assert by_name[name]["description"] == name
+    for name, text in expected.items():
+        tool = by_name[name]
+        source = known[name]["inputSchema"]
+        assert tool["description"] == text
+        assert tool["inputSchema"] == {
+            "type": "object", "additionalProperties": False,
+            "properties": {key: value for key, value in source["properties"].items() if key != "project_key"},
+            "required": [key for key in source["required"] if key != "project_key"],
+        }
+    assert sum(len(known[name]["description"]) - len(by_name[name]["description"])
+               for name in expected) == 1325
+
+    # Unknown versions/changed text keep the existing passthrough; no
+    # interpretation of their potentially important new instructions.
+    for name in expected:
+        original = known[name]["description"]
+        for changed in (original + " New constraint.", original + " \u2603", "new description", ""):
+            source = {**upstream, name: {**known[name], "description": changed}}
+            projected = {row["name"]: row for row in _full_tool_definitions(source)}
+            assert projected[name]["description"] == (changed or name)
+            assert projected[name]["inputSchema"] == by_name[name]["inputSchema"]
+            other = next(key for key in expected if key != name)
+            assert projected[other] == by_name[other]
 
 
 def test_parented_child_keeps_exactly_the_narrow_tools(tmp_path):

@@ -83,7 +83,9 @@ def _int(value):
 
 # --------------------------------------------------------------------- manifest
 
-def load_manifest(path):
+def load_manifest(path, *, strict=False, fingerprint=False):
+    if fingerprint and not strict:
+        raise ManifestError("aggregate fingerprint requires strict JSON")
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as handle:
@@ -95,7 +97,22 @@ def load_manifest(path):
     if len(raw) > MAX_MANIFEST:
         raise ManifestError("manifest is too large")
     try:
-        return json.loads(raw)
+        if not strict:
+            return json.loads(raw)
+        def unique_pairs(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ManifestError("duplicate aggregate JSON key")
+                result[key] = value
+            return result
+        def reject_constant(_value):
+            raise ManifestError("nonfinite aggregate JSON value")
+        parsed = json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+        if fingerprint:
+            import hashlib
+            return parsed, hashlib.sha256(raw).hexdigest()
+        return parsed
     except (ValueError, RecursionError):
         raise ManifestError("manifest is not valid JSON") from None
 
@@ -353,16 +370,25 @@ def collect_claude(reader, session_id, path, sub=False, cutoff=None, until=None)
             if not isinstance(request, str) or not request:
                 ambiguous += 1
                 continue
-            usage = _mapping(message.get("usage"))
+            raw_usage = message.get("usage")
+            usage = _mapping(raw_usage)
+            details = usage.get("output_tokens_details")
             entry = requests.setdefault(request, {})
-            # One request streams several records that repeat usage: keep the max.
-            for key, name in (("input_tokens", "input"), ("cache_read_input_tokens", "cache_read"),
-                              ("cache_creation_input_tokens", "cache_write"), ("output_tokens", "output")):
-                if _int(usage.get(key)):
-                    entry[name] = max(entry.get(name, 0), usage[key])
-            thinking = _mapping(usage.get("output_tokens_details")).get("thinking_tokens")
-            if _int(thinking):  # a subset of output_tokens, not an addition
-                entry["reasoning"] = max(entry.get("reasoning", 0), thinking)
+            # Streaming records may omit a field. Explicit malformed evidence
+            # cannot be repaired by another record's numeric value.
+            for value, name in ((usage.get("input_tokens"), "input"),
+                                (usage.get("cache_read_input_tokens"), "cache_read"),
+                                (usage.get("cache_creation_input_tokens"), "cache_write"),
+                                (usage.get("output_tokens"), "output"),
+                                (_mapping(details).get("thinking_tokens"), "reasoning")):
+                if ((raw_usage is not None and not isinstance(raw_usage, dict))
+                        or (name == "reasoning" and details is not None and not isinstance(details, dict))
+                        or (value is not None and not _int(value))):
+                    entry[name] = None
+                    out["reasons"]["raw_usage_" + name] = "invalid"
+                elif _int(value) and entry.get(name, 0) is not None:
+                    # Valid repeated observations retain their existing maximum.
+                    entry[name] = max(entry.get(name, 0), value)
         else:
             content = message.get("content")
             for block in content if isinstance(content, list) else ():
@@ -394,6 +420,9 @@ def collect_claude(reader, session_id, path, sub=False, cutoff=None, until=None)
         out["usage"] = [_usage_row(r.get("input"), r.get("cache_read"), r.get("cache_write"), r.get("output"),
                                    r.get("reasoning"))
                         for r in requests.values()]
+    else:
+        out["reasons"].update(model_requests="missing", tokens="missing")
+        out["warnings"].append("claude_request_observation_missing")
     return out
 
 
@@ -466,6 +495,9 @@ def collect_codex(reader, session_id, path, cutoff=None, until=None):
     if first:
         out["bound"] = "unbound"
         out["warnings"].append("empty transcript")
+    elif not out["usage"]:
+        out["reasons"]["model_requests"] = "missing"
+        out["warnings"].append("codex_usage_missing")
     return out
 
 
@@ -518,13 +550,20 @@ def collect_agy(reader, session_id, path, cutoff=None, until=None):
             continue
         out["requests"] += 1
         # input_tokens is the uncached remainder here: cache_read_tokens is reported separately.
-        out["usage"].append(_usage_row(step["input_tokens"], step.get("cache_read_tokens"), None, step["output_tokens"]))
+        cache_read = step.get("cache_read_tokens")
+        if cache_read is not None and not _int(cache_read):
+            cache_read = None
+            out["reasons"]["raw_usage_cache_read"] = "invalid"
+        out["usage"].append(_usage_row(step["input_tokens"], cache_read, None, step["output_tokens"]))
     out["first_request"], out["last_assistant"] = first, last
     out["first_request_source"] = "first_step"
     out["models"] = sorted(models)
     if planner_without_usage:
         out["reasons"].update(model_requests="missing", tokens="missing")
         out["warnings"].append(f"planner_steps_without_usage:{planner_without_usage}")
+    elif not out["usage"]:
+        out["reasons"]["model_requests"] = "missing"
+        out["warnings"].append("agy_usage_missing")
     return out
 
 
@@ -597,10 +636,22 @@ def _tokens(collected):
     results = {"output": out_, "output_incl_reasoning": out_, "reasoning": reasoning, "uncached_input": uncached, "cache_read": cr, "cache_write": cw,
                "cumulative_input": None if context is None else sum(context),
                "max_context": None if context is None else max(context)}
+    # Malformed observed fields invalidate only their own dependent metrics;
+    # missing fields still use the existing missing/unsupported distinction.
+    dependencies = {
+        "output": ("output",), "output_incl_reasoning": ("output",),
+        "reasoning": ("reasoning",), "uncached_input": ("input",),
+        "cache_read": ("cache_read",), "cache_write": ("cache_write",),
+        "cumulative_input": ("input", "cache_read", "cache_write"),
+        "max_context": ("input", "cache_read", "cache_write"),
+    }
     metrics = {}
     for name in TOKEN_FIELDS:
         value = results[name]
-        if value is None:
+        if harness in ("claude-code", "agy") and any(
+                collected["reasons"].get("raw_usage_" + field) == "invalid" for field in dependencies.get(name, ())):
+            metrics[name] = null("invalid")
+        elif value is None:
             metrics[name] = null("unsupported" if harness == "agy" and name in ("cache_write", "reasoning")
                                  else "missing")
         else:
@@ -964,9 +1015,521 @@ def write_json(path, data):
         handle.write("\n")
 
 
+# -------------------------------------------------------- supplied aggregates
+AGGREGATE_SCHEMA = "paired_agent_usage_v1"
+AGGREGATE_COHORT_SCHEMA = "paired_agent_usage_v2"
+AGGREGATE_PHASES = ("A", "B", "C1", "C2", "C3", "D")
+AGGREGATE_TRANSITIONS = tuple(zip(AGGREGATE_PHASES, AGGREGATE_PHASES[1:]))
+AGGREGATE_CUMULATIVE = (("B", "C2"), ("B", "C3"), ("B", "D"))
+AGGREGATE_RECREATED_TRANSITIONS = (("B-recreated", "C1"), *AGGREGATE_TRANSITIONS[2:])
+AGGREGATE_RECREATED_CUMULATIVE = tuple(("B-recreated", end) for _, end in AGGREGATE_CUMULATIVE)
+# Expected actual routes for an adjacent intervention, and observed ineligible routes.
+AGGREGATE_EXPOSURE_ROUTES = {
+    "C1": (("ordinary_long_preview_2000", "ordinary_long_preview_256"),
+           ("short_complete", "embedded_no_task_mail", "metadata_only", "body_disabled")),
+    "C2": (("broad_fetch_full_target", "exact_id_fetch_full_target"),
+           ("complete_notice_no_fetch", "embedded_no_task_mail", "known_no_exact_target", "already_exact_fetch")),
+    "C3": (("parentless_known_full_descriptions", "parentless_known_compact_descriptions"),
+           ("narrow_surface", "known_unmatched_description")),
+}
+AGGREGATE_METRICS = ("request_observations", "physical_requests", "input_tokens",
+                     "cache_read_tokens", "cache_write_recorded_tokens",
+                     "cache_write_provider_tokens", "output_tokens")
+AGGREGATE_SHARED = ("fixture_sha256", "oracle_sha256", "settings_sha256",
+                    "account_sha256", "collector_sha256", "prompt_sha256", "window_sha256")
+AGGREGATE_PER_RUN = ("run_sha256", "launch_sha256", "session_sha256",
+                     "source_sha256", "effective_tools_sha256",
+                     "effective_context_sha256", "revision_sha256")
+AGGREGATE_ENUMS = {
+    "origin": ("synthetic", "authorized_aggregate"),
+    "source_status": ("complete", "incomplete", "unknown"),
+    "surface": ("direct_parentless", "direct_narrow", "bridge_narrow", "unknown"),
+    "scope": ("parent_only", "including_subagents", "unknown"),
+    "cache_stratum": ("cold", "warm", "unknown"),
+    "request_basis": ("physical_receipts", "claude_request_ids", "codex_usage_advances",
+                      "agy_planner_steps", "unknown"),
+    "provider_write_basis": ("provider_usage_receipts", "unknown"),
+    "input_basis": ("includes_cache", "uncached", "raw_provider", "unknown"),
+    "output_basis": ("includes_reasoning", "raw_provider", "unknown"),
+    "start_source": ("api-request", "first_assistant_record", "task_started",
+                     "first_step", "provider_receipt", "unknown"),
+}
+AGGREGATE_NULL_REASONS = (*REASONS, "unverified", "not_measured")
+_AGGREGATE_LABEL = re.compile(r"[A-Za-z0-9_.:-]{1,80}\Z")
+_AGGREGATE_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _aggregate_shape(value, fields):
+    if type(value) is not dict or set(value) != set(fields):
+        raise ManifestError("aggregate report has an invalid object shape")
+
+
+def _aggregate_count(value):
+    _aggregate_shape(value, ("value", "reason"))
+    number, reason = value["value"], value["reason"]
+    if number is None:
+        if type(reason) is not str or reason not in AGGREGATE_NULL_REASONS:
+            raise ManifestError("aggregate missing metric needs a fixed reason")
+    elif not (_int(number) and number <= 2**53 - 1 and reason is None):
+        raise ManifestError("aggregate metric must be an exact nonnegative count or null")
+
+
+def _aggregate_cohort(cohort):
+    _aggregate_shape(cohort, ("id", "baseline"))
+    if (type(cohort["id"]) is not str or not _AGGREGATE_DIGEST.fullmatch(cohort["id"])
+            or cohort["baseline"] not in ("historical", "recreated")):
+        raise ManifestError("aggregate cohort declaration is invalid")
+
+
+def _aggregate_arm(arm, phase, *, cohort=None):
+    if arm is None:
+        return
+    fields = ("phase", "harness", "model", "effort", "provenance", "quality", "metrics", *AGGREGATE_ENUMS)
+    _aggregate_shape(arm, fields if cohort is None else (*fields, "cohort"))
+    if cohort is not None:
+        _aggregate_cohort(arm["cohort"])
+        if arm["cohort"] != cohort:
+            raise ManifestError("aggregate arm belongs to a different cohort")
+    if arm["phase"] != phase or arm["harness"] not in HARNESSES:
+        raise ManifestError("aggregate phase or harness is invalid")
+    for key in ("model", "effort"):
+        value = arm[key]
+        if value is not None and (type(value) is not str or not _AGGREGATE_LABEL.fullmatch(value)):
+            raise ManifestError("aggregate model/effort label is invalid")
+    for key, choices in AGGREGATE_ENUMS.items():
+        if type(arm[key]) is not str or arm[key] not in choices:
+            raise ManifestError("aggregate evidence definition is invalid")
+    observed_basis = {"claude-code": "claude_request_ids", "codex": "codex_usage_advances",
+                      "agy": "agy_planner_steps"}[arm["harness"]]
+    if arm["request_basis"] not in (observed_basis, "physical_receipts", "unknown"):
+        raise ManifestError("aggregate request basis does not match harness")
+    proof = arm["provenance"]
+    _aggregate_shape(proof, (*AGGREGATE_SHARED, *AGGREGATE_PER_RUN))
+    for value in proof.values():
+        if value is not None and (type(value) is not str or not _AGGREGATE_DIGEST.fullmatch(value)):
+            raise ManifestError("aggregate provenance must be an opaque digest or null")
+    metrics = arm["metrics"]
+    _aggregate_shape(metrics, AGGREGATE_METRICS)
+    for value in metrics.values():
+        _aggregate_count(value)
+    if (arm["request_basis"] != "physical_receipts"
+            and metrics["physical_requests"]["value"] is not None):
+        raise ManifestError("request observations do not prove physical requests")
+    if (arm["request_basis"] == "physical_receipts"
+            and all(metrics[key]["value"] is not None for key in
+                    ("physical_requests", "request_observations"))
+            and metrics["physical_requests"]["value"] != metrics["request_observations"]["value"]):
+        raise ManifestError("physical request observations conflict")
+    if metrics["cache_write_provider_tokens"]["value"] is not None and (
+            arm["provider_write_basis"] != "provider_usage_receipts"
+            or arm["source_status"] != "complete" or proof["source_sha256"] is None):
+        raise ManifestError("provider cache write needs declared provider usage receipts")
+    quality = arm["quality"]
+    _aggregate_shape(quality, ("tests_passed", "tests_total", "missing_changes",
+                               "extra_changes", "unknown_hold", "oracle_confirmed"))
+    for key in ("tests_passed", "tests_total", "missing_changes", "extra_changes"):
+        if quality[key] is not None and not (_int(quality[key]) and quality[key] <= 2**53 - 1):
+            raise ManifestError("aggregate quality count is invalid")
+    if (quality["tests_passed"] is not None and quality["tests_total"] is not None
+            and quality["tests_passed"] > quality["tests_total"]):
+        raise ManifestError("aggregate quality counts conflict")
+    if (quality["unknown_hold"] is not None and type(quality["unknown_hold"]) is not bool
+            or type(quality["oracle_confirmed"]) is not bool):
+        raise ManifestError("aggregate quality witness is invalid")
+
+
+def _aggregate_pair_status(before, after, after_phase):
+    if after_phase == "C3":
+        if before is not None and after is not None and before["surface"] != after["surface"]:
+            return "hold_incomparable"
+        surface = (after or before or {}).get("surface")
+        if surface in ("direct_narrow", "bridge_narrow"):
+            return "not_applicable"
+    if before is None or after is None:
+        return "not_measured"
+    if after_phase == "D":
+        return "hold_native_unimplemented"
+    if any(arm["source_status"] != "complete" for arm in (before, after)):
+        return "hold_source_incomplete"
+    # Unverified provider write is an unavailable metric, not a reason to
+    # suppress otherwise comparable observed counts. Compare its basis below.
+    common = ("harness", "model", "effort", *(k for k in AGGREGATE_ENUMS if k != "provider_write_basis"))
+    if any(before[k] is None or after[k] is None or before[k] == "unknown"
+           or after[k] == "unknown" for k in common):
+        return "hold_missing_provenance"
+    if any(before[k] != after[k] for k in common):
+        return "hold_incomparable"
+    a, b = before["provenance"], after["provenance"]
+    if any(value is None for proof in (a, b) for value in proof.values()):
+        return "hold_missing_provenance"
+    if any(a[key] != b[key] for key in AGGREGATE_SHARED):
+        return "hold_incomparable"
+    if any(a[key] == b[key] for key in ("run_sha256", "launch_sha256", "session_sha256")):
+        return "hold_reused_run"
+    for arm in (before, after):
+        if arm["quality"] != {"tests_passed": 7, "tests_total": 7, "missing_changes": 0,
+                              "extra_changes": 0, "unknown_hold": True, "oracle_confirmed": True}:
+            return "hold_quality"
+    return "synthetic_comparable" if before["origin"] == "synthetic" else "supplied_comparable"
+
+
+def _aggregate_stage_exposure(exposure, phase, before, after):
+    """Validate caller-declared route evidence, not the underlying provider receipts."""
+    if exposure is None:
+        return "hold_exposure_unknown", None
+    _aggregate_shape(exposure, ("before", "after"))
+    expected, ineligible = AGGREGATE_EXPOSURE_ROUTES[phase]
+    witnesses, public = [], {}
+    for key, arm in (("before", before), ("after", after)):
+        witness = exposure[key]
+        witnesses.append(witness)
+        if witness is None:
+            public[key] = None
+            continue
+        if arm is None:
+            raise ManifestError("aggregate exposure has no measured arm")
+        _aggregate_shape(witness, ("status", "route", "subject_sha256", "witness_sha256"))
+        if (witness["status"] not in ("eligible", "verified", "not_applicable", "unknown")
+                or witness["route"] not in (*expected, *ineligible, "unknown")):
+            raise ManifestError("aggregate exposure declaration is invalid")
+        if phase == "C3":
+            if arm["surface"] in ("direct_narrow", "bridge_narrow") and (
+                    witness["status"] == "verified" or witness["route"] == "known_unmatched_description"):
+                raise ManifestError("aggregate exposure conflicts with narrow surface")
+            if arm["surface"] == "direct_parentless" and witness["route"] == "narrow_surface":
+                raise ManifestError("aggregate exposure conflicts with parentless surface")
+        for field in ("subject_sha256", "witness_sha256"):
+            value = witness[field]
+            if value is not None and (type(value) is not str or not _AGGREGATE_DIGEST.fullmatch(value)):
+                raise ManifestError("aggregate exposure digest is invalid")
+        public[key] = {"status": witness["status"], "route": witness["route"],
+                       "missing_evidence": witness["subject_sha256"] is None or witness["witness_sha256"] is None}
+    if any(w is None or w["status"] in ("eligible", "unknown") or w["route"] == "unknown"
+           or w["subject_sha256"] is None or w["witness_sha256"] is None for w in witnesses):
+        return "hold_exposure_unknown", public
+    a, b = witnesses
+    if a["subject_sha256"] != b["subject_sha256"] or a["witness_sha256"] == b["witness_sha256"]:
+        return "hold_exposure_mismatch", public
+    if a["status"] == b["status"] == "verified" and (a["route"], b["route"]) == expected:
+        return "verified", public
+    if a["status"] == b["status"] == "not_applicable" and a["route"] == b["route"] and a["route"] in ineligible:
+        return "not_applicable", public
+    return "hold_exposure_mismatch", public
+
+
+def _remember_cohort_arm(cohort, phase, arm, arms, evidence):
+    # One cohort is one matched series. Reusing an endpoint is allowed only
+    # when the entire arm (including its absence) agrees across contrasts.
+    key = (cohort["id"], phase)
+    if key in arms and arms[key] != arm:
+        raise ManifestError("conflicting aggregate cohort phase")
+    arms[key] = arm
+    if arm is None:
+        return
+    known = evidence.setdefault(cohort["id"], {})
+    common = ("harness", "model", "effort",
+              *(k for k in AGGREGATE_ENUMS if k not in ("source_status", "provider_write_basis")))
+    shared = {k: arm[k] for k in common}
+    shared.update({k: arm["provenance"][k] for k in AGGREGATE_SHARED})
+    for field, value in shared.items():
+        if value is None or value == "unknown":
+            continue
+        if field in known and known[field] != value:
+            raise ManifestError("incompatible aggregate cohort evidence")
+        known[field] = value
+
+
+def analyze_aggregate_report(manifest):
+    """Compare explicitly supplied anonymous arms, never open a transcript.
+
+    Source identities, verification flags and digests are declarations from the
+    caller, not independently authenticated provider receipts or billed usage.
+    """
+    _aggregate_shape(manifest, ("schema", "pairs"))
+    pairs = manifest["pairs"]
+    schema = manifest["schema"]
+    if schema not in (AGGREGATE_SCHEMA, AGGREGATE_COHORT_SCHEMA) or type(pairs) is not list or not 1 <= len(pairs) <= MAX_RUNS:
+        raise ManifestError("aggregate report schema or pair count is invalid")
+    cohort_mode = schema == AGGREGATE_COHORT_SCHEMA
+    result, seen_pairs = [], set()
+    seen_identities = {key: {} for key in ("run_sha256", "launch_sha256", "session_sha256")}
+    aliases = {"model": {}, "effort": {}}
+    cohorts, cohort_arms, cohort_evidence = {}, {}, {}
+    cohort_contrasts = set()
+
+    def redacted_arm(arm):
+        if arm is None:
+            return None
+        public = {key: arm[key] for key in ("phase", "harness", "model", "effort",
+                                             "quality", "metrics", *AGGREGATE_ENUMS)}
+        public["missing_provenance"] = sorted(key for key, value in arm["provenance"].items()
+                                              if value is None)
+        for kind, labels in aliases.items():
+            if arm[kind] is not None:
+                public[kind] = labels.setdefault(arm[kind], f"{kind}-{len(labels) + 1}")
+        return public
+
+    for pair in pairs:
+        fields = ("pair_id", "before_phase", "after_phase", "before", "after")
+        _aggregate_shape(pair, (*fields, "cohort", "exposure") if cohort_mode else fields)
+        ident = pair["pair_id"]
+        if type(ident) is not str or not _AGGREGATE_LABEL.fullmatch(ident) or ident in seen_pairs:
+            raise ManifestError("aggregate pair identity is invalid or repeated")
+        seen_pairs.add(ident)
+        contrast = (pair["before_phase"], pair["after_phase"])
+        transitions, cumulative = AGGREGATE_TRANSITIONS, AGGREGATE_CUMULATIVE
+        cohort = pair["cohort"] if cohort_mode else None
+        if cohort_mode:
+            _aggregate_cohort(cohort)
+            record = cohorts.setdefault(cohort["id"], (len(cohorts) + 1, cohort["baseline"]))
+            if record[1] != cohort["baseline"]:
+                raise ManifestError("conflicting aggregate cohort baseline")
+            if cohort["baseline"] == "recreated":
+                transitions, cumulative = AGGREGATE_RECREATED_TRANSITIONS, AGGREGATE_RECREATED_CUMULATIVE
+        if contrast not in (*transitions, *cumulative):
+            raise ManifestError("aggregate phases are not a declared comparison")
+        if cohort_mode:
+            contrast_key = (cohort["id"], *contrast)
+            if contrast_key in cohort_contrasts:
+                raise ManifestError("duplicate aggregate cohort contrast")
+            cohort_contrasts.add(contrast_key)
+        a, b = pair["before"], pair["after"]
+        for arm, phase in ((a, pair["before_phase"]), (b, pair["after_phase"])):
+            _aggregate_arm(arm, phase, cohort=cohort)
+            if cohort_mode:
+                _remember_cohort_arm(cohort, phase, arm, cohort_arms, cohort_evidence)
+            if arm is not None:
+                for key, identities in seen_identities.items():
+                    ident = arm["provenance"][key]
+                    if ident is not None:
+                        if ident in identities and identities[ident] != arm:
+                            raise ManifestError("conflicting aggregate run, launch or session identity")
+                        identities[ident] = arm  # Exact arm can be the reference for the next pair.
+        status = _aggregate_pair_status(a, b, pair["after_phase"])
+        if cohort_mode:
+            exposure_status, public_exposure = "not_required", None
+            attribution = "endpoint_only" if contrast in cumulative or contrast == ("A", "B") else "unattributed"
+            if contrast not in cumulative and pair["after_phase"] in AGGREGATE_EXPOSURE_ROUTES:
+                exposure_status, public_exposure = _aggregate_stage_exposure(pair["exposure"], pair["after_phase"], a, b)
+                if status in ("synthetic_comparable", "supplied_comparable"):
+                    if exposure_status == "verified":
+                        attribution = "caller_declared_verified_exposure"
+                    else:
+                        status = exposure_status
+            elif pair["exposure"] is not None:
+                raise ManifestError("aggregate exposure applies only to adjacent C stages")
+        deltas, delta_percent = {}, {}
+        for key in AGGREGATE_METRICS:
+            left = a["metrics"][key]["value"] if a is not None else None
+            right = b["metrics"][key]["value"] if b is not None else None
+            comparable = status in ("synthetic_comparable", "supplied_comparable")
+            if key == "cache_write_provider_tokens" and a is not None and b is not None:
+                comparable = comparable and a["provider_write_basis"] == b["provider_write_basis"]
+            deltas[key] = right - left if comparable and left is not None and right is not None else None
+            delta_percent[key] = (round(100 * deltas[key] / left, 6)
+                                  if deltas[key] is not None and left > 0 else None)
+        result.append({"pair_index": len(result) + 1,
+                       "comparison": "cumulative" if contrast in cumulative else "stage",
+                       "before_phase": pair["before_phase"], "after_phase": pair["after_phase"],
+                       "before": redacted_arm(a), "after": redacted_arm(b),
+                       "status": status, "deltas": deltas, "delta_percent": delta_percent})
+        if cohort_mode:
+            result[-1].update(cohort_index=record[0], baseline=record[1], attribution=attribution,
+                              exposure_status=exposure_status, exposure=public_exposure)
+    return {"schema": schema, "evidence": "caller_supplied_only", "pairs": result}
+
+
+def render_aggregate_report(result):
+    lines = ["Supplied anonymous aggregates only; no transcript, model or billed-usage verification."]
+    for pair in result["pairs"]:
+        a, b = pair["before"], pair["after"]
+        arm = a or b or {}
+        cohort = f" cohort {pair['cohort_index']} {pair['baseline']}" if "cohort_index" in pair else ""
+        lines.append(f"pair {pair['pair_index']}{cohort} {arm.get('harness', '-')} {arm.get('model') or '-'} "
+                     f"{pair['before_phase']} -> {pair['after_phase']} ({pair['comparison']}): {pair['status']}")
+        if "attribution" in pair:
+            lines.append(f"  attribution {pair['attribution']}; exposure {pair['exposure_status']}")
+        for key in AGGREGATE_METRICS:
+            def shown(value):
+                if value is None:
+                    return "not_measured"
+                metric = value["metrics"][key]
+                return str(metric["value"]) if metric["value"] is not None else metric["reason"]
+            delta = pair["deltas"][key]
+            percent = pair["delta_percent"][key]
+            suffix = f" ({percent:+g}%)" if percent is not None else ""
+            lines.append(f"  {key}: {shown(a)} -> {shown(b)}; delta {delta if delta is not None else '-'}{suffix}")
+        for arm in (a, b):
+            if arm is not None:
+                q = arm["quality"]
+                lines.append(f"  {arm['phase']} quality {q['tests_passed']}/{q['tests_total']}, "
+                             f"missing/extra {q['missing_changes']}/{q['extra_changes']}, "
+                             f"unknown HOLD {q['unknown_hold']}, confirmed {q['oracle_confirmed']}; "
+                             f"{arm['origin']}, {arm['source_status']}, {arm['scope']}, {arm['cache_stratum']}; "
+                             f"request/input/output basis {arm['request_basis']}/{arm['input_basis']}/{arm['output_basis']}; "
+                             f"provider-write basis {arm['provider_write_basis']}")
+    return "\n".join(lines)
+
+
+AGGREGATE_EVIDENCE_SCHEMA = "agent_run_aggregate_evidence_v1"
+AGGREGATE_EVIDENCE_COHORT_SCHEMA = "agent_run_aggregate_evidence_v2"
+
+
+def prepare_aggregate_manifest(result, evidence, *, result_sha256):
+    """Project a supplied analyzer result and explicit evidence; never read its paths."""
+    _aggregate_shape(result, ("schema_version", "runs", "groups", "pairs"))
+    runs = result["runs"]
+    if type(result["schema_version"]) is not int or result["schema_version"] != SCHEMA_VERSION or (
+            type(runs) is not list or not 1 <= len(runs) <= MAX_RUNS):
+        raise ManifestError("aggregate source is not an analyzer result")
+    _aggregate_shape(evidence, ("schema", "result_sha256", "pairs"))
+    if evidence["schema"] not in (AGGREGATE_EVIDENCE_SCHEMA, AGGREGATE_EVIDENCE_COHORT_SCHEMA):
+        raise ManifestError("aggregate evidence schema is invalid")
+    cohort_mode = evidence["schema"] == AGGREGATE_EVIDENCE_COHORT_SCHEMA
+    if type(result_sha256) is not str or not _AGGREGATE_DIGEST.fullmatch(result_sha256) or (
+            evidence["result_sha256"] != result_sha256):
+        raise ManifestError("aggregate evidence does not match the supplied result")
+    if type(evidence["pairs"]) is not list or not 1 <= len(evidence["pairs"]) <= MAX_RUNS:
+        raise ManifestError("aggregate evidence pair count is invalid")
+    aliases = {"model": {}, "effort": {}}
+    identities = {"run_id": {}, "session_id": {}}
+    used = {}
+    cohort_sources = {}
+
+    def count(metric):
+        if not isinstance(metric, dict):
+            return null("missing") if metric is None else null("invalid")
+        if not {"value", "reason"} <= metric.keys():
+            return null("invalid")
+        projected = {key: metric.get(key) for key in ("value", "reason")}
+        try:
+            _aggregate_count(projected)
+        except ManifestError:
+            return null("invalid")
+        return projected
+
+    def project(spec, phase, *, cohort=None):
+        if spec is None:
+            return None
+        fields = ("run_index", "expected_condition", "origin", "source_status",
+                  "surface", "cache_stratum", "provenance", "unknown_hold", "oracle_confirmed")
+        _aggregate_shape(spec, fields if cohort is None else (*fields, "cohort"))
+        if cohort is not None:
+            _aggregate_cohort(spec["cohort"])
+            if spec["cohort"] != cohort or spec["expected_condition"] != phase:
+                raise ManifestError("aggregate source cohort or phase does not match")
+        index = spec["run_index"]
+        if not _int(index) or index >= len(runs) or not isinstance(runs[index], dict):
+            raise ManifestError("aggregate source run index is invalid")
+        run = runs[index]
+        if (type(spec["expected_condition"]) is not str or not spec["expected_condition"]
+                or len(spec["expected_condition"]) > 4096 or run.get("condition") != spec["expected_condition"]):
+            raise ManifestError("aggregate source condition does not match")
+        if index in used:
+            old_spec, old_arm = used[index]
+            if old_spec != spec or old_arm["phase"] != phase:
+                raise ManifestError("conflicting aggregate source run evidence")
+            return old_arm
+        if type(run.get("task_id")) is not str or not run["task_id"]:
+            raise ManifestError("aggregate source task is invalid")
+        if cohort is not None:
+            source_group = (run["task_id"], run.get("execution_mode"))
+            if cohort_sources.setdefault(cohort["id"], source_group) != source_group:
+                raise ManifestError("aggregate source cohort task or execution mode does not match")
+        harness = run.get("harness")
+        if harness not in HARNESSES:
+            raise ManifestError("aggregate source harness is invalid")
+        for key, values in identities.items():
+            value = run.get(key)
+            if type(value) is not str or not value or value in values:
+                raise ManifestError("aggregate source run or session is invalid or reused")
+            values[value] = index
+        labels = {}
+        for key, values in aliases.items():
+            value = run.get(key)
+            if value is not None and (type(value) is not str or not value):
+                raise ManifestError("aggregate source model or effort is invalid")
+            labels[key] = None if value is None else values.setdefault(value, f"{key}-{len(values) + 1}")
+        scope = _mapping(run.get("scope")).get("total")
+        scope = scope if scope in ("parent_only", "including_subagents") else "unknown"
+        node = _mapping(run.get("total_including_subagents"))
+        tokens = _mapping(node.get("tokens"))
+        transcript = _mapping(run.get("transcript"))
+        timing = _mapping(run.get("timing"))
+        source_status = spec["source_status"]
+        if source_status not in AGGREGATE_ENUMS["source_status"]:
+            raise ManifestError("aggregate source status is invalid")
+        if (run.get("errors") != [] or run.get("warnings") != [] or run.get("concurrent") is not False
+                or type(run.get("execution_mode")) is not str or not run["execution_mode"]
+                or _mapping(run.get("binding")).get("status") != "bound"
+                or type(transcript.get("bad_lines")) is not int or transcript["bad_lines"] != 0
+                or scope == "unknown" or not node
+                or _mapping(run.get("window")).get("end_rule") not in
+                ("first_inbound_input_after_report_sent_at", "whole_transcript:no_inbound_input_after_report")
+                or timing.get("work_end_source") != "report_sent_at"):
+            source_status = "incomplete"
+        start = transcript.get("first_request_source")
+        if start not in AGGREGATE_ENUMS["start_source"] or start != timing.get("work_start_source"):
+            start = "unknown"
+        outcome = _mapping(run.get("outcome"))
+        arm = dict(phase=phase, harness=harness, **labels, origin=spec["origin"],
+                   source_status=source_status, surface=spec["surface"], scope=scope,
+                   cache_stratum=spec["cache_stratum"],
+                   request_basis={"claude-code": "claude_request_ids", "codex": "codex_usage_advances",
+                                  "agy": "agy_planner_steps"}[harness],
+                   provider_write_basis="unknown", input_basis="includes_cache",
+                   output_basis="raw_provider" if harness == "agy" else "includes_reasoning",
+                   start_source=start, provenance=spec["provenance"],
+                   quality={**{key: outcome.get(key) for key in OUTCOME_INTS},
+                            "unknown_hold": spec["unknown_hold"], "oracle_confirmed": spec["oracle_confirmed"]},
+                   metrics=dict(request_observations=count(node.get("model_requests")),
+                                physical_requests={"value": None, "reason": "unverified"},
+                                input_tokens=count(tokens.get("cumulative_input")),
+                                cache_read_tokens=count(tokens.get("cache_read")),
+                                cache_write_recorded_tokens=count(tokens.get("cache_write")),
+                                cache_write_provider_tokens={"value": None, "reason": "unverified"},
+                                output_tokens=count(tokens.get("output_incl_reasoning"))))
+        if cohort is not None:
+            arm["cohort"] = cohort
+        _aggregate_arm(arm, phase, cohort=cohort)
+        used[index] = (spec, arm)
+        return arm
+
+    pairs = []
+    for item in evidence["pairs"]:
+        fields = ("before_phase", "after_phase", "before", "after")
+        _aggregate_shape(item, (*fields, "cohort", "exposure") if cohort_mode else fields)
+        a, b = item["before_phase"], item["after_phase"]
+        cohort = item["cohort"] if cohort_mode else None
+        transitions, cumulative = AGGREGATE_TRANSITIONS, AGGREGATE_CUMULATIVE
+        if cohort_mode:
+            _aggregate_cohort(cohort)
+            if cohort["baseline"] == "recreated":
+                transitions, cumulative = AGGREGATE_RECREATED_TRANSITIONS, AGGREGATE_RECREATED_CUMULATIVE
+        if (a, b) not in (*transitions, *cumulative):
+            raise ManifestError("aggregate source phases are not a declared comparison")
+        before, after = project(item["before"], a, cohort=cohort), project(item["after"], b, cohort=cohort)
+        if before is not None and after is not None:
+            ra, rb = (runs[item[key]["run_index"]] for key in ("before", "after"))
+            if (ra["task_id"] != rb["task_id"] or ra.get("execution_mode") != rb.get("execution_mode")):
+                raise ManifestError("aggregate source task or execution mode does not match")
+        pairs.append(dict(pair_id=f"pair-{len(pairs) + 1}", before_phase=a, after_phase=b,
+                          before=before, after=after))
+        if cohort_mode:
+            pairs[-1]["cohort"] = cohort
+            pairs[-1]["exposure"] = item["exposure"]
+    manifest = {"schema": AGGREGATE_COHORT_SCHEMA if cohort_mode else AGGREGATE_SCHEMA, "pairs": pairs}
+    analyze_aggregate_report(manifest)  # Also check declared cross-pair identities.
+    return manifest
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("manifest")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--aggregate-report", action="store_true", help="report supplied anonymous pairs without opening transcripts")
+    modes.add_argument("--prepare-aggregate", action="store_true", help="project a supplied analyzer result and evidence into an aggregate manifest")
+    parser.add_argument("--evidence-sidecar", help="explicit evidence JSON, required for --prepare-aggregate")
     parser.add_argument("--json", action="store_true", help="print the full JSON result instead of the table")
     parser.add_argument("--out", help="also write the JSON result here (the only file this tool writes)")
     parser.add_argument("--max-bytes", type=int, default=MAX_BYTES, help="read cap per transcript")
@@ -975,9 +1538,22 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.max_bytes <= 0:
         parser.error("--max-bytes must be positive")
+    if args.prepare_aggregate != (args.evidence_sidecar is not None):
+        parser.error("--prepare-aggregate requires --evidence-sidecar, which is not used in other modes")
     try:
-        result = analyze_manifest(load_manifest(args.manifest), home=args.home, max_bytes=args.max_bytes,
-                                  execution_mode=args.execution_mode)
+        if args.prepare_aggregate:
+            if args.home is not None or args.execution_mode is not None or args.max_bytes != MAX_BYTES:
+                parser.error("transcript options do not apply to --prepare-aggregate")
+            source, digest = load_manifest(args.manifest, strict=True, fingerprint=True)
+            result = prepare_aggregate_manifest(source, load_manifest(args.evidence_sidecar, strict=True),
+                                                result_sha256=digest)
+        elif args.aggregate_report:
+            if args.home is not None or args.execution_mode is not None or args.max_bytes != MAX_BYTES:
+                parser.error("transcript options do not apply to --aggregate-report")
+            result = analyze_aggregate_report(load_manifest(args.manifest, strict=True))
+        else:
+            result = analyze_manifest(load_manifest(args.manifest), home=args.home, max_bytes=args.max_bytes,
+                                      execution_mode=args.execution_mode)
     except ManifestError as error:
         print(f"agent_runs: {error}", file=sys.stderr)
         return 2
@@ -987,11 +1563,11 @@ def main(argv=None):
         except OSError as error:
             print(f"agent_runs: cannot write --out: {error.strerror}", file=sys.stderr)
             return 2
-    if args.json:
+    if args.json or args.prepare_aggregate:
         json.dump(result, sys.stdout, ensure_ascii=False, indent=2, sort_keys=True)
         sys.stdout.write("\n")
     else:
-        print(render_table(result))
+        print(render_aggregate_report(result) if args.aggregate_report else render_table(result))
     return 0
 
 
