@@ -405,6 +405,90 @@ console.log(JSON.stringify({a:map.get('A'),b:map.get('B'),move,fit,empty:c.fit(n
     assert got['fit']=={'k':2,'vx':0,'vy':0} and got['empty'] is None
 
 
+def test_physics_collects_machine_order_without_loading_decoration():
+    """Compare the physics-only collector against the same core using full decoration."""
+    got = node(r"""
+const source=require('node:fs').readFileSync('./dashboard/network_core.js','utf8');
+const fullCall='  const machines=collectMachines(gmap);\n  let clusters=null;';
+const lightCall='  const machines=collectMachines(gmap,false);\n  let clusters=null;';
+if (source.split(fullCall).length+source.split(lightCall).length!==3)
+    throw new Error('Review the physics collector reference');
+const referenceWindow={};
+new Function('window','module',source.replace(lightCall,fullCall))(referenceWindow,undefined);
+const reference=referenceWindow.OrreryNetworkCore;
+const fixtures=[
+    {name:'none',ticks:20,machines:[null,null,null,null]},
+    {name:'single',ticks:20,machines:[
+        {machineId:'solo',isRemote:false,machineEmoji:'🌍'},
+        {machineId:'solo',isRemote:true},{machineId:'solo',isRemote:false}]},
+    {name:'two',ticks:60,machines:[
+        {machineId:'r',isRemote:true,machineGlyphId:'circle'},
+        {machineId:'l',isRemote:false,machineEmoji:'🌍'},
+        {machineId:'r',isRemote:false},{machineId:'l',machineTone:'local'},
+        {machineId:'l',isRemote:false},{machineId:'r',isRemote:true}]},
+    {name:'four',ticks:40,machines:[
+        {machineId:'z',isRemote:true,machineGlyph:'◆'},
+        {machineId:'42',isRemote:false},{machineId:42,isRemote:true},
+        {machineId:'a',machineTone:'local',machineEmoji:'🪐'},
+        {machineId:'β',isRemote:true,machineGlyphId:'square'},
+        {machineId:'z',isRemote:false},{machineId:'a',isRemote:true},
+        {machineId:'β',isRemote:false},{machineId:0,isRemote:false}]}
+];
+function make(fields){
+    let reads=0;
+    const map=new Map(fields.map((machine,i)=>{
+        const g={x:110+(i%4)*80,y:70+Math.floor(i/4)*115,vx:0,vy:0,
+            fixed:i===0,roleLabel:i%2?'Review':'',...(machine??{})};
+        // Only the decorative collector reads color. Physics can use id/locality.
+        Object.defineProperty(g,'machineColor',{get(){reads++;return '#123456';}});
+        return ['n'+i,g];
+    }));
+    return {map,reads:()=>reads,reset(){reads=0;}};
+}
+const state=map=>[...map].map(([id,g])=>[id,g.x,g.y,g.vx,g.vy]);
+const summaries=fixtures.map(f=>{
+    const normal=make(f.machines),actual=make(f.machines);
+    const decorated=c.collectMachines(actual.map);
+    const fullReads=actual.reads();
+    const referenceDecorated=reference.collectMachines(normal.map);
+    actual.reset();
+    const minimal=c.collectMachines(actual.map,false);
+    const minimalReads=actual.reads();
+    normal.reset();actual.reset();
+    const edges=f.machines.slice(1).map((_,i)=>({source:'n'+i,target:'n'+(i+1)}));
+    const spawn=[{source:'n0',target:'n'+(f.machines.length-1)}];
+    let everyStepEqual=true;
+    for(let i=0;i<f.ticks;i++){
+        const dims={w:600,h:480};
+        const params={...c.defaults,FRAME:.35,repulsionGridMinNodes:512};
+        const oldMove=reference.step(normal.map,edges,spawn,dims,params,i<30?1:.7);
+        const newMove=c.step(actual.map,edges,spawn,dims,params,i<30?1:.7);
+        everyStepEqual&&=oldMove===newMove&&JSON.stringify(state(normal.map))===JSON.stringify(state(actual.map));
+    }
+    return {name:f.name,ticks:f.ticks,fullReads,minimalReads,
+        physicsReads:actual.reads(),referenceReads:normal.reads(),everyStepEqual,
+        order:minimal.map(({id,isLocal})=>[id,isLocal]),
+        minimalOnly:minimal.every(m=>Object.keys(m).sort().join(',')==='id,isLocal'),
+        fullDecoration:decorated.every(m=>typeof m.glyph==='string'&&
+            typeof m.glyph_id==='string'&&typeof m.color==='string'&&typeof m.tone==='string'),
+        fullEqual:JSON.stringify(decorated)===JSON.stringify(referenceDecorated)};
+});
+console.log(JSON.stringify(summaries));
+""")
+    assert [row['name'] for row in got] == ['none', 'single', 'two', 'four']
+    assert [row['ticks'] for row in got] == [20, 20, 60, 40]
+    assert [row['fullReads'] for row in got] == [0, 1, 2, 4]
+    assert [row['referenceReads'] for row in got] == [0, 20, 120, 160]
+    assert [row['minimalReads'] for row in got] == [0, 0, 0, 0]
+    assert [row['physicsReads'] for row in got] == [0, 0, 0, 0]
+    assert [row['order'] for row in got] == [
+        [], [['solo', True]], [['l', True], ['r', False]],
+        [['42', True], ['a', True], ['z', False], ['β', False]],
+    ]
+    assert all(row['everyStepEqual'] and row['minimalOnly'] and
+               row['fullDecoration'] and row['fullEqual'] for row in got)
+
+
 def test_pair_repel_is_symmetric_and_cooling_reduces_motion():
     got=node("""
 function run(cool){const m=new Map([['A',{x:100,y:100,vx:0,vy:0}],['B',{x:110,y:100,vx:0,vy:0}]]);c.step(m,[],[],{w:600,h:400},{L:100,KR:1000,GR:0,KS:0},cool);return [...m.values()];}

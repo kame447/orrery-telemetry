@@ -448,13 +448,14 @@ function mergePeerSnapshot(nodes,edges,spawn,peerSnap){
   }
   return {active:true,nodes:mergedNodes,edges:mergedEdges,spawn:mergedSpawn};
 }
-function collectMachines(gmap){
+function collectMachines(gmap,includeStyle=true){
   const byId=new Map();
   for(const g of gmap.values()){
     if(!g||!g.machineId)continue;
     const id=String(g.machineId);
     if(!byId.has(id)){
       const isLocal=g.isRemote===false||(g.isRemote!==true&&g.machineTone==='local');
+      if(!includeStyle){byId.set(id,{id,isLocal});continue;}
       const ms=resolveMachineStyle(g,isLocal);
       byId.set(id,{
         id,
@@ -966,7 +967,7 @@ function step(gmap,gedges,gspawn,dims,params,simCool=1){
       }
     }
   }
-  const machines=collectMachines(gmap);
+  const machines=collectMachines(gmap,false);
   let clusters=null;
   if(machines.length>1){
     clusters=new Map();
