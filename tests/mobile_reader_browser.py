@@ -236,6 +236,9 @@ def serve_reader(session=None, root=None):
                 return self.send(dict(ok=True, agent=agent, provider=state.get('provider',''),
                                       limited=False, tail_only=False, **page))
             if path == '/view/terminal':
+                if state.get('terminal_initial_failure') and not state.get('terminal_initial_failed'):
+                    state['terminal_initial_failed'] = True
+                    return self.send(dict(error='input_unavailable'), status=503)
                 features = {'session_controls':True} if state.get('session') else {}
                 if state.get('resume'):features['session_resume']=True
                 if state.get('session_speed'):features['session_speed']=True
@@ -549,6 +552,8 @@ def cdp_reader(cdp, origin, size, state):
                   api.create=options=>{window.voiceTest=options;return create(options)};
                   Object.defineProperty(window,'OrreryReaderVoice',{value:api});
                 }})""")
+        if state.get('terminal_recheck_test'):
+            client.call('Page.addScriptToEvaluateOnNewDocument', source="document.addEventListener('orrery-mobile-input-ready',()=>window.fixtureTerminalReady=true,{once:true})")
         client.call('Page.navigate', url=origin+'/')
 
         def js(expression):
@@ -564,8 +569,10 @@ def cdp_reader(cdp, origin, size, state):
                 time.sleep(.03)
             raise AssertionError(expression + ': ' + str(js("document.querySelector('#terminal-sheet').innerText")))
 
-        header = 'History enabled' if state.get('read_only') else 'History · Terminal'
+        header = 'History enabled' if state.get('read_only') or state.get('terminal_initial_failure') else 'History · Terminal'
         wait("typeof OrreryMobileTerminal!=='undefined'&&document.querySelector('body>header>span').textContent===" + repr(header), timeout=15)
+        if state.get('terminal_recheck_test'):
+            wait("window.fixtureTerminalReady===true", timeout=15)
         if 'live_row' in state:
             js("OrreryMobileTerminal.open("+json.dumps(state['live_row']['name'])+")")
         else:
