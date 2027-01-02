@@ -5104,7 +5104,10 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             if _INSTANCE_SCOPE is not None:
                 _add_mail_observation(row, None, observed=False)
             rows.append(row)
-    _add_open_stickers(rows)
+    # The mobile roster omits per-agent sticker counts. Its independently
+    # authenticated top-level summary is added by the route handler.
+    if not mobile:
+        _add_open_stickers(rows)
     record_timing("mail_history")
 
     action_launches = {

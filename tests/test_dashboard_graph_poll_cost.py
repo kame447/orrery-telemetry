@@ -232,6 +232,31 @@ def test_one_poll_reads_the_registrations_once(roster, surface):
     assert len(roster["opened"]) <= 10, len(roster["opened"])
 
 
+def test_mobile_roster_avoids_discarded_sticker_aggregation(roster, monkeypatch):
+    with sqlite3.connect(roster["db"]) as con:
+        con.execute("DELETE FROM agents WHERE project_id=1 AND id>2")
+    monkeypatch.setattr(server, "_INSTANCE_SCOPE", None)
+    calls = []
+    sticker = {"count": 2, "since": 123}
+
+    def waiting(con, column):
+        calls.append(column)
+        return {"Agent0000": sticker}
+
+    monkeypatch.setattr(server.mobile_stickers, "waiting", waiting)
+    mobile = server._AgentsAnswer(None, mobile=True)
+    mobile_rows = {row["name"]: row for row in mobile.payload["agents"]}
+    assert set(mobile_rows) == {"Agent0000", "Agent0001"}
+    assert all("open_stickers" not in row for row in mobile_rows.values())
+    assert calls == []
+
+    desktop = server._AgentsAnswer(None)
+    desktop_rows = {row["name"]: row for row in desktop.payload["agents"]}
+    assert set(desktop_rows) == set(mobile_rows)
+    assert desktop_rows["Agent0000"]["open_stickers"] == sticker
+    assert calls == ["sender_name"]
+
+
 def test_batched_lookups_answer_like_the_per_row_ones(roster):
     rows = {row["name"]: row for row in server.graph_payload(4, True)["nodes"]}
     server._RESUME_CAPABILITY_CACHE.clear()
