@@ -402,6 +402,70 @@ def test_same_file_in_different_turns_keeps_one_chip_per_turn():
     """.replace('EVENTS', json.dumps(events)))
 
 
+def test_phone_file_turn_index_is_lazy_but_retained_chips_are_reconciled(monkeypatch):
+    import test_mobile_history as harness
+    source = harness.reader_script()
+    anchor = 'function eventTurns(list){\n'
+    assert source.count(anchor) == 1
+    counted = source.replace(anchor, anchor +
+        ' window.fixtureTurnScans=(window.fixtureTurnScans||0)+1;\n', 1)
+    monkeypatch.setattr(harness, 'reader_script', lambda: counted)
+    harness.run(r'''
+      const scans=()=>context.fixtureTurnScans||0;
+      const file=(id,shown=false)=>({id,kind:'tool',role:'assistant',text:shown?'Show files':'Read',ts:'',
+        files:[{kind:'file',label:'Fixture.md',ref:'a'.repeat(32)}],...(shown?{shown:true}:{})});
+      let rows=[ev('prompt'),ev('next-prompt'),{...ev('answer'),role:'assistant'}];
+      reply=async()=>page(rows);
+      const root=C.mount('Vega');body.append(root);await settle();
+      const node=id=>root.querySelector('[data-id="'+id+'"]');
+      const chips=()=>root.querySelectorAll('.conversation-chip');
+      const labels=()=>chips().map(c=>c.textContent);
+      const first=node('prompt');assert.ok(first);
+      assert.equal(scans(),0,'no file candidates require no turn scan');
+      assert.equal(chips().length,0);
+      await tick();assert.equal(scans(),0);
+      assert.equal(node('prompt'),first);
+      rows=[...rows,file('read')];await tick();
+      const read=node('read');assert.ok(read);
+      assert.equal(scans(),1);
+      assert.deepEqual(labels(),['File · Fixture.md']);
+      assert.equal(chips()[0].tagName,'BUTTON');
+      assert.ok(chips()[0].classList.contains('previewable'));
+      rows=[...rows,file('shown',true)];await tick();
+      const shown=root.querySelector('.conversation-shown-files');assert.ok(shown);
+      assert.equal(scans(),2);
+      assert.deepEqual(labels(),['File · Fixture.md']);
+      assert.equal(root.querySelectorAll('.conversation-files').length,0);
+      assert.equal(node('read'),read);
+      assert.ok(shown.querySelector('.conversation-chip').classList.contains('previewable'));
+      assert.ok(!shown.hidden&&!shown.parentElement.hidden);
+      rows=[...rows,ev('new-turn'),file('later')];await tick();
+      assert.equal(scans(),3);
+      assert.deepEqual(labels(),['File · Fixture.md','File · Fixture.md']);
+      assert.equal(root.querySelectorAll('.conversation-shown-files').length,1);
+      assert.equal(root.querySelector('.conversation-shown-files'),shown);
+      assert.equal(node('prompt'),first);
+      // New rows, not edits of recorded IDs, displace the old file-bearing turn.
+      for(let start=0;start<200;start+=40){
+        rows=Array.from({length:40},(_,i)=>ev('tail'+(start+i)));
+        await tick();
+      }
+      assert.deepEqual(ids(root),Array.from({length:200},(_,i)=>'tail'+i));
+      assert.ok(!node('read')&&!node('shown')&&!node('later'));
+      assert.equal(chips().length,0);
+      assert.equal(root.querySelectorAll('.conversation-shown-files').length,0);
+      assert.equal(root.querySelectorAll('.conversation-files').length,0);
+      assert.equal(scans(),8,'the last trim has no file candidates to rescan');
+      const recent=node('tail199');recent.focus();
+      await tick();
+      assert.equal(scans(),8,'unchanged file-free retained page needs no turn scan');
+      assert.equal(node('tail199'),recent);
+      assert.equal(doc.activeElement,recent);
+      assert.equal(chips().length,0);
+      C.unmount();assert.equal(root.children.length,0);
+    ''')
+
+
 def test_later_poll_dedupes_existing_chips_without_losing_the_showing_side():
     from test_mobile_history import run
     example1 = projected_example1_history()
