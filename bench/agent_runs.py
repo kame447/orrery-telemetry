@@ -769,6 +769,11 @@ def analyze_run(run, *, home, max_bytes=MAX_BYTES):
                             "observed_models": collected["models"],
                             "first_request_source": collected.get("first_request_source")}
     result["warnings"] += collected["warnings"]
+    if harness == "codex" and any(
+        type(row.get("cache_write")) is int and row.get("cache_write") == 0
+        for row in collected["usage"]
+    ):
+        result["warnings"].append("codex_cache_write_zero_not_provider_verified")
     if reader.bad_lines:
         result["warnings"].append(f"bad_json_lines:{reader.bad_lines}")
     reasons = collected["reasons"]
@@ -950,6 +955,11 @@ def render_table(result):
             ("tokens.output_incl_reasoning", "out tok"), ("tokens.max_context", "max ctx")))
         lines.append(f"pairs {cell['model']} {cell['task_id']} ({cell['delta']}, n={cell['n_pairs']}): "
                      f"median delta {shown}")
+    if any(
+        "codex_cache_write_zero_not_provider_verified" in (run.get("warnings") or [])
+        for run in result.get("runs", [])
+    ):
+        lines.append("codex_cache_write_zero_not_provider_verified: Codex cache_write 0 may be client-normalized when the provider omits it and is not provider-verified.")
     return "\n".join(lines)
 
 

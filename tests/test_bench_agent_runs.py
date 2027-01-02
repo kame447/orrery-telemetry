@@ -736,6 +736,55 @@ def test_codex_uncached_input_requires_observed_write_for_every_request(tmp_path
     assert val(run, "tokens.uncached_input") == ((1200 - total_write, None) if observed else (None, "missing"))
 
 
+def test_codex_zero_write_warning_preserves_value_and_pair_metrics(tmp_path):
+    warning = "codex_cache_write_zero_not_provider_verified"
+    note = "codex_cache_write_zero_not_provider_verified: Codex cache_write 0 may be client-normalized when the provider omits it and is not provider-verified."
+
+    def record(label, writes, derived=False):
+        records = []
+        cumulative = 0
+        for i, write_tokens in enumerate(writes, 1):
+            last = usage_codex(1000, 400, 50, write_tokens)
+            cumulative = None if write_tokens is None or cumulative is None else cumulative + write_tokens
+            total = usage_codex(i * 1000, i * 400, i * 50, cumulative)
+            if write_tokens is None:
+                del last["cache_write_input_tokens"]
+            if cumulative is None:
+                del total["cache_write_input_tokens"]
+            records.append(codex_token(7 * i, total, {} if derived else last))
+        return codex_run(tmp_path / label, records, run_id=label, condition=label, pair_id="fixture")
+
+    runs = [
+        (record("A", [0, 0], derived=True), 0, 1200, True, 2),
+        (record("B", [100, 0]), 100, 1100, True, 2),
+        (record("positive", [100]), 100, 500, False, 1),
+        (record("missing", [None]), None, None, False, 1),
+        (claude_run(tmp_path / "claude", [assistant(8, "fixture", usage(600, 400, 0, 50))],
+                    run_id="claude", condition="claude"), 0, 600, False, 1),
+    ]
+    for spec, write_tokens, uncached, warns, requests in runs:
+        result = analyze([spec], tmp_path)
+        run, = result["runs"]
+        assert run["warnings"].count(warning) == int(warns)
+        assert val(run, "model_requests") == (requests, None)
+        assert val(run, "tokens.cache_write") == (write_tokens, "missing" if write_tokens is None else None)
+        assert val(run, "tokens.uncached_input") == (uncached, "missing" if uncached is None else None)
+        before = json.dumps(result, sort_keys=True)
+        assert ar.render_table(result).count(note) == int(warns)
+        assert json.dumps(result, sort_keys=True) == before
+
+    result = analyze([runs[0][0], runs[1][0]], tmp_path)
+    groups = {group["condition"]: group["metrics"] for group in result["groups"]}
+    assert groups["A"]["tokens.cache_write"] == {"n": 1, "median": 0, "min": 0, "max": 0}
+    assert groups["B"]["tokens.cache_write"] == {"n": 1, "median": 100, "min": 100, "max": 100}
+    pair, = result["pairs"]["medians"]
+    assert pair["metrics"]["tokens.cache_write"] == {"n": 1, "median": 100}
+    assert pair["metrics"]["tokens.uncached_input"] == {"n": 1, "median": -100}
+    before = json.dumps(result, sort_keys=True)
+    assert ar.render_table(result).count(note) == 1
+    assert json.dumps(result, sort_keys=True) == before
+
+
 def test_codex_exec_cells_count_nested_tool_calls(tmp_path):
     cell1 = ("const r = await Promise.all([tools.exec_command({cmd: `ls ${SECRET}`}),\\n"
              "  tools.exec_command({cmd: 'pwd'})]);\\n"

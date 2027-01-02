@@ -315,8 +315,9 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
     (verified: `total = input + output`), so `uncached_input = input − cached −
     cache_write`, `cumulative_input = Σ input`, `max_context = max input`.
     `output_tokens` already includes reasoning tokens. Codex logs
-    `cache_write_input_tokens`; it was 0 in every observed event (provider-reported,
-    not inferred), and `tokens.cache_write` passes the logged value through.
+    `cache_write_input_tokens`; it was 0 in every observed client-log event.
+    A provider omission may be normalized to zero, so logged/derived zero
+    is not verified provider zero. `tokens.cache_write` retains the recorded value.
   - agy: `input_tokens` is the uncached part (`cache_read_tokens` grows
     separately); `cache_write` is `unsupported`.
   **Reasoning**: in every harness `output` already contains reasoning/thinking, so
