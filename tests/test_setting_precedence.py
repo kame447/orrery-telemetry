@@ -748,7 +748,7 @@ def test_n1_values_given_every_time_since_before_the_record_stay_put(tmp_path):
     assert runs == [(custom_path, sys.executable, {"AGENTSTACK_PATH", "AGENTSTACK_PYTHON"})] * 3
 
 
-def test_p2_3_the_launchd_plist_escapes_every_value(tmp_path):
+def _render_and_check_awkward_dashboard_plist(tmp_path):
     import plistlib
 
     text = INSTALLER.read_text(encoding="utf-8")
@@ -784,6 +784,11 @@ def test_p2_3_the_launchd_plist_escapes_every_value(tmp_path):
     assert variables["AGENTSTACK_CODEX_CHILD_CONFIG_OVERLAY"] == awkward
     # Escaped once, not twice.
     assert variables["AGENTSTACK_CLAUDE_MODELS"] == "a&b"
+    return plist
+
+
+def test_p2_3_the_launchd_plist_escapes_every_value(tmp_path):
+    plist = _render_and_check_awkward_dashboard_plist(tmp_path)
     if shutil.which("plutil"):
         lint = subprocess.run(["plutil", "-lint", str(plist)], capture_output=True, text=True)
         assert lint.returncode == 0, lint.stdout + lint.stderr

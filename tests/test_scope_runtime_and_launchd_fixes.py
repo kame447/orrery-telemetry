@@ -1024,6 +1024,17 @@ def test_launchd_install_rejects_an_unknown_xml_tag_before_bootout(tmp_path):
     assert not (tmp_path / "launchctl-calls").exists()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="native macOS plutil lint")
+def test_dashboard_launchd_plist_native_lint(tmp_path):
+    from test_setting_precedence import _render_and_check_awkward_dashboard_plist
+
+    # Use the same renderer and escaping assertions as the portable test,
+    # but require Apple's actual validator on the macOS lane.
+    plist = _render_and_check_awkward_dashboard_plist(tmp_path)
+    lint = subprocess.run(["/usr/bin/plutil", "-lint", str(plist)], capture_output=True, text=True)
+    assert lint.returncode == 0, lint.stdout + lint.stderr
+
+
 def test_launchd_plist_restore_reports_copy_failure_without_replacing_live_file(tmp_path):
     live = tmp_path / "job.plist"
     previous = tmp_path / "job.plist.prev"
