@@ -109,6 +109,88 @@ def test_single_launch(endpoint,monkeypatch,pending):
     assert endpoint(body)[0]==400 and len(launches)==1 and launches[0]["access"]=="full"
 
 
+@pytest.mark.parametrize("case", ["legacy", "same", "id", "home", "pair", "removed", "added"])
+def test_reconfigure_review_is_bound_to_the_retained_codex_account(tmp_path, monkeypatch, case):
+    # Only the local review/reservation boundary is exercised. No exit, launch,
+    # account login or permission change is permitted by this fixture.
+    monkeypatch.setattr(reconfigure, "reviews", reconfigure.Reviews())
+    monkeypatch.setattr(server, "RUNTIME_DIR", str(tmp_path))
+    start = "1"*64
+    sid = "sid"
+    state = dict(agent_name="Example", agent_id=7, project_key="fixture-project",
+                 program="codex", launch_origin="child", standalone=True, codex_standalone=True,
+                 registration_token="fixture-registration", pane_launch="fixture-pane")
+    if case not in ("legacy", "added"):
+        state.update(named_codex_id="fixture-a", named_codex_home="/fixture/account-a")
+    old_grant = dict(access="normal", sid=sid, generation="a"*32, phase="bound")
+    state["restart_access"] = old_grant.copy()
+    saved = dict(base="default", tools={})
+    live = dict(session_id="$7", created=1)
+    row = dict(name="Example", parent_state="top", history_binding="bound", history_session_id=sid,
+               act_state="wait", permission_resume_supported=True, harness_kind="codex",
+               running=True, access_mode="normal", model_raw="first", effort="high")
+    row["reconfigure_v1"] = reconfigure.controls(row, {
+        "browser_use": dict(mode="off", can_change=True),
+        "computer_use": dict(value="off", can_change=True),
+    }, True)
+    monkeypatch.setattr(server, "tmux_state", lambda: {"Example": live})
+    monkeypatch.setattr(server, "_card_session_env", lambda *a, **kw: None)
+    monkeypatch.setattr(server, "_roster_scope", lambda: {"fixture": True})
+    monkeypatch.setattr(server, "_expected_action_launch", lambda n, revision, program, **kw:
+                        (n, revision, program) == ("Example", start, "codex"))
+    monkeypatch.setattr(server, "_child_resume_module", lambda: child_resume)
+    monkeypatch.setattr(child_resume, "tools_change_lock", lambda *a: contextlib.nullcontext())
+
+    def material(name, history, *, live=None):
+        assert (name, history, live) == ("Example", sid, {"session_id": "$7", "created": 1})
+        return "codex", "codex", state.copy(), None, saved.copy(), str(tmp_path)
+
+    def preflight(*a, **kw):
+        assert kw["check_only"] is True and "restart" not in kw
+        return dict(ok=True, action="validated")
+
+    def forbidden(*a, **kw):
+        pytest.fail("review or reserve must not stop or launch the agent")
+
+    monkeypatch.setattr(server, "_permission_resume_material", material)
+    monkeypatch.setattr(server, "build_agents", lambda *a, **kw: [row])
+    monkeypatch.setattr(server, "_launch_model_choice", lambda *a:
+                        dict(model="second", effort="high", connection={}))
+    monkeypatch.setattr(server, "_jump_with_tools", preflight)
+    monkeypatch.setattr(server, "_do_exit", forbidden)
+    monkeypatch.setattr(server, "do_resume", forbidden)
+    body = request()
+    body["permission"]["reconfigure"] = {"model": "second"}
+    actor = "fixture-operator"
+    preview = server._reconfigure("/api/jump", body, actor)
+    assert preview["ok"] and preview["before"]["access"] == preview["after"]["access"] == "normal"
+    assert not child_resume.full_access_bound(tmp_path, state, sid)
+    body["check_only"] = False
+    body["permission"]["review"] = preview["review"]
+
+    if case in ("id", "pair"):
+        state["named_codex_id"] = "fixture-b"
+    if case in ("home", "pair"):
+        state["named_codex_home"] = "/fixture/account-b"
+    if case == "removed":
+        del state["named_codex_id"], state["named_codex_home"]
+    if case == "added":
+        state.update(named_codex_id="fixture-a", named_codex_home="/fixture/account-a")
+
+    if case in ("legacy", "same"):
+        assert server._reconfigure("/api/jump", body, actor)["operation"]
+        with pytest.raises(ValueError) as stale:
+            server._reconfigure("/api/jump", body, actor)
+        assert str(stale.value) == reconfigure.STALE
+    else:
+        with pytest.raises(ValueError) as stale:
+            server._reconfigure("/api/jump", body, actor)
+        assert str(stale.value) == reconfigure.STALE
+        assert all(entry["phase"] == "review" for entry in reconfigure.reviews.entries.values())
+    assert state["restart_access"] == old_grant
+    assert not child_resume.full_access_bound(tmp_path, state, sid)
+
+
 def test_expired_review(monkeypatch):
     store=reconfigure.Reviews()
     review=store.issue("binding",{})["review"]

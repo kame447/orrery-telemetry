@@ -14438,7 +14438,8 @@ def _restart_snapshot(name, sid, start):
     module = _child_resume_module()
     document = module.native_resume_input(Path(RUNTIME_DIR), state) if provider in harness_runtime.HARNESSES else {}
     identity = {k: state.get(k) for k in ("agent_id", "program", "project_key", "registration_token",
-                "worktree", "full_access", "restart_access", "harness_state_dir", "gemini_launch", "pane_launch")}
+                "worktree", "full_access", "restart_access", "harness_state_dir", "gemini_launch", "pane_launch",
+                "named_codex_id", "named_codex_home")}
     info = os.stat(cwd)
     pane = identity.pop("pane_launch")
     binding = (reconfigure.digest([_roster_scope(), name, sid, identity, cwd, info.st_dev, info.st_ino,
