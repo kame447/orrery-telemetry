@@ -930,13 +930,19 @@ function renderActivity(privacyChange=false){
  // Rows keep their element while their event and the agents it names stay
  // the same, so an unchanged poll touches no list DOM and a new Mail event
  // only builds one row.
- const visuals=new Map((network?.agents||snapshot.agents).map(a=>[a.name,
-  [a.displayName||'',a.provider||'',a.model||'',a.isRemote?1:0,a.machineSlug||'',a.machineName||'',a.machineColor||'',a.qualified_name||''].join('\u0000')]));
+ // Resolve the display source once, then format only names used by the visible activity.
+ const visualAgents=new Map();
+ for(const a of network?.agents||[])visualAgents.set(a.name,a);
  // The snapshot keeps the local machine colour; the merged peer roster leaves
  // it empty for local agents, so let the snapshot win for names it owns.
- for(const a of snapshot.agents)visuals.set(a.name,
-  [a.displayName||'',a.provider||'',a.model||'',a.isRemote?1:0,a.machineSlug||'',a.machineName||'',a.machineColor||'',a.qualified_name||''].join('\u0000'));
- const visual=name=>visuals.get(name)||'';
+ for(const a of snapshot.agents)visualAgents.set(a.name,a);
+ const visuals=new Map();
+ const visual=name=>{
+  const previous=visuals.get(name);if(previous!==undefined)return previous;
+  const a=visualAgents.get(name);
+  const key=a?[a.displayName||'',a.provider||'',a.model||'',a.isRemote?1:0,a.machineSlug||'',a.machineName||'',a.machineColor||'',a.qualified_name||''].join('\u0000'):'';
+  visuals.set(name,key);return key;
+ };
  const base=JSON.stringify([OrreryPeople.masked(),merged,snapshot.window,mailPage?.window||'',kind,agentFilter,mergedNote]);
  // The roster can drop a past agent while its Mail filter is still active.
  const exactMail=agentFilter&&mailParty(agentFilter);
