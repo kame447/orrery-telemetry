@@ -291,8 +291,52 @@ def test_mcp_node_opens_read_only_mail_and_ordinary_nodes_keep_their_ui(mode):
         assert js("document.querySelector('.mail-node-direction').textContent") == "Sent"
         assert js("(()=>{const d=document.querySelector('#mail-node-reader');return d.clientWidth<=innerWidth&&"
                   "d.scrollWidth<=d.clientWidth+1&&!d.querySelector('textarea,input,[role=tab]')})()")
-        js("document.querySelector('.mail-node-older').click()")
-        wait("document.querySelectorAll('.mail-node-card').length===2")
+        js("""(()=>{
+            const capture=window.fixtureMailCardReuse={
+                first:document.querySelector('.mail-node-card'),created:[],responseReady:false,
+                createDescriptor:Object.getOwnPropertyDescriptor(document,'createElement'),
+                fetchDescriptor:Object.getOwnPropertyDescriptor(window,'fetch')
+            };
+            const create=document.createElement,fetchOriginal=window.fetch;
+            const gate=new Promise(resolve=>{capture.release=resolve;});
+            document.createElement=function(...args){
+                const n=Reflect.apply(create,this,args);
+                if(n.tagName==='ARTICLE')capture.created.push(n);
+                return n;
+            };
+            window.fetch=function(...args){
+                const response=Reflect.apply(fetchOriginal,this,args),input=args[0];
+                const older=typeof input==='string'&&
+                    (input.startsWith('/api/mail/node-history?')||input.startsWith('/view/mail/node-history?'))&&
+                    new URL(input,location.href).searchParams.has('cursor');
+                return older?response.then(r=>{capture.responseReady=true;return gate.then(()=>r);}):response;
+            };
+        })()""")
+        try:
+            js("document.querySelector('.mail-node-older').click()")
+            wait("window.fixtureMailCardReuse.responseReady===true")
+            assert js("""(()=>{const c=window.fixtureMailCardReuse;return {
+                same:document.querySelector('.mail-node-card')===c.first,
+                added:c.created.filter(n=>n.matches('.mail-node-card')).length,
+                cards:document.querySelectorAll('.mail-node-card').length,
+                pending:document.querySelector('.mail-node-older').disabled&&
+                    document.querySelector('.mail-node-status').textContent.includes('Loading older')
+            };})()""") == dict(same=True, added=0, cards=1, pending=True)
+            js("window.fixtureMailCardReuse.release()")
+            wait("document.querySelectorAll('.mail-node-card').length===2")
+            assert js("""(()=>{const c=window.fixtureMailCardReuse;return {
+                same:document.querySelector('.mail-node-card')===c.first,
+                added:c.created.filter(n=>n.matches('.mail-node-card')).length
+            };})()""") == dict(same=True, added=1)
+        finally:
+            js("""(()=>{
+                const c=window.fixtureMailCardReuse;c.release();
+                if(c.createDescriptor)Object.defineProperty(document,'createElement',c.createDescriptor);
+                else delete document.createElement;
+                if(c.fetchDescriptor)Object.defineProperty(window,'fetch',c.fetchDescriptor);
+                else delete window.fetch;
+                delete window.fixtureMailCardReuse;
+            })()""")
         assert js("document.querySelectorAll('.mail-node-direction')[1].textContent") == "Received"
         calls = state["calls"][start:]
         expected = "/view/mail/node-history" if mode == "mobile" else "/api/mail/node-history"
