@@ -83,7 +83,9 @@ def _int(value):
 
 # --------------------------------------------------------------------- manifest
 
-def load_manifest(path, *, strict=False):
+def load_manifest(path, *, strict=False, fingerprint=False):
+    if fingerprint and not strict:
+        raise ManifestError("aggregate fingerprint requires strict JSON")
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as handle:
@@ -106,7 +108,11 @@ def load_manifest(path, *, strict=False):
             return result
         def reject_constant(_value):
             raise ManifestError("nonfinite aggregate JSON value")
-        return json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+        parsed = json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+        if fingerprint:
+            import hashlib
+            return parsed, hashlib.sha256(raw).hexdigest()
+        return parsed
     except (ValueError, RecursionError):
         raise ManifestError("manifest is not valid JSON") from None
 
@@ -1203,10 +1209,139 @@ def render_aggregate_report(result):
     return "\n".join(lines)
 
 
+AGGREGATE_EVIDENCE_SCHEMA = "agent_run_aggregate_evidence_v1"
+
+
+def prepare_aggregate_manifest(result, evidence, *, result_sha256):
+    """Project a supplied analyzer result and explicit evidence; never read its paths."""
+    _aggregate_shape(result, ("schema_version", "runs", "groups", "pairs"))
+    runs = result["runs"]
+    if type(result["schema_version"]) is not int or result["schema_version"] != SCHEMA_VERSION or (
+            type(runs) is not list or not 1 <= len(runs) <= MAX_RUNS):
+        raise ManifestError("aggregate source is not an analyzer result")
+    _aggregate_shape(evidence, ("schema", "result_sha256", "pairs"))
+    if evidence["schema"] != AGGREGATE_EVIDENCE_SCHEMA:
+        raise ManifestError("aggregate evidence schema is invalid")
+    if type(result_sha256) is not str or not _AGGREGATE_DIGEST.fullmatch(result_sha256) or (
+            evidence["result_sha256"] != result_sha256):
+        raise ManifestError("aggregate evidence does not match the supplied result")
+    if type(evidence["pairs"]) is not list or not 1 <= len(evidence["pairs"]) <= MAX_RUNS:
+        raise ManifestError("aggregate evidence pair count is invalid")
+    aliases = {"model": {}, "effort": {}}
+    identities = {"run_id": {}, "session_id": {}}
+    used = {}
+
+    def count(metric):
+        if not isinstance(metric, dict):
+            return null("missing") if metric is None else null("invalid")
+        projected = {key: metric.get(key) for key in ("value", "reason")}
+        try:
+            _aggregate_count(projected)
+        except ManifestError:
+            return null("invalid")
+        return projected
+
+    def project(spec, phase):
+        if spec is None:
+            return None
+        _aggregate_shape(spec, ("run_index", "expected_condition", "origin", "source_status",
+                                "surface", "cache_stratum", "provenance", "unknown_hold", "oracle_confirmed"))
+        index = spec["run_index"]
+        if not _int(index) or index >= len(runs) or not isinstance(runs[index], dict):
+            raise ManifestError("aggregate source run index is invalid")
+        run = runs[index]
+        if (type(spec["expected_condition"]) is not str or not spec["expected_condition"]
+                or len(spec["expected_condition"]) > 4096 or run.get("condition") != spec["expected_condition"]):
+            raise ManifestError("aggregate source condition does not match")
+        if index in used:
+            old_spec, old_arm = used[index]
+            if old_spec != spec or old_arm["phase"] != phase:
+                raise ManifestError("conflicting aggregate source run evidence")
+            return old_arm
+        if type(run.get("task_id")) is not str or not run["task_id"]:
+            raise ManifestError("aggregate source task is invalid")
+        harness = run.get("harness")
+        if harness not in HARNESSES:
+            raise ManifestError("aggregate source harness is invalid")
+        for key, values in identities.items():
+            value = run.get(key)
+            if type(value) is not str or not value or value in values:
+                raise ManifestError("aggregate source run or session is invalid or reused")
+            values[value] = index
+        labels = {}
+        for key, values in aliases.items():
+            value = run.get(key)
+            if value is not None and (type(value) is not str or not value):
+                raise ManifestError("aggregate source model or effort is invalid")
+            labels[key] = None if value is None else values.setdefault(value, f"{key}-{len(values) + 1}")
+        scope = _mapping(run.get("scope")).get("total")
+        scope = scope if scope in ("parent_only", "including_subagents") else "unknown"
+        node = _mapping(run.get("total_including_subagents"))
+        tokens = _mapping(node.get("tokens"))
+        transcript = _mapping(run.get("transcript"))
+        timing = _mapping(run.get("timing"))
+        source_status = spec["source_status"]
+        if source_status not in AGGREGATE_ENUMS["source_status"]:
+            raise ManifestError("aggregate source status is invalid")
+        if (run.get("errors") != [] or run.get("warnings") != [] or run.get("concurrent") is not False
+                or type(run.get("execution_mode")) is not str or not run["execution_mode"]
+                or _mapping(run.get("binding")).get("status") != "bound"
+                or type(transcript.get("bad_lines")) is not int or transcript["bad_lines"] != 0
+                or scope == "unknown" or not node
+                or _mapping(run.get("window")).get("end_rule") not in
+                ("first_inbound_input_after_report_sent_at", "whole_transcript:no_inbound_input_after_report")
+                or timing.get("work_end_source") != "report_sent_at"):
+            source_status = "incomplete"
+        start = transcript.get("first_request_source")
+        if start not in AGGREGATE_ENUMS["start_source"] or start != timing.get("work_start_source"):
+            start = "unknown"
+        outcome = _mapping(run.get("outcome"))
+        arm = dict(phase=phase, harness=harness, **labels, origin=spec["origin"],
+                   source_status=source_status, surface=spec["surface"], scope=scope,
+                   cache_stratum=spec["cache_stratum"],
+                   request_basis={"claude-code": "claude_request_ids", "codex": "codex_usage_advances",
+                                  "agy": "agy_planner_steps"}[harness],
+                   provider_write_basis="unknown", input_basis="includes_cache",
+                   output_basis="raw_provider" if harness == "agy" else "includes_reasoning",
+                   start_source=start, provenance=spec["provenance"],
+                   quality={**{key: outcome.get(key) for key in OUTCOME_INTS},
+                            "unknown_hold": spec["unknown_hold"], "oracle_confirmed": spec["oracle_confirmed"]},
+                   metrics=dict(request_observations=count(node.get("model_requests")),
+                                physical_requests={"value": None, "reason": "unverified"},
+                                input_tokens=count(tokens.get("cumulative_input")),
+                                cache_read_tokens=count(tokens.get("cache_read")),
+                                cache_write_recorded_tokens=count(tokens.get("cache_write")),
+                                cache_write_provider_tokens={"value": None, "reason": "unverified"},
+                                output_tokens=count(tokens.get("output_incl_reasoning"))))
+        _aggregate_arm(arm, phase)
+        used[index] = (spec, arm)
+        return arm
+
+    pairs = []
+    for item in evidence["pairs"]:
+        _aggregate_shape(item, ("before_phase", "after_phase", "before", "after"))
+        a, b = item["before_phase"], item["after_phase"]
+        if (a, b) not in (*AGGREGATE_TRANSITIONS, *AGGREGATE_CUMULATIVE):
+            raise ManifestError("aggregate source phases are not a declared comparison")
+        before, after = project(item["before"], a), project(item["after"], b)
+        if before is not None and after is not None:
+            ra, rb = (runs[item[key]["run_index"]] for key in ("before", "after"))
+            if (ra["task_id"] != rb["task_id"] or ra.get("execution_mode") != rb.get("execution_mode")):
+                raise ManifestError("aggregate source task or execution mode does not match")
+        pairs.append(dict(pair_id=f"pair-{len(pairs) + 1}", before_phase=a, after_phase=b,
+                          before=before, after=after))
+    manifest = {"schema": AGGREGATE_SCHEMA, "pairs": pairs}
+    analyze_aggregate_report(manifest)  # Also check declared cross-pair identities.
+    return manifest
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("manifest")
-    parser.add_argument("--aggregate-report", action="store_true", help="report supplied anonymous pairs without opening transcripts")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--aggregate-report", action="store_true", help="report supplied anonymous pairs without opening transcripts")
+    modes.add_argument("--prepare-aggregate", action="store_true", help="project a supplied analyzer result and evidence into an aggregate manifest")
+    parser.add_argument("--evidence-sidecar", help="explicit evidence JSON, required for --prepare-aggregate")
     parser.add_argument("--json", action="store_true", help="print the full JSON result instead of the table")
     parser.add_argument("--out", help="also write the JSON result here (the only file this tool writes)")
     parser.add_argument("--max-bytes", type=int, default=MAX_BYTES, help="read cap per transcript")
@@ -1215,8 +1350,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.max_bytes <= 0:
         parser.error("--max-bytes must be positive")
+    if args.prepare_aggregate != (args.evidence_sidecar is not None):
+        parser.error("--prepare-aggregate requires --evidence-sidecar, which is not used in other modes")
     try:
-        if args.aggregate_report:
+        if args.prepare_aggregate:
+            if args.home is not None or args.execution_mode is not None or args.max_bytes != MAX_BYTES:
+                parser.error("transcript options do not apply to --prepare-aggregate")
+            source, digest = load_manifest(args.manifest, strict=True, fingerprint=True)
+            result = prepare_aggregate_manifest(source, load_manifest(args.evidence_sidecar, strict=True),
+                                                result_sha256=digest)
+        elif args.aggregate_report:
             if args.home is not None or args.execution_mode is not None or args.max_bytes != MAX_BYTES:
                 parser.error("transcript options do not apply to --aggregate-report")
             result = analyze_aggregate_report(load_manifest(args.manifest, strict=True))
@@ -1232,7 +1375,7 @@ def main(argv=None):
         except OSError as error:
             print(f"agent_runs: cannot write --out: {error.strerror}", file=sys.stderr)
             return 2
-    if args.json:
+    if args.json or args.prepare_aggregate:
         json.dump(result, sys.stdout, ensure_ascii=False, indent=2, sort_keys=True)
         sys.stdout.write("\n")
     else:

@@ -218,3 +218,170 @@ def test_strict_aggregate_json_rejects_duplicate_keys_and_nonfinite(tmp_path):
             ar.load_manifest(path, strict=True)
     path.write_text('{"schema":"first","schema":"second"}', encoding="utf-8")
     assert ar.load_manifest(path) == {"schema": "second"}  # legacy reader unchanged
+
+
+def source_result_and_evidence():
+    import hashlib
+
+    runs = []
+    specs = []
+    for i, phase in enumerate(("B", "C1", "C2", "C3")):
+        scope = {"model_requests": ar.ok(11 - i),
+                 "tokens": {"cumulative_input": ar.ok(150043 - i * 10000),
+                            "cache_read": ar.ok(100000), "cache_write": ar.ok(0),
+                            "output_incl_reasoning": ar.ok(626)}}
+        runs.append(dict(run_id=f"fixture-private-run-{i}", session_id=f"fixture-private-session-{i}",
+                         condition=phase, task_id="fixture-private-task", execution_mode="seq_AB", harness="codex", model="fixture-private-model", effort="fixture-private-effort",
+                         transcript_path="/fixture-private/path", workdir="/fixture-private/work", concurrent=False,
+                         scope={"total": "parent_only"}, metrics={"model_requests": ar.ok(999)},
+                         total_including_subagents=scope, errors=[], warnings=[], binding={"status": "bound"},
+                         transcript={"bad_lines": 0, "first_request_source": "task_started"},
+                         timing={"work_start_source": "task_started", "work_end_source": "report_sent_at"},
+                         window={"end_rule": "whole_transcript:no_inbound_input_after_report"},
+                         outcome=dict(tests_passed=7, tests_total=7, missing_changes=0, extra_changes=0)))
+        specs.append(dict(run_index=i, expected_condition=phase, origin="synthetic", source_status="complete",
+                          surface="direct_parentless", cache_stratum="warm", unknown_hold=True, oracle_confirmed=True,
+                          provenance=arm(phase, i+1)["provenance"]))
+    result = dict(schema_version=1, runs=runs, groups=[], pairs={})
+    pairs = [dict(before_phase=a, after_phase=b, before=specs[i], after=specs[i+1])
+             for i, (a,b) in enumerate(zip(("B","C1","C2"), ("C1","C2","C3")))]
+    pairs.append(dict(before_phase="B", after_phase="C3", before=specs[0], after=specs[3]))
+    sidecar = dict(schema=ar.AGGREGATE_EVIDENCE_SCHEMA, pairs=pairs)
+
+    def bind():
+        encoded = json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                             allow_nan=False).encode("ascii")
+        sidecar["result_sha256"] = hashlib.sha256(encoded).hexdigest()
+    bind()
+    return result, sidecar, bind
+
+
+def prepare_fixture(result, sidecar):
+    import hashlib
+    raw = json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                     allow_nan=False).encode("ascii")
+    return ar.prepare_aggregate_manifest(result, sidecar, result_sha256=hashlib.sha256(raw).hexdigest())
+
+
+def test_prepare_aggregate_projects_only_supplied_total_metrics_and_exact_arms():
+    result, sidecar, _ = source_result_and_evidence()
+    manifest = prepare_fixture(result, sidecar)
+    assert "fixture-private" not in json.dumps(manifest)
+    assert "result_sha256" not in manifest
+    assert manifest["pairs"][0]["before"] == manifest["pairs"][-1]["before"]
+    assert manifest["pairs"][2]["after"] == manifest["pairs"][-1]["after"]
+    before = manifest["pairs"][0]["before"]
+    assert before["metrics"]["request_observations"] == ar.ok(11)  # no parent fallback
+    assert before["metrics"]["cache_write_recorded_tokens"] == ar.ok(0)
+    assert before["metrics"]["cache_write_provider_tokens"] == {"value": None, "reason": "unverified"}
+    assert before["metrics"]["physical_requests"] == {"value": None, "reason": "unverified"}
+    report_data = ar.analyze_aggregate_report(manifest)
+    assert "fixture-private" not in json.dumps(report_data)
+    assert [p["status"] for p in report_data["pairs"]] == ["synthetic_comparable"]*4
+    assert report_data["pairs"][-1]["deltas"]["input_tokens"] == -30000
+    assert report_data["pairs"][-1]["delta_percent"]["input_tokens"] == round(-30000*100/150043, 6)
+
+    for harness, basis, start, output_basis in (
+            ("claude-code", "claude_request_ids", "api-request", "includes_reasoning"),
+            ("agy", "agy_planner_steps", "first_step", "raw_provider")):
+        result, sidecar, bind = source_result_and_evidence()
+        for run in result["runs"]:
+            run["harness"] = harness
+            run["transcript"]["first_request_source"] = start
+            run["timing"]["work_start_source"] = start
+            if harness == "agy":
+                run["total_including_subagents"]["tokens"]["cache_write"] = ar.null("unsupported")
+        bind()
+        before = prepare_fixture(result, sidecar)["pairs"][0]["before"]
+        assert before["request_basis"] == basis and before["output_basis"] == output_basis
+        assert before["metrics"]["physical_requests"]["value"] is None
+        assert before["metrics"]["cache_write_provider_tokens"]["value"] is None
+        if harness == "agy":
+            assert before["metrics"]["cache_write_recorded_tokens"] == ar.null("unsupported")
+
+
+def test_prepare_aggregate_holds_unproven_source_without_parent_fallback():
+    result, sidecar, bind = source_result_and_evidence()
+    run = result["runs"][0]
+    run["warnings"] = ["fixture-private warning"]
+    run["total_including_subagents"]["tokens"]["cache_write"] = {
+        "value": None, "reason": "invalid", "detail": "fixture-private explanation"}
+    run["total_including_subagents"]["model_requests"] = ar.ok(True)
+    sidecar["pairs"][0]["before"]["provenance"]["revision_sha256"] = None
+    bind()
+    manifest = prepare_fixture(result, sidecar)
+    before = manifest["pairs"][0]["before"]
+    assert before["source_status"] == "incomplete"
+    assert before["metrics"]["request_observations"] == ar.null("invalid")
+    assert before["metrics"]["cache_write_recorded_tokens"] == ar.null("invalid")
+    assert "fixture-private" not in json.dumps(manifest)
+    assert ar.analyze_aggregate_report(manifest)["pairs"][0]["status"] == "hold_source_incomplete"
+    run["warnings"] = []
+    run["scope"]["total"] = "unavailable"
+    run["total_including_subagents"] = {}
+    bind()
+    before = prepare_fixture(result, sidecar)["pairs"][0]["before"]
+    assert before["scope"] == "unknown" and before["metrics"]["request_observations"] == ar.null("missing")
+
+
+def test_prepare_aggregate_rejects_mismatched_or_conflicting_evidence():
+    result, sidecar, bind = source_result_and_evidence()
+    result["runs"][0]["condition"] = "different"
+    with pytest.raises(ar.ManifestError, match="does not match"):
+        prepare_fixture(result, sidecar)
+    bind()
+    with pytest.raises(ar.ManifestError, match="condition"):
+        prepare_fixture(result, sidecar)
+    result, sidecar, bind = source_result_and_evidence()
+    result["runs"][1]["session_id"] = result["runs"][0]["session_id"]
+    bind()
+    with pytest.raises(ar.ManifestError, match="invalid or reused"):
+        prepare_fixture(result, sidecar)
+    result, sidecar, bind = source_result_and_evidence()
+    result["runs"][1]["task_id"] = "different-task"
+    bind()
+    with pytest.raises(ar.ManifestError, match="task or execution mode"):
+        prepare_fixture(result, sidecar)
+    result, sidecar, _ = source_result_and_evidence()
+    duplicate = copy.deepcopy(sidecar["pairs"][-1]["before"])
+    duplicate["cache_stratum"] = "cold"
+    sidecar["pairs"][-1]["before"] = duplicate
+    with pytest.raises(ar.ManifestError, match="conflicting aggregate source run evidence"):
+        prepare_fixture(result, sidecar)
+
+
+def test_prepare_aggregate_cli_uses_only_supplied_inputs(monkeypatch, capsys):
+    result, sidecar, _ = source_result_and_evidence()
+    calls = []
+
+    def read(path, *, strict, fingerprint=False):
+        assert strict
+        calls.append(path)
+        if path == "source.json":
+            assert fingerprint
+            return result, sidecar["result_sha256"]
+        assert not fingerprint and path == "sidecar.json"
+        return sidecar
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("preparation must not open a transcript")
+
+    monkeypatch.setattr(ar, "load_manifest", read)
+    monkeypatch.setattr(ar, "analyze_manifest", forbidden)
+    monkeypatch.setattr(ar, "Reader", forbidden)
+    assert ar.main(["source.json", "--prepare-aggregate", "--evidence-sidecar", "sidecar.json"]) == 0
+    assert calls == ["source.json", "sidecar.json"]
+    assert json.loads(capsys.readouterr().out) == prepare_fixture(result, sidecar)
+
+
+def test_prepare_aggregate_fingerprint_is_exact_supplied_file_bytes(tmp_path):
+    import hashlib
+
+    path = tmp_path / "source.json"
+    raw = b'{"schema":"fixture"}\n'
+    path.write_bytes(raw)
+    parsed, digest = ar.load_manifest(path, strict=True, fingerprint=True)
+    assert parsed == {"schema": "fixture"}
+    assert digest == hashlib.sha256(raw).hexdigest()
+    with pytest.raises(ar.ManifestError, match="requires strict JSON"):
+        ar.load_manifest(path, fingerprint=True)

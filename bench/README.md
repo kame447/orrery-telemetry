@@ -204,6 +204,42 @@ python bench/agent_runs.py manifest.json --json --out result.json
 python bench/agent_runs.py manifest.json --execution-mode seq_AB
 ```
 
+### Preparing a paired aggregate from a supplied analyzer result
+
+The optional preparation mode reads only an already exported schema-version 1
+analyzer result and a separate evidence sidecar, never the transcript paths
+inside the result. The source result can contain private identifiers; keep it
+local. For example:
+
+```bash
+python bench/agent_runs.py result.json --prepare-aggregate --evidence-sidecar evidence.json --out aggregate.json
+python bench/agent_runs.py aggregate.json --aggregate-report
+```
+
+Both inputs use bounded strict JSON. The evidence sidecar is an object with
+`schema: "agent_run_aggregate_evidence_v1"`, `result_sha256` (SHA-256 of
+the exact supplied result file bytes), and `pairs`. Each pair has
+`before_phase`, `after_phase`, and `before`/`after` evidence or null.
+Each non-null arm supplies `run_index` (zero-based index in the result's
+`runs`), `expected_condition` (exact result condition), `origin`,
+`source_status`, `surface`, `cache_stratum`, the fourteen opaque
+`provenance` digests from the aggregate schema below, `unknown_hold`, and
+`oracle_confirmed`. The caller supplies phase assignments, actual build
+and condition evidence, and independent quality witnesses; preparation does
+not certify them. Identical run evidence can be reused across cumulative
+and stage comparisons; conflicting evidence or run/session reuse is rejected.
+
+Metrics are projected only from `total_including_subagents` using its declared
+scope, with no parent-only fallback. Provider write and physical request totals
+remain unverified null; logged zero remains a recorded zero. Invalid numerical
+fields become null with a fixed reason, not raw diagnostics. Unbound, incomplete,
+concurrent, or warning-bearing sources cannot be promoted to complete. Outcome
+counts come from the result, while the missing independent quality evidence must
+be declared null/false. A historical arm without effective-build evidence remains
+HOLD. The generated manifest contains opaque provenance digests but no original
+run/session IDs, labels, paths, warning text, or source-file digest; keep it
+local too. The final aggregate report omits the provenance digests.
+
 ### Paired supplied-aggregate report (no transcripts or model calls)
 
 Use the same instrument with an explicit anonymous aggregate file:
