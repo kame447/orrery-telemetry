@@ -4561,6 +4561,7 @@ async function send(voiceSend=false){
   if((p.voiceSend||p.converse)&&p.pending){
    p.pending.commitMs=result.commit_received_ms;
   }
+  p.manualRefusalReason=manualRefusalCode(p,result);
   if(p.voiceSend||p.mode==='steer')p.error=result.error;
   phase=result.state==='accepted'?'accepted':result.state==='refused'||result.state==='cancelled'||result.state==='expired'?'refused':'unknown';
   showSendReceipt(p);
@@ -4657,6 +4658,7 @@ async function status(){
  try{const result=await request('status',{epoch:p.epoch,intent:p.intent},controller,8000,p.mode==='steer');
   if(g!==generation||!sheet.open)return;
   if(result.intent!==p.intent||result.mode!==p.mode||result.target?.revision!==p.target.revision)throw Error('unavailable');
+  p.manualRefusalReason=manualRefusalCode(p,result);
   if(p.voiceSend||p.mode==='steer')p.error=result.error;
   phase=result.state==='accepted'?'accepted':result.state==='refused'||result.state==='cancelled'||result.state==='expired'?'refused':'unknown';
   showSendReceipt(p);
@@ -5646,9 +5648,24 @@ function readerInputBar(){
  layoutInputBar(panel);
  if(typeof ResizeObserver!=='undefined'){inputObserver=new ResizeObserver(()=>layoutInputBar(panel));inputObserver.observe(panel);}
 }
+function manualRefusalCode(p,result){
+ // Display only a verified plain manual refusal. Keep the voice/Steer
+ // control error, native queue, and unknown-result paths unchanged.
+ if(p.nativeQueue||p.question||p.voiceSend||p.converse||p.mode||result?.state!=='refused'||
+    result.epoch!==p.epoch||result.intent!==p.intent||result.mode!==p.mode||
+    !p.target?.choice||result.target?.choice!==p.target.choice||result.target?.revision!==p.target.revision)return null;
+ return ['editor-not-empty','editor-not-ready','editor-changed'].includes(result.error)?result.error:null;
+}
 function queueRefusal(fallback){
  if(receipt?.error==='steer-reopen')return 'Reopen this agent to enable Steer.';
- if(!receipt?.nativeQueue)return fallback;
+ if(!receipt?.nativeQueue){
+  if(phase==='refused')switch(receipt?.manualRefusalReason){
+   case 'editor-not-empty':return 'The terminal appears to contain a draft. Check it before sending again.';
+   case 'editor-not-ready':return 'The terminal is not ready for input. Check it before sending again.';
+   case 'editor-changed':return 'The terminal changed. Check it before sending again.';
+  }
+  return fallback;
+ }
  switch(receipt.error){
   case 'editor-not-empty':return 'The terminal message box already contains a draft.';
   case 'editor-not-ready':case 'pane-locked':case 'input_busy':return 'The terminal is busy.';
