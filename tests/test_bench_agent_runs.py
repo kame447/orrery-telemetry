@@ -736,6 +736,138 @@ def test_codex_uncached_input_requires_observed_write_for_every_request(tmp_path
     assert val(run, "tokens.uncached_input") == ((1200 - total_write, None) if observed else (None, "missing"))
 
 
+@pytest.mark.parametrize("field,value,last_observed,overrides", [
+    pytest.param("input_tokens", 900, False,
+                 {"cumulative_input": None, "max_context": None, "uncached_input": None}, id="input-regressed"),
+    pytest.param("cached_input_tokens", 300, False,
+                 {"cache_read": None, "uncached_input": None}, id="cache-read-regressed"),
+    pytest.param("cache_write_input_tokens", 50, False,
+                 {"cache_write": None, "uncached_input": None}, id="cache-write-regressed"),
+    pytest.param("output_tokens", 40, False,
+                 {"output": None, "output_incl_reasoning": None}, id="output-regressed"),
+    pytest.param("reasoning_output_tokens", 5, False,
+                 {"reasoning": None}, id="reasoning-regressed"),
+    pytest.param("cached_input_tokens", 300, True, {}, id="last-usage-wins"),
+    pytest.param("cached_input_tokens", None, False,
+                 {"cache_read": None, "uncached_input": None}, id="cache-read-missing"),
+    pytest.param("cached_input_tokens", 400, False,
+                 {"cache_read": 400, "uncached_input": 1650}, id="cache-read-zero-delta"),
+])
+def test_codex_cumulative_fallback_never_invents_negative_usage(tmp_path, field, value, last_observed, overrides):
+    first = {**usage_codex(1000, 400, 50, 100), "reasoning_output_tokens": 10}
+    total = {**usage_codex(2200, 600, 90, 150), "reasoning_output_tokens": 20}
+    if value is None:
+        del total[field]
+    else:
+        total[field] = value
+    total["total_tokens"] = total["input_tokens"] + total["output_tokens"]
+    last = ({**usage_codex(1200, 200, 40, 50), "reasoning_output_tokens": 10}
+            if last_observed else {})
+    run = one(codex_run(tmp_path, [codex_token(7, first, {}), codex_token(15, total, last)]), tmp_path)
+    assert val(run, "model_requests") == (2, None)
+    expected = {"cumulative_input": 2200, "max_context": 1200, "cache_read": 600,
+                "cache_write": 150, "uncached_input": 1450, "output": 90,
+                "output_incl_reasoning": 90, "reasoning": 20}
+    expected.update(overrides)
+    for metric, count in expected.items():
+        assert val(run, "tokens." + metric) == (count, "missing" if count is None else None)
+
+
+@pytest.mark.parametrize("observations,ignored,expected", [
+    pytest.param([(400, None), (400, None)], False,
+                 [400, 0], id="adjacent-zero"),
+    pytest.param([(400, None), (None, 100), (600, None)], False,
+                 [400, 100, None], id="gap-with-last"),
+    pytest.param([(400, None), (None, None), (600, None), (650, None)], False,
+                 [400, None, None, 50], id="gap-without-last"),
+    pytest.param([(400, None), (None, 100), (600, 100), (650, None)], False,
+                 [400, 100, 100, 50], id="last-wins-across-gap"),
+    pytest.param([(400, None), (300, None), (500, None), (550, None)], False,
+                 [400, None, None, 50], id="regressed-then-reappears"),
+    pytest.param([(400, None), (400, None)], True,
+                 [400, 0], id="ignored-events-preserve-adjacency"),
+    pytest.param([(400, None), (None, 100), (400, None)], False,
+                 [400, 100, None], id="gap-equal-return-is-not-zero"),
+])
+def test_codex_cumulative_fallback_requires_adjacent_observations(tmp_path, observations, ignored, expected):
+    body = []
+    for index, (cache, last_cache) in enumerate(observations, 1):
+        total = {**usage_codex(index * 1000, cache, index * 50, index * 100),
+                 "reasoning_output_tokens": index * 10}
+        if cache is None:
+            del total["cached_input_tokens"]
+        last = ({**usage_codex(1000, last_cache, 50, 100), "reasoning_output_tokens": 10}
+                if last_cache is not None else {})
+        body.append(codex_token(index * 7, total, last))
+        if ignored and index == 1:
+            partial = {k: v for k, v in total.items() if k != "cached_input_tokens"}
+            body.extend([codex_token(8, {}, None, info=False),
+                         codex_token(9, partial, {}),
+                         codex_token(10, {"output_tokens": 1}, {})])
+    spec = codex_run(tmp_path, body)
+    path = spec["transcript_path"]
+    collected = ar.collect_codex(ar.Reader(path, ar.MAX_BYTES), SID, path)
+    assert collected["bound"] is True
+    assert collected["requests"] == len(expected)
+    # Per-request deltas must recover only after a new adjacent observation.
+    assert collected["usage"] == [
+        {"input": 1000, "cache_read": cache, "cache_write": 100,
+         "output": 50, "reasoning": 10, "codex": True} for cache in expected
+    ]
+    run = one(spec, tmp_path)
+    assert val(run, "model_requests") == (len(expected), None)
+    known_cache = None if None in expected else sum(expected)
+    metrics = {"cache_read": known_cache,
+               "uncached_input": None if known_cache is None else len(expected) * 900 - known_cache,
+               "cumulative_input": len(expected) * 1000, "max_context": 1000,
+               "cache_write": len(expected) * 100, "output": len(expected) * 50,
+               "output_incl_reasoning": len(expected) * 50, "reasoning": len(expected) * 10}
+    for metric, value in metrics.items():
+        assert val(run, "tokens." + metric) == (value, "missing" if value is None else None)
+
+
+@pytest.mark.parametrize("observations,expected", [
+    pytest.param([(0, None), (0, None)], [0, 0], id="observed-write-zero"),
+    pytest.param([(100, None), (None, 50), (175, None), (200, None)],
+                 [100, 50, None, 25], id="write-gap-with-last"),
+    pytest.param([(100, None), (None, 0), (100, None)],
+                 [100, 0, None], id="write-gap-equal-return-is-not-zero"),
+    pytest.param([(100, None), (70, None), (175, None), (200, None)],
+                 [100, None, None, 25], id="write-regressed-then-reappears"),
+    pytest.param([(100, None), (None, 50), (175, 25), (200, None)],
+                 [100, 50, 25, 25], id="last-write-wins-across-gap"),
+])
+def test_codex_cumulative_write_fallback_requires_adjacent_observations(tmp_path, observations, expected):
+    body = []
+    for index, (write, last_write) in enumerate(observations, 1):
+        total = {**usage_codex(index * 1000, index * 200, index * 50, write),
+                 "reasoning_output_tokens": index * 10}
+        if write is None:
+            del total["cache_write_input_tokens"]
+        last = ({**usage_codex(1000, 200, 50, last_write), "reasoning_output_tokens": 10}
+                if last_write is not None else {})
+        body.append(codex_token(index * 7, total, last))
+    spec = codex_run(tmp_path, body)
+    path = spec["transcript_path"]
+    collected = ar.collect_codex(ar.Reader(path, ar.MAX_BYTES), SID, path)
+    assert collected["bound"] is True
+    assert collected["requests"] == len(expected)
+    assert collected["usage"] == [
+        {"input": 1000, "cache_read": 200, "cache_write": write,
+         "output": 50, "reasoning": 10, "codex": True} for write in expected
+    ]
+    run = one(spec, tmp_path)
+    assert val(run, "model_requests") == (len(expected), None)
+    known_write = None if None in expected else sum(expected)
+    metrics = {"cache_write": known_write, "cache_read": len(expected) * 200,
+               "uncached_input": None if known_write is None else len(expected) * 800 - known_write,
+               "cumulative_input": len(expected) * 1000, "max_context": 1000,
+               "output": len(expected) * 50, "output_incl_reasoning": len(expected) * 50,
+               "reasoning": len(expected) * 10}
+    for metric, value in metrics.items():
+        assert val(run, "tokens." + metric) == (value, "missing" if value is None else None)
+
+
 def test_codex_exec_cells_count_nested_tool_calls(tmp_path):
     cell1 = ("const r = await Promise.all([tools.exec_command({cmd: `ls ${SECRET}`}),\\n"
              "  tools.exec_command({cmd: 'pwd'})]);\\n"

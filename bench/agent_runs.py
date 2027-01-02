@@ -405,6 +405,7 @@ def collect_codex(reader, session_id, path, cutoff=None, until=None):
     window = Window(cutoff)
     first, seen_calls = True, set()
     previous = {}
+    adjacent_observed = set()
     for record in reader.records():
         if first:
             first = False
@@ -452,7 +453,10 @@ def collect_codex(reader, session_id, path, cutoff=None, until=None):
                 source = {k: cumulative[k] - previous.get(k, 0) for k in cumulative
                           if k in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens",
                                    "reasoning_output_tokens")
-                          and (k in previous or not previous)}
+                          and (k in adjacent_observed or not previous)
+                          and cumulative[k] >= previous.get(k, 0)}
+            # Only adjacent accepted observations can attribute a delta to this request.
+            adjacent_observed = {k for k, v in cumulative.items() if v >= previous.get(k, 0)}
             for k, v in cumulative.items():
                 previous[k] = max(v, previous.get(k, 0))
             out["requests"] += 1
