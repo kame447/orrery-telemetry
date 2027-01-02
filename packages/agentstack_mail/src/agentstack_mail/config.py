@@ -189,9 +189,9 @@ class NotificationSettings:
     enabled: bool
     signals_dir: str  # Directory for signal files
     include_metadata: bool  # Include message metadata in signal file
-    # Include up to 2000 characters of the body so notification watchers
-    # can deliver short messages without a fetch_inbox round trip. On by
-    # default so a notification normally contains enough context to act.
+    # Complete body up to 2000 characters, otherwise a 256-character preview.
+    # Short messages avoid a fetch_inbox round trip; longer ones require it.
+    # On by default.
     include_body: bool
     # fetch_inbox clears an agent's signal files, and a fetch that lands in
     # the ~1s window between a signal's write and the watcher's inject
