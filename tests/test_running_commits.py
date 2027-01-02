@@ -62,6 +62,27 @@ def test_cockpit_invalid_pid_is_unknown_without_os_query(tmp_path, monkeypatch, 
     assert calls == []
 
 
+@pytest.mark.parametrize("record,expected,expected_calls", [
+    ({"pid": 42, "commit": COCKPIT}, COCKPIT, [(42, 0)]),
+    ({"pid": False, "commit": COCKPIT}, None, []),
+    ({"pid": "42", "commit": COCKPIT}, None, []),
+    ({"pid": 42.0, "commit": COCKPIT}, None, []),
+    ({"commit": COCKPIT}, None, []),
+], ids=["positive", "false", "string", "float", "missing"])
+def test_cockpit_query_requires_a_positive_integer_pid(tmp_path, monkeypatch, record, expected, expected_calls):
+    (tmp_path / "cockpit-service.json").write_text(json.dumps(record), encoding="utf-8")
+    calls = []
+
+    def fake_kill(pid, signal):
+        calls.append((pid, signal))
+        if not isinstance(pid, int):
+            raise TypeError("fixture expected an integer PID")
+
+    monkeypatch.setattr(running_commits, "os", SimpleNamespace(kill=fake_kill))
+    assert running_commits.cockpit(tmp_path) == expected
+    assert calls == expected_calls
+
+
 def test_a_stopped_cockpit_has_no_running_commit(tmp_path):
     stopped = subprocess.Popen(["true"])
     stopped.wait()
