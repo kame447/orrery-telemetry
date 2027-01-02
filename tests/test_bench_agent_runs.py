@@ -313,6 +313,30 @@ def test_agy_steps_with_usage(tmp_path):
     assert "SECRET" not in json.dumps(run) and "TEXT" not in json.dumps(run)
 
 
+@pytest.mark.parametrize("cached,missing,expected", [
+    (-1, False, None),
+    (True, False, None),
+    ("100", False, None),
+    (None, True, None),
+    (0, False, 0),
+    (100, False, 100),
+])
+def test_agy_optional_cache_read_requires_nonnegative_integer(tmp_path, cached, missing, expected):
+    step = agy_step(2, sec=10, usage_=(100, cached), out=20)
+    if missing:
+        del step["cache_read_tokens"]
+    run = one(agy_run(tmp_path, [step]), tmp_path)
+    assert val(run, "model_requests") == (1, None)
+    assert val(run, "tokens.uncached_input") == (100, None)
+    assert val(run, "tokens.output") == (20, None)
+    assert val(run, "tokens.cache_write") == (None, "unsupported")
+    reason = "missing" if expected is None else None
+    context = None if expected is None else 100 + expected
+    assert val(run, "tokens.cache_read") == (expected, reason)
+    assert val(run, "tokens.cumulative_input") == (context, reason)
+    assert val(run, "tokens.max_context") == (context, reason)
+
+
 def test_agy_step_without_usage_is_null_not_zero(tmp_path):
     steps = [agy_step(2, sec=10, usage_=(100, 0)), agy_step(5, sec=12, usage_=None)]
     run = one(agy_run(tmp_path, steps), tmp_path)

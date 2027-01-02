@@ -518,7 +518,10 @@ def collect_agy(reader, session_id, path, cutoff=None, until=None):
             continue
         out["requests"] += 1
         # input_tokens is the uncached remainder here: cache_read_tokens is reported separately.
-        out["usage"].append(_usage_row(step["input_tokens"], step.get("cache_read_tokens"), None, step["output_tokens"]))
+        cache_read_tokens = step.get("cache_read_tokens")
+        if not _int(cache_read_tokens):
+            cache_read_tokens = None
+        out["usage"].append(_usage_row(step["input_tokens"], cache_read_tokens, None, step["output_tokens"]))
     out["first_request"], out["last_assistant"] = first, last
     out["first_request_source"] = "first_step"
     out["models"] = sorted(models)
