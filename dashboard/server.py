@@ -4848,7 +4848,8 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
     process_tree = _process_tree_snapshot() if sessions else None
     codex_apps = _codex_app_runtimes()
     now = int(time.time())
-    didx = _deliverables_index()  # {agent: [...]}（60秒キャッシュ）
+    # Mobile roster rows omit deliverable counts; leave the index to its actual consumers.
+    didx = {} if mobile else _deliverables_index()  # {agent: [...]}（60秒キャッシュ）
     one = () if only is None else (only,)
     retired_names = _retired_names(_project_key(), *one) if panes else set()
     substitutions = _name_substitutions()
