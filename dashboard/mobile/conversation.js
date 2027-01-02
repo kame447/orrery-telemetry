@@ -2933,6 +2933,8 @@ function setToolGroupOpen(group,open){
  following=atBottom();savedTop=list.scrollTop;
 }
 function regroupTools(focused=toolGroups.find(g=>g.button===document.activeElement)){
+ const demo=document.documentElement?.dataset;
+ const skipHeaderWrites=window.parent===window&&demo?.demoSync==='ready'&&demo.demo===undefined&&typeof window.OrreryDemo==='undefined';
  const stepRows=stepView?.sync({events,provider,rows:[...list.children].filter(r=>r.dataset.id!==undefined),context:stepContext(),isVisible:stepsVisible()})||new Set();
  const previous=toolGroups,used=new Set(),groups=[],byId=new Map(events.map(e=>[e.id,e]));let run=[];
  const finish=()=>{
@@ -2953,11 +2955,15 @@ function regroupTools(focused=toolGroups.find(g=>g.button===document.activeEleme
   const label=calls.length+' tool call'+(calls.length===1?'':'s'),dates=calls.map(e=>new Date(e.ts)).filter(d=>Number.isFinite(d.getTime())).sort((a,b)=>a-b);
   const times=dates.length?clock(dates[0])+(dates.length>1?'–'+clock(dates[dates.length-1]):''):'';
   const full=label+(names?' · '+names:'')+(dates.length?' · '+dates[0].toLocaleString()+(dates.length>1?' – '+dates[dates.length-1].toLocaleString():''):'');
-  const button=group.button;button.title=full;button.setAttribute('aria-label',full);button.setAttribute('aria-expanded',String(open));
-  button.querySelector('.conversation-tool-arrow').textContent=open?'▾':'▸';
-  button.querySelector('.conversation-tool-count').textContent=label;
-  button.querySelector('.conversation-tool-names').textContent=names?'· '+names:'';
-  button.querySelector('.conversation-tool-times').textContent=times;
+  const button=group.button;
+  if(!skipHeaderWrites||button.title!==full)button.title=full;
+  if(!skipHeaderWrites||button.getAttribute('aria-label')!==full)button.setAttribute('aria-label',full);
+  if(!skipHeaderWrites||button.getAttribute('aria-expanded')!==String(open))button.setAttribute('aria-expanded',String(open));
+  const writeText=(selector,value)=>{const part=button.querySelector(selector);if(!skipHeaderWrites||part.textContent!==value)part.textContent=value;};
+  writeText('.conversation-tool-arrow',open?'▾':'▸');
+  writeText('.conversation-tool-count',label);
+  writeText('.conversation-tool-names',names?'· '+names:'');
+  writeText('.conversation-tool-times',times);
   if(button.nextElementSibling!==run[0])list.insertBefore(button,run[0]);
   for(const row of run)row.hidden=!open;
   groups.push(group);run=[];

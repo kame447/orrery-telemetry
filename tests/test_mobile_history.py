@@ -469,6 +469,58 @@ def test_phone_groups_tool_runs_and_keeps_open_group_and_focus_on_poll():
       button.focus();button.onclick();
       assert.equal(button.attrs['aria-expanded'],'true');
       const original=root.querySelector('[data-id="t1"]');
+      // Count actual writes to the retained fake-DOM header, not browser reflows.
+      const selectors=['.conversation-tool-arrow','.conversation-tool-count','.conversation-tool-names','.conversation-tool-times'];
+      const parts=selectors.map(selector=>button.querySelector(selector)),texts=parts.map(part=>part.textContent);
+      const retained=root.querySelectorAll('.conversation-tool'),label=button.getAttribute('aria-label');
+      const writes=[],titleDescriptor=Object.getOwnPropertyDescriptor(button,'title');
+      let title=button.title;
+      Object.defineProperty(button,'title',{configurable:true,get:()=>title,set(value){writes.push('title');title=value;}});
+      const setAttribute=button.setAttribute,textDescriptor=Object.getOwnPropertyDescriptor(El.prototype,'textContent');
+      button.setAttribute=function(key,value){if(key==='aria-label'||key==='aria-expanded')writes.push(key);return setAttribute.call(this,key,value);};
+      for(const [i,part] of parts.entries())Object.defineProperty(part,'textContent',{
+        configurable:true,get(){return textDescriptor.get.call(this);},
+        set(value){writes.push(selectors[i]);textDescriptor.set.call(this,value);}});
+      const demoElement=Object.getOwnPropertyDescriptor(doc,'documentElement'),demoApi=Object.getOwnPropertyDescriptor(context,'OrreryDemo');
+      const frameParent=Object.getOwnPropertyDescriptor(context,'parent');
+      try{
+        // This is the real initial-off loader state: ready, no data-demo and no masker loaded.
+        doc.documentElement={dataset:{demoSync:'ready'}};delete context.OrreryDemo;context.parent=context;
+        await tick();assert.deepEqual(writes,[],'unchanged header is not rewritten');
+        parts[2].textContent='fixture drift';writes.length=0;
+        await tick();assert.deepEqual(writes,[selectors[2]],'only externally changed text is repaired');
+        button.removeAttribute('aria-label');writes.length=0;
+        await tick();assert.deepEqual(writes,['aria-label'],'missing label is restored, not mistaken for an empty string');
+        button.title='fixture drift';button.setAttribute('aria-expanded','false');parts[1].textContent='fixture drift';writes.length=0;
+        await tick();assert.deepEqual(writes,['title','aria-expanded',selectors[1]]);
+        assert.equal(button.title,label);assert.equal(button.getAttribute('aria-label'),label);
+        assert.equal(button.getAttribute('aria-expanded'),'true');
+        assert.deepEqual(parts.map(part=>part.textContent),texts);
+        const legacyWrites=['title','aria-label','aria-expanded',...selectors];
+        // Independent display-state fixtures: any possible masker provenance keeps the original setters.
+        for(const [sync,mode,loaded] of [['pending',undefined,false],['failed',undefined,false],
+          [undefined,undefined,false],['ready','on',false],['ready','off',true],['ready','off',false],
+          ['ready','unknown',false],['ready',undefined,true]]){
+          doc.documentElement={dataset:{...(sync===undefined?{}:{demoSync:sync}),...(mode===undefined?{}:{demo:mode})}};
+          if(loaded)context.OrreryDemo={on:false};else delete context.OrreryDemo;
+          writes.length=0;await tick();assert.deepEqual(writes,legacyWrites,[sync,mode,loaded].join('/'));
+        }
+        // The parent can mask an iframe which has no local Demo API or token.
+        doc.documentElement={dataset:{demoSync:'ready'}};delete context.OrreryDemo;context.parent={};
+        writes.length=0;await tick();assert.deepEqual(writes,legacyWrites,'iframe keeps the original setters');
+        delete context.parent;
+        writes.length=0;await tick();assert.deepEqual(writes,legacyWrites,'unknown frame provenance keeps the original setters');
+        assert.equal(root.querySelector('.conversation-tool-group'),button);
+        assert.equal(doc.activeElement,button);
+        assert.ok(retained.every((row,i)=>root.querySelectorAll('.conversation-tool')[i]===row&&!row.hidden));
+      }finally{
+        if(demoElement)Object.defineProperty(doc,'documentElement',demoElement);else delete doc.documentElement;
+        if(demoApi)Object.defineProperty(context,'OrreryDemo',demoApi);else delete context.OrreryDemo;
+        if(frameParent)Object.defineProperty(context,'parent',frameParent);else delete context.parent;
+        Object.defineProperty(button,'title',{...titleDescriptor,value:title});
+        delete button.setAttribute;
+        for(const part of parts)delete part.textContent;
+      }
       rows=[...rows,tool('t4','Read')];await tick();
       assert.equal(root.querySelector('.conversation-tool-group'),button,'keep the button node');
       assert.equal(root.querySelector('[data-id="t1"]'),original,'keep the row node');
