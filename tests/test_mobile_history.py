@@ -544,7 +544,38 @@ def test_phone_tool_group_range_uses_earliest_and_latest_when_middle_arrives_lat
       assert.ok(button.title.includes(new Date(last.ts).toLocaleString()));
       assert.equal(button.attrs['aria-label'],button.title);
       assert.equal(button.attrs['aria-expanded'],'true');assert.equal(doc.activeElement,button);
-      assert.deepEqual(ids(root),['t1','t3','t2'],'late arrival ordering remains unchanged');C.unmount();
+      assert.deepEqual(ids(root),['t1','t3','t2'],'late arrival ordering remains unchanged');
+      const retained=root.querySelector('[data-id="t1"]');
+      const dated=(id,ts)=>({id,kind:'tool',role:'assistant',text:'Read',ts});
+      const sameLast=dated('t5','2026-11-10T07:12:00+09:00');
+      const invalid=dated('t4','not-a-date');
+      const none=[dated('n1',''),dated('n2','invalid')];
+      const one=[dated('o1','invalid'),dated('o2',first.ts)];
+      const equal=[dated('e1',last.ts),dated('e2',sameLast.ts)];
+      rows=[...rows,invalid,sameLast,ev('break-none'),...none,ev('break-one'),...one,ev('break-equal'),...equal];
+      await tick();
+      const groups=root.querySelectorAll('.conversation-tool-group');assert.equal(groups.length,4);
+      const title=(count,earliest,latest=null)=>count+' tool calls · Read ×'+count+
+        (earliest?' · '+new Date(earliest).toLocaleString()+(latest?' – '+new Date(latest).toLocaleString():''):'');
+      const expected=[
+        [5,time(first.ts)+'–'+time(last.ts),title(5,first.ts,last.ts)],
+        [2,'',title(2,null)],
+        [2,time(first.ts),title(2,first.ts)],
+        [2,time(last.ts)+'–'+time(last.ts),title(2,last.ts,last.ts)],
+      ];
+      for(const [i,group] of groups.entries()){
+        const [count,times,full]=expected[i];
+        assert.equal(group.querySelector('.conversation-tool-count').textContent,count+' tool calls');
+        assert.equal(group.querySelector('.conversation-tool-times').textContent,times);
+        assert.equal(group.title,full);assert.equal(group.attrs['aria-label'],full);
+        assert.equal(group.attrs['aria-expanded'],String(i===0));
+      }
+      assert.equal(groups[0],button);assert.equal(root.querySelector('[data-id="t1"]'),retained);
+      assert.equal(doc.activeElement,button);
+      assert.deepEqual(root.querySelectorAll('.conversation-tool').map(r=>r.hidden),
+        [false,false,false,false,false,true,true,true,true,true,true]);
+      assert.deepEqual(ids(root),['t1','t3','t2','t4','t5','break-none','n1','n2','break-one','o1','o2','break-equal','e1','e2']);
+      C.unmount();
     ''')
 
 

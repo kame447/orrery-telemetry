@@ -2950,9 +2950,11 @@ function regroupTools(focused=toolGroups.find(g=>g.button===document.activeEleme
   const calls=run.map(r=>byId.get(r.dataset.id)),counts=new Map();
   for(const event of calls)counts.set(event.text,(counts.get(event.text)||0)+1);
   const names=[...counts].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([n,count])=>(n||'Tool')+' ×'+count).join(', ');
-  const label=calls.length+' tool call'+(calls.length===1?'':'s'),dates=calls.map(e=>new Date(e.ts)).filter(d=>Number.isFinite(d.getTime())).sort((a,b)=>a-b);
-  const times=dates.length?clock(dates[0])+(dates.length>1?'–'+clock(dates[dates.length-1]):''):'';
-  const full=label+(names?' · '+names:'')+(dates.length?' · '+dates[0].toLocaleString()+(dates.length>1?' – '+dates[dates.length-1].toLocaleString():''):'');
+  const label=calls.length+' tool call'+(calls.length===1?'':'s');
+  let minDate=null,maxDate=null,validCount=0;
+  for(const e of calls){const d=new Date(e.ts);if(Number.isFinite(d.getTime())){validCount++;if(!minDate||d<minDate)minDate=d;if(!maxDate||d>maxDate)maxDate=d;}}
+  const times=validCount?clock(minDate)+(validCount>1?'–'+clock(maxDate):''):'';
+  const full=label+(names?' · '+names:'')+(validCount?' · '+minDate.toLocaleString()+(validCount>1?' – '+maxDate.toLocaleString():''):'');
   const button=group.button;button.title=full;button.setAttribute('aria-label',full);button.setAttribute('aria-expanded',String(open));
   button.querySelector('.conversation-tool-arrow').textContent=open?'▾':'▸';
   button.querySelector('.conversation-tool-count').textContent=label;
