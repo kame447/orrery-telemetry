@@ -457,9 +457,13 @@ def collect_codex(reader, session_id, path, cutoff=None, until=None):
                 previous[k] = max(v, previous.get(k, 0))
             out["requests"] += 1
             out["last_assistant"] = stamp if stamp is not None else out["last_assistant"]
-            row = _usage_row(source.get("input_tokens"), source.get("cached_input_tokens"),
-                             source.get("cache_write_input_tokens"), source.get("output_tokens"),
-                             source.get("reasoning_output_tokens"))
+            row = _usage_row(
+                source.get("input_tokens") if _int(source.get("input_tokens")) else None,
+                source.get("cached_input_tokens") if _int(source.get("cached_input_tokens")) else None,
+                source.get("cache_write_input_tokens") if _int(source.get("cache_write_input_tokens")) else None,
+                source.get("output_tokens") if _int(source.get("output_tokens")) else None,
+                source.get("reasoning_output_tokens") if _int(source.get("reasoning_output_tokens")) else None,
+            )
             row["codex"] = True
             out["usage"].append(row)
     out["window"] = window.info()

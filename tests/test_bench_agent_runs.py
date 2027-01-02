@@ -260,6 +260,25 @@ def test_codex_cumulative_repeated_and_quota_only_events(tmp_path):
     assert "SECRET" not in json.dumps(run)
 
 
+@pytest.mark.parametrize("written,expected", [
+    (-1, (None, "missing")),
+    (True, (None, "missing")),
+    ("100", (None, "missing")),
+    (0, (0, None)),
+    (100, (100, None)),
+])
+def test_codex_invalid_last_cache_write_is_missing(tmp_path, written, expected):
+    total = usage_codex(1000, 400, 50, 100)
+    last = usage_codex(1000, 400, 50, written)
+    run = one(codex_run(tmp_path, records=[codex_token(7, total, last)]), tmp_path)
+    assert val(run, "model_requests") == (1, None)
+    assert val(run, "tokens.cumulative_input") == (1000, None)
+    assert val(run, "tokens.max_context") == (1000, None)
+    assert val(run, "tokens.cache_read") == (400, None)
+    assert val(run, "tokens.output") == (50, None)
+    assert val(run, "tokens.cache_write") == expected
+
+
 def test_codex_derives_request_from_cumulative_when_last_usage_missing(tmp_path):
     body = [codex_token(7, usage_codex(1000, 400, 50), {}), codex_token(9, usage_codex(2200, 1000, 90), {})]
     run = one(codex_run(tmp_path, body), tmp_path)
