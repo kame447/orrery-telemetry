@@ -134,6 +134,38 @@ def test_all_exact_runs_must_be_terminal_and_cache_is_bounded(reg):
     assert m.evaluate(P, CFG, rows(), 1062).state == "done"
 
 
+def test_new_ticket_does_not_reuse_an_earlier_partial_ci_observation(reg):
+    old_ticket = declare(reg, runs=(R1, R2))
+    status = {R1: ("completed", "success"), R2: ("pending", "in_progress")}
+    calls = []
+
+    def query(run):
+        calls.append(run)
+        return status[run]
+
+    m = ci.Monitor(reg, query)
+    assert m.evaluate(P, CFG, rows(), 1000) == ci.Decision("pending", old_ticket)
+    assert calls == [R1, R2]
+    next_ticket = declare(reg, runs=(R1,), now=1010)
+    assert next_ticket != old_ticket
+
+    status[R1] = None
+    assert m.evaluate(P, CFG, rows(), 1010) == ci.Decision("unknown", next_ticket)
+    assert calls == [R1, R2, R1]
+    assert not m.claim(P, CFG, rows(), 1011, old_ticket)
+    assert reg.get(P)["claimed"] == 0
+
+    status[R1] = ("completed", "success")
+    assert m.evaluate(P, CFG, rows(), 1069) == ci.Decision("unknown", next_ticket)
+    assert calls == [R1, R2, R1]
+    assert m.evaluate(P, CFG, rows(), 1070) == ci.Decision(
+        "ready", next_ticket, ((R1.label(), "success"),))
+    assert calls == [R1, R2, R1, R1]
+    assert m.claim(P, CFG, rows(), 1071, next_ticket)
+    assert m.evaluate(P, CFG, rows(), 1072) == ci.Decision("done", next_ticket)
+    assert calls == [R1, R2, R1, R1]
+
+
 @pytest.mark.parametrize("outcome", [None, ("completed", "unexpected"), ("pending", "unexpected")])
 def test_lookup_failure_and_unknown_status_do_not_make_ready(reg, outcome):
     declare(reg)
