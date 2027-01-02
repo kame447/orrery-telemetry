@@ -1075,9 +1075,11 @@ function eventTurns(list){
 // visible outside folded tools); otherwise the first previewable tool chip
 // stays so every file still opens. A new turn gets its own chip again.
 function dedupeFiles(list){
- const turns=eventTurns(list),best=new Map();
+ // The first real candidate is enough to justify computing all turn boundaries.
+ let turns=null,best=null;
  for(const e of list){
-  if(!Array.isArray(e.files))continue;
+  if(!Array.isArray(e.files)||!e.files.length)continue;
+  if(!turns){turns=eventTurns(list);best=new Map();}
   const side=turns.get(e.id)+'\0'+(e.role==='user'?'user':'assistant');
   e.files.forEach((x,index)=>{
    if(!x||typeof x!=='object')return;
@@ -1085,6 +1087,7 @@ function dedupeFiles(list){
    if(!prior||rank>prior.rank)best.set(id,{event:e.id,index,rank});
   });
  }
+ if(!turns)return null;
  const visible=new Map();
  for(const e of list){
   if(!Array.isArray(e.files)){visible.set(e.id,[]);continue;}
@@ -1125,7 +1128,7 @@ function insertFilesBox(e,row,box){
 function syncFileChips(){
  const visible=dedupeFiles(events);
  for(const e of events){
-  const files=visible.get(e.id)||[],prior=renderedFiles.get(e.id);
+  const files=visible?.get(e.id)||[],prior=renderedFiles.get(e.id);
   if(prior&&sameFiles(prior,files))continue;
   const row=eventRows.get(e.id);if(!row)continue;
   const notes=e.role==='user'&&files.length&&row.querySelector('.sent-notes');
