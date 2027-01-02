@@ -75,6 +75,56 @@ def current(store, expected, active):
     assert value.record == expected and value.active == active
 
 
+def test_unchanged_and_unknown_observations_do_not_record_a_plan():
+    with duo() as (a, b):
+        before = snapshot(a)
+        changes = (a._db.total_changes, b._db.total_changes)
+        same = Observation(I, S0.baseline.fingerprint, S0.baseline.kind, 101)
+
+        def check(result, state, reason):
+            assert (result.state, result.reason) == (state, reason)
+            assert result.record is None and result.active is None
+            assert snapshot(a) == snapshot(b) == before
+            assert (a._db.total_changes, b._db.total_changes) == changes
+            current(a, S0, None)
+            current(b, S0, None)
+
+        # A repeated delivery and a new, equivalent observation are both no-ops.
+        check(plan(a, observation=same), "no_change", "same")
+        check(plan(b, observation=same), "no_change", "same")
+        check(plan(b, observation=replace(same, observed_at=102), event_key=K2, now=103),
+              "no_change", "same")
+
+        # Unknown evidence is not an observed unchanged state or permission.
+        for observation, now, reason in (
+            (None, 102, "observation_unavailable"),
+            (replace(same, observed_at=99), 102, "observation_precedes_baseline"),
+            (replace(O1, observed_at=100), 102, "observation_order_unknown"),
+            (replace(O1, observed_at=104), 103, "future_observation"),
+            (O1, 132, "stale_observation"),
+        ):
+            check(plan(a, observation=observation, event_key=K2, now=now), "hold", reason)
+        for proof, reason in (("identity_verified", "identity_unverified"),
+                              ("observation_order_verified", "observation_order_unverified")):
+            kwargs = dict(identity=I, identity_verified=True, observation_order_verified=True,
+                          expected=S0, observation=same, event_key=K2, now=102, max_age=30)
+            kwargs[proof] = False
+            check(b.record_plan(**kwargs), "hold", reason)
+
+        # A later, distinct verified occurrence with changed content is eligible.
+        changed = replace(O1, observed_at=103)
+        result = plan(b, observation=changed, event_key=K3, now=104)
+        assert (result.state, result.reason) == ("planned", "verified_change")
+        assert result.record == S0
+        assert result.active.previous == S0 and result.active.observation == changed
+        assert result.active.event_key == K3
+        current(a, S0, result.active)
+        current(b, S0, result.active)
+        assert a._db.execute("SELECT event_key,status,run_id,receipt,applied_record "
+                             "FROM main.periodic_events").fetchall() == [(K3, "planned", None, None, None)]
+        assert snapshot(a) == snapshot(b)
+
+
 def test_two_connections_single_active_and_stale_generation():
     with duo() as (a, b):
         old_a, old_b = read(a).record, read(b).record

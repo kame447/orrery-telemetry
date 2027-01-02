@@ -14,10 +14,12 @@
 同一の owner/task は source・scope・source_generation が変わっても同じ台帳キーとなり、完全な Identity の照合が必要です。再登録で別台帳を作りません。別の正当な owner/task は区別します。現 schema は厳密な整数 1 のみです。
 `identity_verified` 等のフラグは呼出側が満たす前提であり、認証・認可の証拠ではありません。計画は不活性な記録で、実行予約・送信許可・完了証明ではありません。
 
+現メモリ実験は変化なし・不明の観測では台帳を更新しません。計画を作らなかった観測に使った未使用のイベントキーは、新たに消費済みとして記録されません。そのため、同じキーで別の新鮮な観測が届くと計画候補になり得ます。本番では予定された観測とその証明を一意に結び付け、変化なし・不明を含む再配送を識別し、同じキーに異なる観測があれば保留する仕組みが別途必要です。現実験はこの起動前の重複防止を提供しません。
+
 ## 合成試験だけ
 
 試験ファイルは `tests/test_periodic_observation.py`、`tests/test_periodic_transition.py`、`tests/test_periodic_state_sql_independent.py` です。合成 Identity、時刻、内容、完了情報のみを使用し、本物の Mail、モデル、アカウント、台帳には接続しません。
-開発時の隔離実行はそれぞれ 6、16、12 個の試験関数が合格しました。これは正式 CI・実機・障害後のディスク復旧・実際のトークン削減の証明ではありません。
+開発時の隔離実行はそれぞれ 6、16、13 個の試験関数が合格しました。これは正式 CI・実機・障害後のディスク復旧・実際のトークン削減の証明ではありません。
 
 ## まだ必要な本番境界
 
@@ -29,4 +31,4 @@
 
 ## English summary
 
-Developer-only, disconnected experiment. The comparator and transition planner are pure; the SQLite adapter uses synthetic shared memory only and loses all state when its last connection closes. A verified owner/task names one ledger across source/scope changes; full identity is still checked. A plan is inert, never a dispatch claim or proof of authority. Missing, stale, conflicting or uncertain observations and receipts hold rather than authorizing a retry. The 6, 16 and 12 isolated test functions passed; formal CI, real durability, real identity/dispatch integration, historical-ledger integrity against external deletion, and provider token savings remain unverified. No operational setup is supported by this branch.
+Developer-only, disconnected experiment. The comparator and transition planner are pure; the SQLite adapter uses synthetic shared memory only and loses all state when its last connection closes. A verified owner/task names one ledger across source/scope changes; full identity is still checked. A plan is inert, never a dispatch claim or proof of authority. Unchanged and unknown observations do not write the ledger or consume an otherwise unused event key. A future ingress must bind and deduplicate each verified occurrence, and hold conflicting evidence for the same key before any dispatch. Missing, stale, conflicting or uncertain observations and receipts hold rather than authorizing a retry. The 6, 16 and 13 isolated test functions passed; formal CI, real durability, real identity/dispatch integration, historical-ledger integrity against external deletion, and provider token savings remain unverified. No operational setup is supported by this branch.
