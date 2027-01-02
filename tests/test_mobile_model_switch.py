@@ -835,6 +835,63 @@ SLOW = """window.limits=[];window.E=[];window.views=[];
 
 
 @session
+@pytest.mark.parametrize("case", ["same", "stale-displayed", "pending-undo", "owner-replaced"])
+def test_reselecting_displayed_effort_currently_requests_same_setting(page, case):
+    """Characterize the same-detent path against a fake session, not a native command."""
+    js, wait = page
+    js(SLOW)
+    js("""Object.assign(roster,{provider:'openai',harness:'codex',model:'gpt-6.3-astra',
+      efforts:['low','medium','high'],effort:'low',effort_count:3,effort_index:0,effort_live:true});
+      document.querySelector('.reader-summary').click();
+      window.refreshEffortFixture=()=>OrreryMobileProfile.paintRuntime(document.querySelector('.reader-summary'));""")
+    wait("document.querySelector('.reader-scrubber')?.tabIndex===0")
+    assert js("document.querySelector('.reader-scrubber').getAttribute('aria-valuetext')") == 'low'
+    assert js("views.length===0&&E.length===0")
+    if case == "stale-displayed":
+        # The displayed level is not proof of the most recent observation.
+        # Keep this witness and the commit in one JS call before any repaint.
+        assert js("""(()=>{
+          roster.effort='high';roster.effort_index=2;
+          const shown=document.querySelector('.reader-scrubber').getAttribute('aria-valuetext'),
+            observed=OrreryMobileProfile.agent(OrreryMobileTerminal.current()).effort;
+          effort('Enter');
+          return {shown,observed,views:views.length};
+        })()""") == dict(shown='low', observed='high', views=1)
+    if case in ("pending-undo", "owner-replaced"):
+        js("effort('ArrowRight');effort('Enter')")
+        wait("views.length===1")
+        js("answer({ok:true,ticket:'a'.repeat(32)})")
+        wait("E.length===1&&!!OrreryMobileTerminal.checkingSettings()")
+        assert js("E") == ['medium']
+        if case == "pending-undo":
+            # The old observed value is still low, but undoing the submitted
+            # medium selection must not be discarded as a same-value no-op.
+            assert js("roster.effort") == 'low'
+            js("effort('ArrowLeft')")
+        else:
+            # A replacement shares the displayed low level, not its prior
+            # identity. The old pending notice is cleared; a new view must
+            # independently check the owner. The synthetic server refuses it.
+            js("roster.mail_agent_id=9999;refreshEffortFixture()")
+            wait("toast()===''&&document.querySelector('.reader-scrubber').getAttribute('aria-valuetext')==='low'")
+            assert js("!OrreryMobileTerminal.checkingSettings()")
+    if case != "stale-displayed":
+        assert js("document.querySelector('.reader-scrubber').getAttribute('aria-valuetext')") == 'low'
+        # No further detent change: only commit the displayed value. The view
+        # request is synchronous with the event, before a ticket can be returned.
+        assert js("effort('Enter');views.length") == 1
+    assert js("E") == (['medium'] if case in ('pending-undo', 'owner-replaced') else [])
+    if case == "owner-replaced":
+        js("answer({ok:false,error:'The agent changed. Refresh to continue'})")
+        wait("toast()==='The agent changed. Refresh to continue'")
+        assert js("E") == ['medium']
+        return
+    js("answer({ok:true,ticket:'b'.repeat(32)})")
+    wait("E.length===" + ("2" if case == "pending-undo" else "1"))
+    assert js("E") == (['medium', 'low'] if case == 'pending-undo' else ['low'])
+
+
+@session
 def test_switch_and_effort_wait_for_a_roster_that_takes_12_seconds(page):
     js, wait = page
     js(SLOW)
