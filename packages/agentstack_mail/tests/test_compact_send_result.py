@@ -8,7 +8,8 @@ Two independent behaviors, both measured on 2026-08-13:
   product default; an explicit false retains the compatibility shape.
 - Notification signals carried no body, so every recipient paid a fetch_inbox
   round trip even for a one-word message — the dominant share of
-  notification→reply latency. Signals carry up to 2000 body characters.
+  notification→reply latency. Signals carry complete bodies up to 2000
+  characters; longer messages carry a 256-character preview.
 """
 
 from __future__ import annotations
@@ -271,17 +272,39 @@ def test_waiting_tool_keeps_every_notification(monkeypatch: pytest.MonkeyPatch, 
     assert len(_signal_files(tmp_path)) == 1
 
 
-@pytest.mark.parametrize("length", [2000, 2001])
+@pytest.mark.parametrize("length,preview_length", [
+    (1, 1), (256, 256), (257, 257), (1999, 1999), (2000, 2000),
+    (2001, 256), (5000, 256),
+])
 def test_signal_reports_the_2000_character_body_boundary(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, length: int
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, length: int, preview_length: int
 ) -> None:
+    from test_identity_contract import _payload
+
     _configure(
         monkeypatch,
         tmp_path,
         AGENTSTACK_MAIL_NOTIFICATIONS_ENABLED="true",
         AGENTSTACK_MAIL_NOTIFICATIONS_INCLUDE_BODY="true",
+        AGENTSTACK_MAIL_SIGNAL_CLEAR_GRACE_SECONDS="0",
     )
-    asyncio.run(_send(tmp_path, "文" * length))
+    body = "文" * (length - 1) + "末"
+    payload = asyncio.run(_send(tmp_path, body))["deliveries"][0]["payload"]
     message = _read_signal(tmp_path)["message"]
-    assert message["body_snippet"] == "文" * 2000
-    assert message["body_truncated"] is (length > 2000)
+    assert message == {
+        "id": payload["id"], "from": "BlueLake", "subject": "probe",
+        "importance": "normal", "body_snippet": body[:preview_length],
+        "body_truncated": length > 2000,
+    }
+
+    async def fetch():
+        async with Client(app.build_mcp_server()) as client:
+            return _payload(await client.call_tool("fetch_inbox", {
+                "project_key": str(tmp_path / "project"), "agent_name": "GreenCastle",
+                "include_bodies": True,
+            }))
+
+    row, = asyncio.run(fetch())
+    assert row["id"] == payload["id"] and row["body_md"] == body
+    assert row["read_ts"] is None and row["ack_ts"] is None
+    assert not _signal_files(tmp_path)

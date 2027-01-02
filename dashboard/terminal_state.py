@@ -583,6 +583,10 @@ def _codex_mcp_wait(lines):
     # at the end of the pane and treat an unfinished example as code.
     body = " ".join(" ".join(lines[start + 1:]).split())
     title = re.match(r'Allow the [\w.-]+ MCP server to run tool "[\w.-]+"\?', body)
+    if title is None:
+        # The connector display name is not an authority or a generic app match.
+        # Recognize only the observed GitHub heading and its qualified tool name.
+        title = re.match(r'Allow GitHub to run tool "github\.[a-z][a-z0-9_]*"\?', body)
     if not title:
         return False
     # Require the exact fixed descriptions or the compact labels alone.

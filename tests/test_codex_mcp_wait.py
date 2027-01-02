@@ -163,3 +163,59 @@ def test_incomplete_or_non_tool_two_choice_form_is_not_approval(text):
     state = server._runtime_activity(text)[0]
     evidence = human_wait.observe(text, "codex", state)
     assert getattr(evidence, "kind", None) != "approval"
+
+
+
+def _github_connector_heading(text):
+    return text.replace('Allow the github MCP server to run tool "create_issue"?',
+                        'Allow GitHub to run tool "github.merge_pull_request"?')
+
+
+GITHUB_COMPACT = _github_connector_heading(SAMPLE)
+GITHUB_DESCRIBED = _github_connector_heading(DESCRIBED)
+GITHUB_NO_PERSIST = _github_connector_heading(NO_PERSIST)
+
+
+@pytest.mark.parametrize("text", [
+    GITHUB_DESCRIBED,
+    _without_arguments(GITHUB_DESCRIBED),
+    GITHUB_DESCRIBED.replace('GitHub to run tool', 'GitHub to\n  run tool').replace('submit | esc', 'submit |\n  esc'),
+    GITHUB_DESCRIBED.replace('› 1.', '  1.').replace('  4.', '› 4.'),
+    GITHUB_COMPACT,
+    _without_arguments(GITHUB_NO_PERSIST),
+    GITHUB_DESCRIBED.replace('github.merge_pull_request', 'github.create_issue'),
+])
+def test_known_connector_tool_approval_uses_the_fixed_notice(text):
+    assert terminal_state.approval_menu(text.splitlines()) == ("codex", ("Codex MCP approval",))
+    assert terminal_state.current_modal_activity(text.splitlines()) == "ask"
+    state = server._runtime_activity(text)[0]
+    evidence = human_wait.observe(text, "codex", state)
+    assert state == "ask"
+    assert evidence == human_wait.Screen("approval", ("Codex MCP approval",))
+    assert human_wait.wait_seconds(evidence.kind) == 120
+    for private in ('private-marker-123', 'test/fixture', 'GitHub', 'github.merge_pull_request',
+                    'github.create_issue', 'Run the tool'):
+        assert private not in repr(evidence)
+
+
+@pytest.mark.parametrize("text", [
+    GITHUB_DESCRIBED.replace('Allow GitHub', 'Allow GitHub Enterprise'),
+    GITHUB_DESCRIBED.replace('github.merge_pull_request', 'mail.merge_pull_request'),
+    GITHUB_DESCRIBED.replace('github.merge_pull_request', 'merge_pull_request'),
+    GITHUB_DESCRIBED.replace('github.merge_pull_request', 'github.'),
+    GITHUB_DESCRIBED.replace('github.merge_pull_request', 'github.merge pull_request'),
+    GITHUB_DESCRIBED.replace('Allow GitHub', 'Example: Allow GitHub'),
+    GITHUB_DESCRIBED.replace('  4. Cancel Cancel this tool call\n', ''),
+    GITHUB_DESCRIBED.replace('  2. Allow', '› 2. Allow'),
+    GITHUB_DESCRIBED.replace('› 1. Allow', '  1. Allow'),
+    GITHUB_DESCRIBED.replace('Run the tool and continue', 'Allow this request and continue'),
+    GITHUB_DESCRIBED.replace('title: "private-marker-123"', 'title: "prefix 2. Cancel private-marker-123"'),
+    GITHUB_DESCRIBED + '\n› Draft',
+    '~~~\n' + GITHUB_DESCRIBED,
+    GITHUB_DESCRIBED.replace('Field 1/1', 'Field 1/2'),
+    GITHUB_NO_PERSIST.replace('Run the tool and continue', '').replace('Cancel this tool call', ''),
+])
+def test_unproven_connector_heading_or_incomplete_menu_is_not_approval(text):
+    assert terminal_state.approval_menu(text.splitlines()) is None
+    state = server._runtime_activity(text)[0]
+    assert getattr(human_wait.observe(text, "codex", state), "kind", None) != "approval"
