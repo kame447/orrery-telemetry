@@ -1,4 +1,4 @@
-// Source: gyroid-eth/orrery bridge/conversation_markdown.js @ 5dd166ab (Apache License 2.0 with the Commons Clause License Condition v1.0).
+// Source: gyroid-eth/orrery bridge/conversation_markdown.js @ 5dd166ab (Apache License 2.0 with the Commons Clause License Condition v1.0). Reviewed Orrery #442 Intelligent UI fence-hook overlay.
 /* Small Markdown projection. HTML stays text. Document attachments go
    through the Reader's local preview service. */
 (function(root){
@@ -536,8 +536,8 @@
     button.addEventListener('click',event=>{event.stopPropagation();copyWith(button,text);});
     button.addEventListener('keydown',event=>event.stopPropagation());return button;
   }
-  function codeBlock(text,cls='markdown-code',controls=false,language='',copyText=text){
-    const pre=el('pre',cls),code=el('code');renderText(text,code);pre.appendChild(code);
+  function codeBlock(text,cls='markdown-code',controls=false,language='',copyText=text,literal=false){
+    const pre=el('pre',cls),code=el('code');if(literal)code.textContent=text;else renderText(text,code);pre.appendChild(code);
     if(!controls)return pre;
     const box=el('div','conversation-code'),head=el('div','conversation-code-head'),label=el('span','conversation-code-language');label.textContent=language||'Code';
     head.append(label,copyButton(copyText));pre.tabIndex=0;pre.setAttribute('role','region');pre.setAttribute('aria-label',language?language+' code':'Code');box.append(head,pre);return box;
@@ -642,8 +642,32 @@
     if(body.childElementCount)box.appendChild(body);
     return box;
   }
+  // Reader-only Intelligent UI projection. Every attempt shares one budget
+  // per document; completed invalid blocks still consume that budget.
+  function intelligentFence(info,source,closed,host,budget){
+    if(!budget||!closed||info!=='orrery-ui'||budget.blocks>=4||budget.widgets>=budget.limit||budget.bytes>=32768)return null;
+    budget.blocks++;
+    const remaining=32768-budget.bytes;
+    // UTF-8 is at least as long as the UTF-16 code units here. Do not encode
+    // an oversized value, and fail closed for all subsequent blocks.
+    if(source.length>remaining){budget.bytes=32768;return null;}
+    try{
+      if(typeof TextEncoder!=='function')return null;
+      const size=new TextEncoder().encode(source).length;
+      if(size>remaining){budget.bytes=32768;return null;}
+      budget.bytes+=size;
+      const api=root.OrreryConversationIntelligentUI;
+      if(typeof api?.parse!=='function'||typeof api?.render!=='function')return null;
+      const spec=api.parse(source);
+      if(spec==null)return null;
+      const doc=host.ownerDocument||document,node=api.render(spec,doc);
+      if(node?.nodeType!==1||node.ownerDocument!==doc||node.parentNode!==null||
+        !node.hasAttribute('data-orrery-intelligent-ui'))return null;
+      budget.widgets++;return node;
+    }catch(_){return null;}
+  }
   // `tight`: a list item without blank lines; its text needs no paragraph.
-  function blocks(lines,host,depth,tight=false,options={}){
+  function blocks(lines,host,depth,tight=false,options={},uiBudget=null){
     const drawInline=(text,node)=>inline(text,node,depth,false,options);
     for(let i=0;i<lines.length;){
       const line=lines[i];let m;
@@ -658,7 +682,9 @@
           body.push(lines[i++]);
         }
         const value=body.join('\n'),copyValue=value+(closed&&body.length?'\n':'');
-        const pre=codeBlock(options.codeControls?copyValue:value,'markdown-code',options.codeControls,m.language.slice(0,40),copyValue);if(m.language)pre.dataset.language=m.language.slice(0,40);host.appendChild(pre);continue;
+        const widget=depth===0?intelligentFence(m.info,value,closed,host,uiBudget):null;
+        if(widget){host.appendChild(widget);continue;}
+        const pre=codeBlock(options.codeControls?copyValue:value,'markdown-code',options.codeControls,m.language.slice(0,40),copyValue,m.language==='orrery-ui');if(m.language)pre.dataset.language=m.language.slice(0,40);host.appendChild(pre);continue;
       }
       if(!long&&(m=headingOf(line))){const heading=el('h'+m.level,'markdown-heading');drawInline(m.text,heading);host.appendChild(heading);i++;continue;}
       if(!long&&RULE.test(line)){host.appendChild(el('hr'));i++;continue;}
@@ -815,7 +841,10 @@
       }
     }
     const body=lines.slice(start);
-    blocks(options.obsidian?stripObsidianComments(body):body,host,0,false,options);
+    const limit=options.intelligentUIWidgetLimit===undefined?4:options.intelligentUIWidgetLimit;
+    const uiBudget=options.intelligentUI===true&&!options.obsidian&&Number.isSafeInteger(limit)&&limit>=1&&limit<=4?
+      {blocks:0,bytes:0,widgets:0,limit}:null;
+    blocks(options.obsidian?stripObsidianComments(body):body,host,0,false,options,uiBudget);
     return host;
   }
   root.OrreryConversationMarkdown=Object.freeze({parse,render,renderDocument,renderText,observePaths,renderCommand,submissionText,commandRecord,copyWith});

@@ -1236,6 +1236,293 @@ def test_markdown_copy_safe_links_and_shell(phone):
     assert js("document.querySelectorAll('.conversation-shell').length===1&&document.querySelector('.conversation-shell').innerText.includes('SHELL')&&document.querySelector('.conversation-shell').innerText.includes('done')")
 
 
+def test_reader_intelligent_ui_is_opt_in_and_recorded_assistant_only(phone):
+    client, js, wait, state = phone
+    client.call('Emulation.setEmulatedMedia', features=[{'name': 'prefers-reduced-motion', 'value': 'no-preference'}])
+    key = 'orrery.reader-intelligent-ui.v1'
+    spec = dict(version=1, type='slider', title='調整', label='強度',
+                unit='%', min=-10, max=10, step=2, value=0)
+    fence = '```orrery-ui\n' + json.dumps(spec, ensure_ascii=False) + '\n```'
+
+    def event(id, text=fence, role='assistant', **fields):
+        return dict(id=id, kind='text', role=role, text=text, ts='', **fields)
+
+    wait("document.documentElement.dataset.demoSync==='ready'")
+    # A reserved language with unsupported info stays literal in both modes.
+    # Use a detached real-browser parser, without changing the Reader host VM.
+    literal = 'invalid\nhttps://example.invalid/raw\n/tmp/orrery-note.txt\n<img src=x onerror=alert(1)>'
+    valid_literal = json.dumps(dict(spec, title='See https://example.invalid/raw and /tmp/orrery-note.txt'), ensure_ascii=False)
+    variants = [
+        dict(source='\x60\x60\x60orrery-ui extra\n'+literal+'\n\x60\x60\x60', on=False, expected=literal+'\n'),
+        dict(source='\x60\x60\x60orrery-ui extra\n'+literal+'\n\x60\x60\x60', on=True, expected=literal+'\n'),
+        dict(source='\x60\x60\x60orrery-ui\textra\n'+literal, on=True, expected=literal),
+        dict(source='~~~orrery-ui extra\n'+literal+'\n~~~', on=True, expected=literal+'\n'),
+        dict(source='\x60\x60\x60orrery-ui extra\n'+valid_literal+'\n\x60\x60\x60', on=True, expected=valid_literal+'\n'),
+        dict(source='\x60\x60\x60sh\n'+literal+'\n\x60\x60\x60', on=True, expected=literal+'\n'),
+        dict(source='\x60\x60\x60ORRERY-UI\n'+literal+'\n\x60\x60\x60', on=True, expected=literal+'\n'),
+    ]
+    probes = js("""(()=>{let copied=null;const descriptor=Object.getOwnPropertyDescriptor(navigator,'clipboard');
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{copied=text}}});
+      try{return ("""+json.dumps(variants)+""").map(v=>{
+        copied=null;const host=document.createElement('div');
+        OrreryConversationMarkdown.renderDocument(v.source,host,{codeControls:true,intelligentUI:v.on});
+        host.querySelector('.conversation-code-copy')?.click();
+        return {exact:host.querySelector('pre code')?.textContent===v.expected,copy:copied===v.expected,
+          widgets:host.querySelectorAll('[data-orrery-intelligent-ui]').length,
+          links:host.querySelectorAll('pre a').length,paths:host.querySelectorAll('pre [data-path-candidate]').length};
+      });}finally{if(descriptor)Object.defineProperty(navigator,'clipboard',descriptor);else delete navigator.clipboard;}
+    })()""")
+    assert probes[:5] == [dict(exact=True, copy=True, widgets=0, links=0, paths=0)] * 5
+    assert all(p['exact'] and p['copy'] and p['widgets']==0 and p['links']>0 and p['paths']>0 for p in probes[5:])
+    setting = '#readerIntelligentUI'
+    widget = '[data-id=iui-valid] [data-orrery-intelligent-ui]'
+    rendered = '# Report\n\n' + fence + '\n\nStill Markdown.'
+    state['events'].extend([
+        event('iui-valid', rendered, truncated=False),
+        event('iui-update', truncated=False, variant='update'),
+        event('iui-cut', truncated=True),
+        event('iui-unknown'),
+        event('iui-open', fence.rsplit('\n', 1)[0], truncated=False),
+        event('iui-invalid', '```orrery-ui\n{broken}\n```', truncated=False),
+        event('iui-large', '```orrery-ui\n' + json.dumps(dict(spec, title='x'*33000)) + '\n```', truncated=False),
+        event('iui-user', role='user', truncated=False),
+        dict(id='iui-mail', kind='mail', role='assistant', text='', ts='',
+             mail=[dict(direction='sent', sender='SampleAgent', recipients=['OtherAgent'],
+                        subject='UI fixture', body=fence, coverage='full')]),
+    ])
+    wait("document.querySelector('[data-id=iui-mail] .conversation-mail-toggle')!==null", 8)
+    assert js("document.querySelectorAll('[data-id^=iui-] [data-orrery-intelligent-ui]').length===0")
+    js("""window.__iuiFallback=document.querySelector('[data-id=iui-valid] .conversation-code[data-language=orrery-ui]');
+        document.querySelector('.reader-more').click()""")
+    wait("document.querySelector('#reader-tools').matches(':popover-open')")
+    assert js(f"!document.querySelector('{setting}').checked")
+    before = len(state['calls'])
+    before_paths = len(state.get('path_calls', []))
+    js(f"document.querySelector('{setting}').click()")
+    wait(f"document.querySelector({json.dumps(widget)})!==null")
+    assert js("window.__iuiFallback.isConnected&&window.__iuiFallback.hidden")
+    assert js("document.querySelectorAll('[data-id^=iui-] [data-orrery-intelligent-ui]').length===1")
+    assert js(f"document.querySelector({json.dumps(widget)}).dataset.widgetType==='slider'")
+    assert js("document.querySelector('[data-id=iui-valid] h1').textContent==='Report'")
+    assert js("document.querySelector('[data-id=iui-valid] .conversation-text').textContent.includes('Still Markdown.')")
+    for id in ('iui-update', 'iui-cut', 'iui-unknown', 'iui-open', 'iui-invalid', 'iui-large'):
+        assert js(f"document.querySelector('[data-id={id}] .conversation-code[data-language=orrery-ui]')!==null")
+    assert js("document.querySelector('[data-id=iui-user] .conversation-text').textContent.includes('```orrery-ui')")
+    js("document.querySelector('[data-id=iui-mail] .conversation-mail-toggle').click()")
+    assert js("document.querySelector('[data-id=iui-mail] .conversation-code[data-language=orrery-ui]')!==null")
+    assert js("document.querySelectorAll('[data-id^=iui-] [data-orrery-intelligent-ui]').length===1")
+
+    # The reply animation may tokenize prose, but never native widget controls.
+    js("""(()=>{const body=document.querySelector('[data-id=iui-valid] .conversation-text');
+        OrreryReaderReplyMotion.revealReply(body,document.querySelector('.conversation-list'));
+        OrreryReaderReplyMotion.finishReplies();})()""")
+    assert js("document.querySelector('[data-id=iui-valid] h1 .reader-reply-word')!==null")
+    assert js(f"document.querySelector({json.dumps(widget+' .reader-reply-word')})===null")
+
+    js("document.querySelector('#reader-tools').hidePopover()")
+    assert not any(synthetic_swipe(js, widget))
+    assert js("document.querySelector('[data-tab=conversation]').getAttribute('aria-pressed')==='true'")
+
+    js(f"""(()=>{{const input=document.querySelector({json.dumps(widget+' input[type=range]')});
+        input.value='6';input.dispatchEvent(new Event('input',{{bubbles:true}}));}})()""")
+    assert js(f"document.querySelector({json.dumps(widget+' output')}).textContent.trim()==='6 %'")
+    assert js(f"(()=>{{const p=document.querySelector({json.dumps(widget+' progress')});return p.value===16&&p.max===20;}})()")
+    assert js(f"(()=>{{const i=document.querySelector({json.dumps(widget+' input[type=range]')});return i.value==='6'&&i.min==='-10'&&i.max==='10'&&i.step==='2';}})()")
+    js("""window.__copied='';Object.defineProperty(navigator,'clipboard',{
+        configurable:true,value:{writeText:async t=>{window.__copied=t}}});
+        document.querySelector('[data-id=iui-valid] button[aria-label="Copy reply"]').click()""")
+    wait("window.__copied!==''")
+    assert js("window.__copied") == rendered
+    # A Demo transition must hide the widget synchronously, then restore the
+    # identical ordinary source node before the Demo display becomes ready.
+    assert js(f"""(()=>{{const node=document.querySelector({json.dumps(widget)});
+        const h=document.documentElement;window.__iuiDemo=h.getAttribute('data-demo');
+        h.dataset.demoSync='pending';const pending=getComputedStyle(node).display==='none';
+        h.dataset.demo='on';h.dataset.demoSync='ready';
+        return pending&&getComputedStyle(node).display==='none';}})()""")
+    wait(f"document.querySelector({json.dumps(widget)})===null&&!window.__iuiFallback.hidden")
+    js("""const h=document.documentElement;
+        if(window.__iuiDemo===null)h.removeAttribute('data-demo');
+        else h.setAttribute('data-demo',window.__iuiDemo);
+        h.dataset.demoSync='ready'""")
+    wait(f"document.querySelector({json.dumps(widget)})!==null")
+
+    # Local Find exposes the original message for matching, never the hidden
+    # duplicate/derived widget. Clear the query before the server debounce:
+    # the local phone fixture does not implement the history search endpoint.
+    find = js(f"""(()=>{{const key={json.dumps(key)},source=window.__iuiFallback;
+        const row=source.closest('[data-id]'),box=OrreryMobileConversation.findBox();
+        const input=box.querySelector('input'),set=Storage.prototype.setItem,
+            remove=Storage.prototype.removeItem,clear=Storage.prototype.clear;
+        let writes=0;
+        Storage.prototype.setItem=function(k,v){{if(k===key)writes++;return set.call(this,k,v);}};
+        Storage.prototype.removeItem=function(k){{if(k===key)writes++;return remove.call(this,k);}};
+        Storage.prototype.clear=function(){{writes++;return clear.call(this);}};
+        const query=value=>{{input.value=value;input.dispatchEvent(new Event('input',{{bubbles:true}}));}};
+        const ranges=()=>OrreryConversationFind.ranges(row,'version');
+        const marker='data-orrery-intelligent-ui-source';
+        const concealed=source.hidden&&source.hasAttribute(marker)&&ranges().length===0;
+        try{{
+          box.querySelector('.conversation-find-open').click();
+          getSelection().selectAllChildren(row.querySelector('h1'));
+          query('version');
+          const matches=ranges();
+          const raw=source.isConnected&&!source.hidden&&!source.hasAttribute(marker)&&
+            !row.querySelector('[data-orrery-intelligent-ui]')&&matches.length>0&&
+            matches.every(range=>source.contains(range.startContainer)&&source.contains(range.endContainer));
+          const list=row.closest('.conversation-list'),lead=document.createElement('span'),
+            tail=document.createElement('span');
+          for(const [node,label] of [[lead,'Fixture start'],[tail,'Fixture end']]){{
+            node.textContent=label;node.style.cssText='display:block;user-select:text';
+          }}
+          list.before(lead);list.after(tail);
+          const selection=getSelection();
+          const selectAcross=()=>{{
+            const range=document.createRange();
+            range.setStart(lead.firstChild,0);range.setEnd(tail.firstChild,tail.firstChild.length);
+            selection.removeAllRanges();selection.addRange(range);
+          }};
+          const activeRange=()=>selection.rangeCount===1?selection.getRangeAt(0):null;
+          const boundaries=r=>r?[r.startContainer,r.startOffset,r.endContainer,r.endOffset]:[];
+          const endpoints=()=>[selection.anchorNode,selection.anchorOffset,selection.focusNode,selection.focusOffset];
+          const same=(a,b)=>a.length===b.length&&a.every((value,i)=>value===b[i]);
+          const outside=()=>!list.contains(selection.anchorNode)&&!list.contains(selection.focusNode);
+          // Assigning the focused input value can itself alter the browser Selection.
+          // Record that independently, before delivering the input event to Find.
+          selectAcross();
+          const setterBefore=activeRange(),setterText=selection.toString(),
+            setterBounds=boundaries(setterBefore),setterEndpoints=endpoints();
+          const setter={{
+            beforeNoncollapsed:Boolean(setterBefore&&!selection.isCollapsed),
+            beforeIntersects:Boolean(setterBefore?.intersectsNode(list)),beforeOutside:outside()
+          }};
+          input.value='';
+          const setterAfter=activeRange();
+          Object.assign(setter,{{
+            afterNoncollapsed:Boolean(setterAfter&&!selection.isCollapsed),
+            afterIntersects:Boolean(setterAfter?.intersectsNode(list)),afterOutside:outside(),
+            selectionSame:selection.toString()===setterText,
+            endpointsSame:same(setterEndpoints,endpoints()),boundsSame:same(setterBounds,boundaries(setterAfter)),
+            sourceStillRaw:source.isConnected&&!source.hidden&&!source.hasAttribute(marker),
+            widgetStillAbsent:!row.querySelector('[data-orrery-intelligent-ui]')
+          }});
+          // Test the Reader's actual selection boundary at event delivery.
+          // Re-establish a real cross-list Range after assignment, not after the event.
+          input.blur();selectAcross();
+          const actual=activeRange(),selected=selection.toString(),beforeBounds=boundaries(actual),beforeEndpoints=endpoints();
+          const preVisible=lead.getClientRects().length>0&&tail.getClientRects().length>0;
+          const preNoncollapsed=Boolean(actual&&!selection.isCollapsed);
+          const preIntersects=Boolean(actual?.intersectsNode(list));
+          const preOutside=outside();
+          const preText=selected.includes('Fixture start')&&selected.includes('Fixture end');
+          const preInputEmpty=input.value==='',preSourceRaw=source.isConnected&&!source.hidden&&!source.hasAttribute(marker),
+            preWidgetAbsent=!row.querySelector('[data-orrery-intelligent-ui]');
+          input.dispatchEvent(new Event('input',{{bubbles:true}}));
+          const after=activeRange(),postNoncollapsed=Boolean(after&&!selection.isCollapsed);
+          const postIntersects=Boolean(after?.intersectsNode(list));
+          const postOutside=outside(),selectionSame=selection.toString()===selected;
+          const endpointsSame=same(beforeEndpoints,endpoints()),boundsSame=same(beforeBounds,boundaries(after));
+          const sourceVisible=source.isConnected&&!source.hidden&&!source.hasAttribute(marker),
+            widgetAbsent=!row.querySelector('[data-orrery-intelligent-ui]');
+          selection.removeAllRanges();lead.remove();tail.remove();OrreryMobileConversation.restore();
+          const resumed=source.isConnected&&source.hidden&&source.hasAttribute(marker)&&
+            !!row.querySelector('[data-orrery-intelligent-ui]')&&ranges().length===0;
+          box.querySelector('.conversation-find-close').click();
+          return {{concealed,raw,preVisible,preNoncollapsed,preIntersects,preOutside,preText,
+            preInputEmpty,preSourceRaw,preWidgetAbsent,
+            postNoncollapsed,postIntersects,postOutside,selectionSame,endpointsSame,boundsSame,
+            sourceVisible,widgetAbsent,resumed,writes,saved:localStorage.getItem(key),setter}};
+        }}finally{{
+          query('');getSelection().removeAllRanges();
+          Storage.prototype.setItem=set;Storage.prototype.removeItem=remove;Storage.prototype.clear=clear;
+        }}
+      }})()""")
+    setter = find.pop('setter')
+    assert all(type(value) is bool for value in setter.values()), setter
+    assert all(setter[name] for name in ('beforeNoncollapsed', 'beforeIntersects', 'beforeOutside',
+                                        'sourceStillRaw', 'widgetStillAbsent')), setter
+    assert find == dict(concealed=True, raw=True, preVisible=True, preNoncollapsed=True,
+                        preIntersects=True, preOutside=True, preText=True,
+                        preInputEmpty=True, preSourceRaw=True, preWidgetAbsent=True,
+                        postNoncollapsed=True, postIntersects=True, postOutside=True,
+                        selectionSame=True, endpointsSame=True, boundsSame=True,
+                        sourceVisible=True, widgetAbsent=True, resumed=True, writes=0, saved='1'), setter
+
+    # One retained Reader has a cap of 16, not 16 per message/page.
+    state['events'].extend(event(f'iui-cap-{i}', truncated=False) for i in range(17))
+    wait("document.querySelector('[data-id=iui-cap-16]')!==null", 8)
+    assert js("document.querySelectorAll('.conversation-list [data-orrery-intelligent-ui]').length===16")
+    assert js("document.querySelector('[data-id=iui-cap-15] .conversation-code[data-language=orrery-ui]').hidden===false")
+    assert js("document.querySelector('[data-id=iui-cap-16] [data-orrery-intelligent-ui]')===null")
+
+    js("document.querySelector('.reader-more').click()")
+    wait("document.querySelector('#reader-tools').matches(':popover-open')")
+    # A failed opt-out never leaves the stale persisted opt-in active in this page.
+    js(f"""window.__iuiSet=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){{
+        if(k==={json.dumps(key)})throw Error('fixture storage failure');
+        return window.__iuiSet.call(this,k,v);}}""")
+    js(f"document.querySelector('{setting}').click()")
+    assert js("document.querySelectorAll('.conversation-list [data-orrery-intelligent-ui]').length===0")
+    assert js(f"!document.querySelector('{setting}').checked&&document.querySelector('#readerIntelligentUIStatus').textContent.includes('not saved')")
+    assert js("window.__iuiFallback.isConnected&&!window.__iuiFallback.hidden")
+    assert js(f"localStorage.getItem({json.dumps(key)})==='1'")
+    state['events'].append(event('iui-latch', truncated=False))
+    wait("document.querySelector('[data-id=iui-latch]')!==null", 8)
+    assert js("document.querySelectorAll('.conversation-list [data-orrery-intelligent-ui]').length===0")
+    js("Storage.prototype.setItem=window.__iuiSet")
+    js(f"document.querySelector('{setting}').click()")
+    assert js("document.querySelectorAll('.conversation-list [data-orrery-intelligent-ui]').length===16")
+    # A storage read failure also disables all already displayed widgets.
+    js(f"""window.__iuiGet=Storage.prototype.getItem;Storage.prototype.getItem=function(k){{
+        if(k==={json.dumps(key)})throw Error('fixture read failure');
+        return window.__iuiGet.call(this,k);}};window.dispatchEvent(new StorageEvent('storage',{{key:{json.dumps(key)}}}))""")
+    assert js("document.querySelectorAll('.conversation-list [data-orrery-intelligent-ui]').length===0")
+    assert js(f"!document.querySelector('{setting}').checked")
+    js("Storage.prototype.getItem=window.__iuiGet")
+    js(f"document.querySelector('{setting}').click()")
+    assert js("document.querySelectorAll('.conversation-list [data-orrery-intelligent-ui]').length===16")
+
+    # A matching ordinary swipe proves the widget test was not just blocked
+    # by an unavailable Reader. Returning also checks a fresh cap lifetime.
+    js("document.querySelector('#reader-tools').hidePopover();getSelection()?.removeAllRanges()")
+    assert not any(synthetic_swipe(js, widget))
+    assert any(synthetic_swipe(js, '.conversation-list'))
+    wait("document.querySelector('.reader-bar [data-tab=terminal]').getAttribute('aria-pressed')==='true'")
+    assert any(synthetic_swipe(js, '#terminal-output', (95,410), (285,414)))
+    wait("document.querySelector('[data-id=iui-latch]')!==null", 8)
+    assert js("document.querySelectorAll('.conversation-list [data-orrery-intelligent-ui]').length===16")
+
+    # A retained Reader trims at 200 events. The final batch releases all
+    # original slots before the new fence is projected, not after it.
+    for batch in range(5):
+        page = [event(f'iui-trim-{batch}-{i}', 'Ordinary fixture row.', role='user', truncated=False)
+                for i in range(40)]
+        if batch == 4:
+            # The original 30 rows and four ordinary pages make 190. Drop
+            # just the first active widget; an old overflow must stay raw.
+            state['events'] = page[:14]
+            js("document.dispatchEvent(new Event('visibilitychange'))")
+            wait(f"document.querySelector('[data-id={page[13]['id']}]')!==null", 8)
+            assert js("document.querySelector('[data-id=iui-valid]')===null")
+            assert js("document.querySelectorAll('.conversation-list [data-orrery-intelligent-ui]').length===15")
+            assert js("document.querySelector('[data-id=iui-cap-15] .conversation-code[data-language=orrery-ui]').hidden===false")
+            assert js("document.querySelector('[data-id=iui-cap-16] [data-orrery-intelligent-ui]')===null")
+            page[-1] = event('iui-after-trim', truncated=False)
+        state['events'] = page
+        js("document.dispatchEvent(new Event('visibilitychange'))")
+        wait(f"document.querySelector('[data-id={page[-1]['id']}]')!==null", 8)
+    assert js("document.querySelector('[data-id=iui-valid]')===null")
+    assert js("document.querySelectorAll('.conversation-list [data-orrery-intelligent-ui]').length===1")
+    assert js("document.querySelector('[data-id=iui-after-trim] [data-orrery-intelligent-ui]')!==null")
+    js("document.querySelector('.reader-more').click()")
+    wait("document.querySelector('#reader-tools').matches(':popover-open')")
+    js(f"document.querySelector('{setting}').click()")
+    assert js("document.querySelectorAll('.conversation-list [data-orrery-intelligent-ui]').length===0")
+    assert js(f"localStorage.getItem({json.dumps(key)})==='0'")
+    assert len(state.get('path_calls', [])) == before_paths
+    assert not [op for op, _ in state['calls'][before:] if op in ('keys', 'prepare', 'commit', 'interrupt')]
+
+
 def test_markdown_table_copy_status_leaves_the_line_and_border_uncovered(phone):
     _, js, wait, state = phone
     state['events'].append(dict(id='table-status', kind='text', role='assistant', ts='',

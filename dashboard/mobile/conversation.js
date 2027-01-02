@@ -412,7 +412,7 @@ function selectionReply(){
  const range=selection.getRangeAt(0),parent=node=>node?.nodeType===1?node:node?.parentElement;
  const start=parent(range.startContainer)?.closest('.conversation-text'),end=parent(range.endContainer)?.closest('.conversation-text');
  if(!start||start!==end||!list.contains(start)){dismissReferenceSelection();return;}
- if([...start.querySelectorAll('button,.conversation-code-head')].some(node=>range.intersectsNode(node))){dismissReferenceSelection();return;}
+ if([...start.querySelectorAll('button,.conversation-code-head,[data-orrery-intelligent-ui]')].some(node=>range.intersectsNode(node))){dismissReferenceSelection();return;}
  const row=start.closest('[data-id]'),event=events.find(e=>e.id===row?.dataset.id);
  if(!event||event.kind!=='text'||!['user','assistant'].includes(event.role)){dismissReferenceSelection();return;}
  const box=range.getBoundingClientRect(),viewport=window.visualViewport;
@@ -658,7 +658,138 @@ function inlineCodePaths(host){
   node.replaceChildren(candidate);
  }
 }
-function body(text,assistant=false,images,user=false){
+// The browser preference is not an agent instruction or a transport setting.
+const intelligentUIKey='orrery.reader-intelligent-ui.v1',intelligentUIEntries=new WeakMap(),INTELLIGENT_UI_WIDGET_LIMIT=16;
+let intelligentUIStorageFailed=false,intelligentUIWidgetCount=0,intelligentUILastActive=null;
+const intelligentUIUpgradeDeferred=new Set();
+let findScope=null,findSuspended=false,findResetting=false;
+function intelligentUIPreference(){
+ if(intelligentUIStorageFailed)return false;
+ const prefs=window.OrreryMobileReaderIntelligentUIPreference;
+ if(typeof prefs?.read!=='function')return false;
+ try{return prefs.read()===true;}
+ catch(_){
+  intelligentUIStorageFailed=true;
+  if(intelligentUILastActive===true||intelligentUIWidgetCount>0)Promise.resolve().then(()=>refreshIntelligentUI());
+  return false;
+ }
+}
+function intelligentUIState(){
+ const enabled=intelligentUIPreference(),flags=document.documentElement?.dataset||{},prefs=window.OrreryMobileReaderIntelligentUIPreference;
+ const available=typeof prefs?.read==='function'&&typeof prefs?.write==='function'&&!!window.OrreryConversationIntelligentUI&&typeof MutationObserver==='function'&&(!finder||typeof finder.searching==='boolean');
+ const demoSafe=flags.demoSync==='ready'&&!['on','pending','failed'].includes(flags.demo)&&window.OrreryDemo?.on!==true;
+ return {enabled,active:enabled&&available&&demoSafe&&!findSuspended&&finder?.searching!==true,available,storageFailed:intelligentUIStorageFailed,paused:enabled&&!demoSafe};
+}
+function intelligentUIForRecordedReply(event,text){
+ return event.kind==='text'&&event.role==='assistant'&&event.truncated===false
+   &&event.variant!=='update'&&!event.mail?.length&&!event.queued_notice&&!event.queue_fallback
+   &&typeof event.text==='string'&&text===event.text;
+}
+function disableIntelligentUI(entry){
+ for(const {fallback,widget} of entry.widgets){
+  fallback.hidden=false;fallback.removeAttribute('data-orrery-intelligent-ui-source');
+  if(widget.contains(document.activeElement))fallback.querySelector('pre')?.focus({preventScroll:true});
+  widget.remove();
+ }
+ intelligentUIWidgetCount-=entry.widgets.length;
+ entry.widgets=[];entry.active=false;
+}
+function syncIntelligentUI(entry,enabled){
+ if(entry.active===enabled)return;
+ if(!enabled){disableIntelligentUI(entry);return;}
+ if(intelligentUIWidgetCount>=INTELLIGENT_UI_WIDGET_LIMIT)return;
+ entry.active=true;
+ // The canonical parser alone recognizes the exact closed top-level fence.
+ // A detached projection never attaches path probes or changes the source row.
+ const projected=make('div');try{markdown().renderDocument(entry.text,projected,{codeControls:true,intelligentUI:true,intelligentUIWidgetLimit:Math.min(4,INTELLIGENT_UI_WIDGET_LIMIT-intelligentUIWidgetCount)});}
+ catch(_){return;}
+ const nodes=[...projected.children],pairs=[];
+ if(nodes.length!==entry.original.length)return;
+ for(let i=0;i<nodes.length;i++){
+  const widget=nodes[i];if(!widget.matches('[data-orrery-intelligent-ui]'))continue;
+  const fallback=entry.original[i];
+  if(!fallback?.matches('.conversation-code[data-language="orrery-ui"]')||fallback.parentNode!==entry.box||fallback.hidden
+    ||widget.querySelector('[data-path-candidate],[data-local-path],[data-markdown-remote-src]'))return;
+  pairs.push({fallback,widget});
+ }
+ // Keep the original code DOM connected. OFF restores its exact copy and
+ // path state without reinserting nodes or restarting a probe.
+ try{for(const pair of pairs){
+  if(intelligentUIWidgetCount>=INTELLIGENT_UI_WIDGET_LIMIT)break;
+  entry.widgets.push(pair);intelligentUIWidgetCount++;pair.fallback.after(pair.widget);pair.fallback.setAttribute('data-orrery-intelligent-ui-source','');pair.fallback.hidden=true;
+ }}catch(_){disableIntelligentUI(entry);}
+}
+function rememberIntelligentUI(box,text){
+ const original=[...box.children];
+ if(!original.some(node=>node.matches('.conversation-code[data-language="orrery-ui"]')))return;
+ const entry={box,text,original,widgets:[],active:false};
+ intelligentUIEntries.set(box,entry);
+}
+function forgetIntelligentUI(row){
+ const box=row?.querySelector('.conversation-text'),entry=intelligentUIEntries.get(box);
+ if(entry){intelligentUIWidgetCount-=entry.widgets.length;intelligentUIUpgradeDeferred.delete(entry);intelligentUIEntries.delete(box);}
+}
+function intelligentUIUpgradeBlocked(){
+ if(!list?.isConnected)return true;
+ const selection=window.getSelection?.();
+ if(selection&&!selection.isCollapsed){
+  try{for(let i=0;i<selection.rangeCount;i++)if(selection.getRangeAt(i).intersectsNode(list))return true;}
+  catch(_){return true;}
+ }
+ const composer=window.OrreryMobileTerminal?.computerState?.();
+ return Boolean(reading||composer&&composer!=='clear');
+}
+function retryIntelligentUIUpgrade(){
+ if(intelligentUIUpgradeDeferred.size&&!findResetting&&!intelligentUIUpgradeBlocked())refreshIntelligentUI(true,null,true);
+}
+function refreshIntelligentUI(preserve=true,fresh=null,retrying=false){
+ if(findResetting)return;
+ const enabled=intelligentUIState().active,room=intelligentUIWidgetCount<INTELLIGENT_UI_WIDGET_LIMIT;
+ intelligentUILastActive=enabled;
+ if(!enabled&&!preserve&&!intelligentUIWidgetCount){intelligentUIUpgradeDeferred.clear();return;}
+ // Ordinary batches consider only fresh retained rows. Releasing capacity
+ // must not promote old overflow above a reader's place.
+ if(!enabled||!room||preserve&&!retrying)intelligentUIUpgradeDeferred.clear();
+ const candidates=list&&(enabled?room:preserve||intelligentUIWidgetCount>0)
+  ?(enabled&&!preserve?fresh||[]:events):[];
+ const entries=candidates.map(event=>intelligentUIEntries.get(eventRows.get(event.id)?.querySelector('.conversation-text')))
+  .filter(entry=>entry&&entry.active!==enabled&&(!enabled||!retrying||intelligentUIUpgradeDeferred.has(entry)));
+ if(retrying)intelligentUIUpgradeDeferred.clear();
+ const blocked=entries.length>0&&intelligentUIUpgradeBlocked();
+ // Upgrades wait for a selection/reading/draft; privacy and Find downgrades never wait.
+ if(enabled&&blocked){
+  for(const entry of entries)intelligentUIUpgradeDeferred.add(entry);
+ }else if(entries.length){
+  const keepPlace=preserve||!enabled,follow=keepPlace&&atBottom(),top=keepPlace?list.getBoundingClientRect().top:0;
+  const anchor=keepPlace&&!follow?events.map(event=>eventRows.get(event.id)).find(row=>row?.getBoundingClientRect().bottom>top):null;
+  const before=anchor?.getBoundingClientRect().top;
+  if(keepPlace){replyMotion()?.finishReplies();if(!blocked)dismissReferenceSelection();}
+  for(const entry of entries){
+   intelligentUIUpgradeDeferred.delete(entry);
+   if(enabled&&intelligentUIWidgetCount>=INTELLIGENT_UI_WIDGET_LIMIT)break;
+   syncIntelligentUI(entry,enabled);
+  }
+  if(intelligentUIWidgetCount>=INTELLIGENT_UI_WIDGET_LIMIT)intelligentUIUpgradeDeferred.clear();
+  if(follow)list.scrollTop=list.scrollHeight;
+  else if(anchor?.isConnected)list.scrollTop+=anchor.getBoundingClientRect().top-before;
+ }
+ if(preserve||!enabled&&entries.length)window.dispatchEvent(new Event('orrery-intelligent-ui-change'));
+}
+function setIntelligentUIPreference(enabled){
+ const prefs=window.OrreryMobileReaderIntelligentUIPreference;
+ if(typeof prefs?.write!=='function')return intelligentUIState();
+ try{
+  prefs.write(enabled===true);intelligentUIStorageFailed=false;
+ }catch(_){intelligentUIStorageFailed=true;}
+ refreshIntelligentUI();return intelligentUIState();
+}
+window.addEventListener('storage',event=>{if(event.key===intelligentUIKey||event.key===null)refreshIntelligentUI();});
+window.addEventListener('orrery-reader-intelligent-ui-preference-ready',()=>refreshIntelligentUI());
+if(typeof MutationObserver==='function'&&document.documentElement)new MutationObserver(()=>{
+ const active=intelligentUIState().active;
+ if(active!==intelligentUILastActive||!active&&intelligentUIWidgetCount>0)refreshIntelligentUI();
+}).observe(document.documentElement,{attributes:true,attributeFilter:['data-demo','data-demo-sync']});
+function body(text,assistant=false,images,user=false,intelligentUI=false){
  const box=make('div','conversation-text'),m=markdown();
  if(m&&assistant){
   m.renderDocument(text,box,{codeControls:true});
@@ -677,6 +808,7 @@ function body(text,assistant=false,images,user=false){
   }
  }
  else if(m)m.renderText(text,box,user);else box.textContent=text;
+ if(m&&assistant&&intelligentUI===true)rememberIntelligentUI(box,text);
  return box;
 }
 function replyReference(text,withAttachments=false){
@@ -1371,7 +1503,7 @@ function row(e){
    e.text,expandedNotes,[source().prefix,source().key,e.id,e.ts],undefined,parts=>{noteWords=parts;}
   ));
   const notes=!sent&&projectedNotes;
-  const text=sticker?null:sent||body(presentation.body,e.role==='assistant',e.markdown_images,human);
+  const text=sticker?null:sent||body(presentation.body,e.role==='assistant',e.markdown_images,human,intelligentUIForRecordedReply(e,presentation.body));
   let wash=r;
   if(sticker)paintSticker(r,sticker);
   else if(reference||notes){
@@ -2690,7 +2822,7 @@ function restore(){
  stepView?.activity(stepContext(),stepsVisible());
  if(!replyMotion()?.keepReplyInView())list.scrollTop=following?list.scrollHeight:savedTop;
  for(const pdf of panel?.querySelectorAll('.pdf-viewer')||[])pdf.restorePlace?.();
- loadThumbnails();
+ loadThumbnails();retryIntelligentUIUpgrade();
 }
 function setStatus(text,unconfirmed=false){if(!status)return;if(status.textContent!==text)status.textContent=text;
  if(unconfirmed)status.setAttribute('data-unconfirmed','');
@@ -2985,7 +3117,7 @@ function dropEvent(id){
  if(shown){forgetThumbnails(shown);shown.remove();}
  shownBoxes.delete(id);
  const node=eventRows.get(id)||list.querySelector('[data-id="'+CSS.escape(id)+'"]');
- eventRows.delete(id);renderedFiles.delete(id);
+ forgetIntelligentUI(node);eventRows.delete(id);renderedFiles.delete(id);
  if(!node)return;
  // A group can outlive its oldest member at the 200-event limit. Promote
  // retained output before removing that member, so its text is not lost.
@@ -3028,6 +3160,7 @@ function append(page,replySince){
  let dropped=false;
  while(events.length>MAX_KEPT){const gone=events.shift();seen.delete(gone.id);matchedSends.delete(gone.id);dropEvent(gone.id);older=null;dropped=true;}
  if(dropped)syncFileChips();
+ if(fresh.length||dropped)refreshIntelligentUI(false,fresh);
  groupShellRows();
  regroupTools();
  refreshProfiles();markSwitches();
@@ -3056,6 +3189,7 @@ function prepend(page,omitted){
  for(const item of pending)for(const e of fresh)item.before.add(e.id);
  for(const e of fresh){seen.add(e.id);const node=row(e);eventRows.set(e.id,node);list.insertBefore(node,first);}
  events=fresh.concat(events);
+ if(fresh.length)refreshIntelligentUI(false,fresh);
  syncFileChips();
  groupShellRows();
  regroupTools();
@@ -3080,13 +3214,15 @@ function markSwitches(){
  });
 }
 function reset(keepPreview=false){
- provider='';lastRecordPoll=null;recordVersion++;latestPage=[];finder?.close({focus:false});clearRows(keepPreview);
+ provider='';lastRecordPoll=null;recordVersion++;latestPage=[];findResetting=true;
+ try{finder?.close({focus:false});clearRows(keepPreview);}
+ finally{findResetting=false;findSuspended=finder?.searching===true;}
 }
 function clearRows(keepPreview=false){
  replyMotion()?.finishReplies();matchedSends.clear();stepView?.reset();
  controllers.older?.abort();controllers.newer?.abort();abortMailFull();olderLoad=newerLoad=null;detached=false;newer=null;referenceJump=null;clearReferenceFlash();
  dismissReferenceSelection();if(!keepPreview){forgetPreview();closePreview();}forgetThumbnails();clearToolGroups();
- playbackButton=null;events=[];seen.clear();older=null;eventRows.clear();shownBoxes.clear();renderedFiles.clear();
+ playbackButton=null;events=[];seen.clear();older=null;intelligentUIWidgetCount=0;intelligentUIUpgradeDeferred.clear();eventRows.clear();shownBoxes.clear();renderedFiles.clear();
  list.querySelectorAll(':scope > .conversation-shown-files').forEach(x=>x.remove());
  list.querySelectorAll(':scope > [data-id]').forEach(x=>x.remove());
  list.querySelectorAll(':scope > .conversation-omitted').forEach(x=>x.remove());
@@ -3113,6 +3249,7 @@ async function poll(){
  clearTimeout(timer);timer=0;
  if(!root||document.hidden)return;
  if(window.OrreryStickers?.previewing?.()){timer=setTimeout(poll,POLL);return;}
+ retryIntelligentUIUpgrade();
  const started=Date.now();
  try{
   if(window.OrreryMobileTerminal?.switchingModel?.(name))leftAt=started;
@@ -3236,9 +3373,19 @@ function showRecord(hit){
  bar.hidden=!hit;if(!hit)return;
  bar.replaceChildren(make('b','',hit.agent),make('small','',[hit.live?'read only':'ended, read only',hit.machine].filter(Boolean).join(' · ')));
 }
+function disposeFind(){
+ const old=finder;finder=null;findScope=null;findSuspended=false;intelligentUIUpgradeDeferred.clear();old?.dispose();
+}
 function mountFind(){
  const top=node=>node.getBoundingClientRect().top;
- finder?.dispose();finder=window.OrreryConversationFind?.mount({touch:true,key:node=>node.dataset.id,thread:root,rows:list,scroll:list,
+ disposeFind();const scope=findScope={};
+ finder=window.OrreryConversationFind?.mount({touch:true,key:node=>node.dataset.id,thread:root,rows:list,scroll:list,
+  onQueryActiveChange(active,{disposed}={}){
+   if(findScope!==scope)return;
+   if(disposed){findScope=null;finder=null;findSuspended=false;intelligentUIUpgradeDeferred.clear();return;}
+   const next=active===true;if(next===findSuspended)return;
+   findSuspended=next;if(!findResetting)refreshIntelligentUI();
+  },
   agent:()=>record?.agent||baseName||name,search:findWords,row:referenceRow,
   searchAll:({words,next},{signal})=>window.OrreryConversationFind.everywhere({words,next,signal,
    machines:window.OrreryMobileProfile?.machines?.()||[],ask:(prefix,body,stop)=>post(prefix+'/view/find',body,stop)}),
@@ -3430,7 +3577,7 @@ function unmount(){
  forgetPreview();previewOwner='';
  stopReading();readChoice?.remove();readChoice=null;
  window.OrreryStickers?.avoidDraft?.(null);
- carried=false;leftAt=-Infinity;finder?.dispose();finder=record=null;detached=false;newer=newerLoad=null;
+ carried=false;leftAt=-Infinity;disposeFind();record=null;detached=false;newer=newerLoad=null;
  typedAsks.clear();
  replyMotion()?.finishReplies();matchedSends.clear();
  stepView?.reset();stepView=null;provider='';
@@ -3439,7 +3586,7 @@ function unmount(){
  mailResize?.disconnect();mailResize=null;mailWidth=recordHeight=0;
  clearToolGroups();
  root?.replaceChildren();root?.remove();root=list=status=olderButton=retryButton=null;
- loadWatch.stop();waitingForModel=false;playbackButton=null;latestPage=[];events=[];seen=new Set();older=null;eventRows.clear();shownBoxes.clear();renderedFiles.clear();keepPending(()=>false);failures=0;olderLoad=null;following=true;savedTop=0;name='';baseName='';relayPrefix='';machineSlug='';
+ loadWatch.stop();waitingForModel=false;playbackButton=null;latestPage=[];events=[];seen=new Set();older=null;intelligentUIWidgetCount=0;eventRows.clear();shownBoxes.clear();renderedFiles.clear();keepPending(()=>false);failures=0;olderLoad=null;following=true;savedTop=0;name='';baseName='';relayPrefix='';machineSlug='';
 }
 document.addEventListener('visibilitychange',()=>{
  if(document.hidden){
@@ -3467,5 +3614,5 @@ function pastedPreview(paste,data){
  if(!root?.isConnected||record||!paste.current())return;
  return openPreview({label:'Pasted image'},{saved:{data},paste});
 }
-window.OrreryMobileConversation={pastedPreview,pixelLimit,renewImage,pendingImage,ownsImage,stickerPreview,find:()=>finder?.show(),reading:()=>Boolean(record),follow:asked=>finder?.follow(asked),findBox:()=>finder?.box,refreshPins,syncPinOwner,pngSource,pngBytes,nativeDocumentMedia,zoomImage:enableDocumentZoom,previewError:code=>previewMessages[code]||messages[code]||'Preview unavailable right now.',enabled,mount,element,unmount,addPending,beginPending,finishPending,voiceRecord,voiceReply,voiceTyped,voiceHistoryAt:()=>lastRecordPoll,setVoicePlayback,restore,showLatest,dismissPreview,closePreview,refreshActivity:activity,refreshProfiles,dismissReferenceSelection,refresh:()=>{if(timer)void poll();}};
+window.OrreryMobileConversation={intelligentUIState,setIntelligentUIPreference,pastedPreview,pixelLimit,renewImage,pendingImage,ownsImage,stickerPreview,find:()=>finder?.show(),reading:()=>Boolean(record),follow:asked=>finder?.follow(asked),findBox:()=>finder?.box,refreshPins,syncPinOwner,pngSource,pngBytes,nativeDocumentMedia,zoomImage:enableDocumentZoom,previewError:code=>previewMessages[code]||messages[code]||'Preview unavailable right now.',enabled,mount,element,unmount,addPending,beginPending,finishPending,voiceRecord,voiceReply,voiceTyped,voiceHistoryAt:()=>lastRecordPoll,setVoicePlayback,restore,showLatest,dismissPreview,closePreview,refreshActivity:activity,refreshProfiles,dismissReferenceSelection,refresh:()=>{if(timer)void poll();}};
 })();

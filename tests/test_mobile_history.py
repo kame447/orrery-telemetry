@@ -418,11 +418,11 @@ class El{
  all(){return [this,...this.children.flatMap(c=>c.all())];}
 }
 const body=new El('body');const timers=new Map();let seq=0;const fetches=[];let docListeners={};
-const doc={hidden:false,createTextNode:t=>{const n=new El('#text');n.textContent=t;return n;},createElement:t=>new El(t),createElementNS:(_ns,t)=>new El(t),addEventListener(k,f){docListeners[k]=f;}};
+const doc={hidden:false,documentElement:{dataset:{demoSync:'ready',demo:'off'}},createTextNode:t=>{const n=new El('#text');n.textContent=t;return n;},createElement:t=>new El(t),createElementNS:(_ns,t)=>new El(t),addEventListener(k,f){docListeners[k]=f;}};
 let reply=null;
 const context={document:doc,console,TextEncoder,AbortController,URL,CSS:{escape:s=>s},Date,JSON,
  setTimeout(f,ms){timers.set(++seq,{f,ms});return seq;},clearTimeout(id){timers.delete(id);},
- addEventListener(){},
+ addEventListener(){},dispatchEvent(){},Event:class{constructor(type){this.type=type;}},queueMicrotask,
  fetch:async(url,opts)=>{fetches.push({url,opts});
   const aborted=new Promise((_,no)=>{if(context.honorAbort&&opts.signal)opts.signal.addEventListener('abort',()=>{const e=Error('aborted');e.name='AbortError';no(e);});});
   const v=await Promise.race([reply(url),aborted]);return {ok:true,status:v.status||200,text:async()=>JSON.stringify(v.body),json:async()=>v.body};}};
@@ -430,6 +430,7 @@ context.window=context;
 vm.runInNewContext(MARKDOWN,context);
 vm.runInNewContext(SOURCE,context);
 const C=context.OrreryMobileConversation;
+const off=C.intelligentUIState();assert.equal(off.enabled,false);assert.equal(off.active,false);assert.equal(off.storageFailed,false);
 const settle=async()=>{for(let i=0;i<20;i++)await new Promise(r=>setImmediate(r));};
 const ev=i=>({id:String(i),kind:'text',role:'user',text:'m'+i,ts:'',truncated:false});
 const range=(a,b)=>Array.from({length:b-a},(_,i)=>ev(a+i));
@@ -657,6 +658,57 @@ def test_conversation_source_has_no_html_sinks():
                  'srcset', 'blob:', 'createObjectURL', 'setAttribute(\'src', 'iframe',
                  'localStorage', 'sessionStorage', 'indexedDB', 'eval(', 'Function('):
         assert sink not in source, sink
+
+
+def test_reader_intelligent_ui_host_adapter_uses_only_the_fixed_boolean_preference():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is unavailable')
+    source = (ROOT / 'dashboard/mobile/mobile.js').read_text()
+    start = 'const readerIntelligentUIPreferenceKey'
+    end = '// Keep IME candidate keys out of shortcuts in both the shell and Reader panes.'
+    assert source.count(start) == source.count(end) == 1
+    adapter = source[source.index(start):source.index(end)]
+    script = r"""
+const vm=require('node:vm'),assert=require('node:assert/strict');
+const key='orrery.reader-intelligent-ui.v1', calls=[], events=[];
+const unrelated='fixture.unrelated',values=new Map([[unrelated,'unchanged']]);
+let fault='';
+const window={
+ localStorage:{
+  getItem(k){calls.push(['get',k]);if(fault==='read')throw Error('read denied');return values.get(k)??null;},
+  setItem(k,v){calls.push(['set',k,v]);if(fault==='write')throw Error('write denied');if(fault!=='drop')values.set(k,v);}
+ },
+ dispatchEvent(event){events.push(event.type);return true;}
+};
+class Event{constructor(type){this.type=type;}}
+vm.runInNewContext(SOURCE,{window,Event},{timeout:1000,contextCodeGeneration:{strings:false,wasm:false}});
+const adapter=window.OrreryMobileReaderIntelligentUIPreference;
+assert.ok(Object.isFrozen(adapter));
+assert.deepEqual(Object.keys(adapter).sort(),['read','write']);
+assert.deepEqual(events,['orrery-reader-intelligent-ui-preference-ready']);
+assert.equal(adapter.read(),false);
+values.set(key,'other');assert.equal(adapter.read(),false);
+adapter.write(true);assert.equal(values.get(key),'1');assert.equal(adapter.read(),true);
+adapter.write(false);assert.equal(values.get(key),'0');assert.equal(adapter.read(),false);
+const beforeInvalid=calls.length;
+for(const invalid of [undefined,null,'1',1,{body:'fixture payload'}]){
+ assert.throws(()=>adapter.write(invalid),/invalid_preference/);
+}
+assert.equal(calls.length,beforeInvalid);
+fault='read';assert.throws(()=>adapter.read(),/read denied/);
+fault='write';assert.throws(()=>adapter.write(true),/write denied/);
+fault='drop';assert.throws(()=>adapter.write(true),/preference_not_saved/);
+fault='';assert.equal(adapter.read(),false);
+assert.deepEqual([...values],[[unrelated,'unchanged'],[key,'0']]);
+assert.ok(calls.every(([op,k,v])=>k===key&&(op==='get'||op==='set'&&(v==='1'||v==='0'))),JSON.stringify(calls));
+assert.deepEqual(calls.filter(([op])=>op==='set'),[
+ ['set',key,'1'],['set',key,'0'],['set',key,'1'],['set',key,'1']]);
+console.log('ok');
+""".replace('SOURCE', json.dumps(adapter))
+    result = subprocess.run([node, '-'], input=script, text=True, capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert result.stdout.strip().endswith('ok')
 
 
 def test_recorded_html_stays_text_and_tables_are_built_as_dom():

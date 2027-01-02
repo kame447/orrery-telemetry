@@ -1,4 +1,4 @@
-// Source: gyroid-eth/orrery bridge/conversation_find.js @ blob 547e2f4bc9ae2b8ebfe4f54810aebe6fac06f122 (shared with the desktop Reader)
+// Source: gyroid-eth/orrery bridge/conversation_find.js @ blob 547e2f4bc9ae2b8ebfe4f54810aebe6fac06f122 (shared with the desktop Reader); Orrery #442 Find query-activity overlay.
 (function(root){
   'use strict';
   const PAUSE=220,EASE='cubic-bezier(.22,1,.36,1)';
@@ -16,7 +16,7 @@
   }
   function ranges(element,words){
     const walker=document.createTreeWalker(element,NodeFilter.SHOW_TEXT,{acceptNode:node=>
-      node.parentElement.closest('.conversation-byline,.conversation-speaker,button:not(.conversation-find-hit)')?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT});
+      node.parentElement.closest('.conversation-byline,.conversation-speaker,button:not(.conversation-find-hit),[data-orrery-intelligent-ui],[data-orrery-intelligent-ui-source][hidden]')?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT});
     let text='',space=false;const at=[],found=[];
     while(walker.nextNode()){
       const node=walker.currentNode;
@@ -59,7 +59,7 @@
   }
   /* The field over a conversation. Typing folds the conversation to the
      messages that have the words; choosing one opens it in its own place. */
-  function mount({touch=false,key=child=>child.dataset.eventId,thread,rows,scroll,agent,search,searchAll=null,here=()=>'',openHit=null,leave=null,row,reveal,place,restore,renderAvatar}){
+  function mount({touch=false,key=child=>child.dataset.eventId,thread,rows,scroll,agent,search,searchAll=null,here=()=>'',openHit=null,leave=null,row,reveal,place,restore,renderAvatar,onQueryActiveChange=null}){
     const button=(name,label)=>'<button class="oc-btn oc-btn--quiet oc-btn--s conversation-find-'+name+'" type="button" title="'+label+'" aria-label="'+label+'">'+icons[name==='open'?'search':name]+'</button>';
     const box=document.createElement('div');box.className='conversation-find';box.setAttribute('role','search');
     box.innerHTML=button('open','Find in conversation')+'<input type="text" aria-label="Find in conversation" autocomplete="off" spellcheck="false" maxlength="200" hidden>'+
@@ -72,6 +72,18 @@
     const still=()=>root.matchMedia('(prefers-reduced-motion:reduce)').matches;
     const move=(element,frames,duration,delay=0)=>{if(!still())element.animate(frames,{duration,delay,easing:EASE,fill:'backwards'});};
     function clearMarks(){for(const [name,range] of mine)highlight(name)?.delete(range);mine=[];ticks.replaceChildren();}
+    let queryActive=false;
+    // Reader projections may temporarily restore the raw source before
+    // searching. Do not expose search words or change search requests.
+    function syncQueryActivity(disposed=false){
+      const active=open&&Boolean(words);
+      if(active===queryActive)return;
+      queryActive=active;
+      if(typeof onQueryActiveChange!=='function')return;
+      clearMarks();
+      // Keep Find usable even if an optional local projection cannot refresh.
+      try{onQueryActiveChange(active,{disposed});}catch(_){}
+    }
     function paint(){
       clearMarks();
       const last=result?.before||result?.blocked,index=hits.findIndex(hit=>hit.id===current?.id);
@@ -192,7 +204,7 @@
     function enter(asked,back){
       const saved={hits,result,wide,words,origin,top:list.scrollTop,chosen,value:input.value};
       leave=()=>{
-        leave=null;stopLooking();({hits,result,wide,words,origin}=saved);current=null;input.value=saved.value;back();
+        leave=null;stopLooking();({hits,result,wide,words,origin}=saved);current=null;input.value=saved.value;syncQueryActivity();back();
         drawList(false);list.scrollTop=saved.top;select(saved.chosen,false);
       };
       // Clearing the words later stays in the conversation that is open then.
@@ -200,7 +212,7 @@
     }
     async function follow(asked){
       const at=Date.parse(asked.ts),core=fold(asked.excerpt).replace(/^…|…$/gu,''),near=hit=>Math.abs(Date.parse(hit.ts)-at)<1500;
-      stopLooking();show();input.value=asked.words;words=fold(asked.words);
+      stopLooking();show();input.value=asked.words;words=fold(asked.words);syncQueryActivity();
       for(let before=null;await look(before,false);before=result.before){
         const same=hits.filter(near),hit=same.find(hit=>fold(hit.excerpt).includes(core)||core.includes(fold(hit.excerpt).replace(/^…|…$/gu,'')))||same[0];if(hit)return choose(hit);
         if(!result.before||result.blocked||Date.parse(result.since)<at-1500)return drawList();
@@ -209,7 +221,7 @@
     const scrollTop=()=>list.scrollTop;
     function typed(){
       const next=fold(input.value);if(next===words)return;
-      stopLooking();words=next;
+      stopLooking();words=next;syncQueryActivity();
       if(words){timer=setTimeout(()=>void look(),PAUSE);return;}
       hits=[];result=wide=current=null;unfold();
     }
@@ -251,14 +263,14 @@
       void choose(hits[(index+delta+hits.length)%hits.length]);
     }
     function show(){
-      open=true;box.classList.add('open');input.hidden=get('count').hidden=get('close').hidden=false;paint();
+      open=true;box.classList.add('open');input.hidden=get('count').hidden=get('close').hidden=false;syncQueryActivity();paint();
       input.focus({preventScroll:true});input.select();
     }
     function close({focus=true}={}){
       if(!open)return;
       if(leave&&focus)return leave();
       if(leave&&openHit)leave();
-      stopLooking();open=false;words='';hits=[];result=wide=null;input.value='';box.classList.remove('open');
+      stopLooking();open=false;words='';hits=[];result=wide=null;input.value='';box.classList.remove('open');syncQueryActivity();
       input.hidden=get('count').hidden=get('close').hidden=true;
       // A person who opened a message goes on reading there.
       current=null;unfold();if(focus)scroll.focus({preventScroll:true});
@@ -289,7 +301,8 @@
     for(const type of ['pointerdown','mousedown'])box.addEventListener(type,event=>event.stopPropagation());
     for(const name of ['all','up','down','close'])get(name).hidden=true;
     return Object.freeze({box,show,close,escape,follow,enter,paint:()=>{if(open&&view==='talk')paint();},
-      get open(){return open;},dispose(){stopLooking();clearMarks();box.remove();}});
+      get open(){return open;},get searching(){return queryActive;},
+      dispose(){stopLooking();open=false;words='';syncQueryActivity(true);clearMarks();box.remove();}});
   }
   // This computer and the others at once. `ask(prefix, body, signal)` searches one of them.
   const REFUSED={mail_only:'It is connected as Mail only.',not_found:'Update ORRERY there to search it.',peer_relay_unavailable:'It could not be reached.'};

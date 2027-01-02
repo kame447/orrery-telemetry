@@ -21,6 +21,8 @@ html[data-demo-sync="failed"] .mobile-demo-status,html[data-demo-sync="failed"] 
 html[data-demo="on"] .mobile-brand::after,html[data-demo="on"] .reader-bar::after{content:'DEMO';flex:none;font:8px/1.2 Arial,sans-serif;letter-spacing:1px;color:var(--amber,#e5ba6a);border:1px solid currentColor;border-radius:4px;padding:3px;margin-left:5px}
 /* A failed portrait falls back to two letters of the name Demo is hiding. */
 html[data-demo="on"] .portrait-initials,html[data-demo="on"] .initials,html[data-demo="on"] .reader-initials{visibility:hidden!important}
+/* A structured chart can reveal values even if its text is masked. Keep the widget invisible until the ordinary code projection is restored. */
+html:not([data-demo-sync="ready"]) [data-orrery-intelligent-ui],html:is([data-demo="on"],[data-demo="pending"],[data-demo="failed"]) [data-orrery-intelligent-ui]{display:none!important}
 @font-face{font-family:Fraunces;src:url('/fonts/fraunces-normal.woff2') format('woff2');font-style:normal;font-weight:400 600;font-display:swap}
 @font-face{font-family:Fraunces;src:url('/fonts/fraunces-italic.woff2') format('woff2');font-style:italic;font-weight:400 600;font-display:swap}
 @font-face{font-family:'IBM Plex Mono';src:url('/fonts/ibm-plex-mono-400.woff2') format('woff2');font-style:normal;font-weight:400;font-display:swap}
@@ -1094,6 +1096,23 @@ html[data-color-theme=light] .mobile .conversation-tabs button[aria-selected=tru
 .conversation-bubble.user:not(.conversation-sticker-reply) .conversation-text :is(.conversation-token,a,.vault-note-text){line-break:anywhere}
 .conversation-bubble.user .conversation-text{white-space:pre-wrap}
 .mobile .conversation-code{margin:4px 0 6px;padding:7px 8px;background:color-mix(in srgb,var(--shade) 25%,transparent);border-radius:6px;font:10.5px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+/* Reader Intelligent UI is a local, bounded projection; ordinary Markdown is unchanged. */
+.orrery-intelligent-ui[data-orrery-intelligent-ui]{box-sizing:border-box;width:100%;min-width:0;max-width:100%;margin:8px 0;padding:10px;border:1px solid var(--hair);border-radius:8px;background:var(--panel-2);color:var(--ink);font:inherit;white-space:normal;overflow-wrap:anywhere;cursor:default}
+.orrery-intelligent-ui[data-orrery-intelligent-ui] *{box-sizing:border-box;min-width:0}
+.orrery-intelligent-ui .orrery-ui-title{margin:0 0 6px;overflow-wrap:anywhere}
+.orrery-intelligent-ui .orrery-ui-controls{display:flex;flex-wrap:wrap;gap:8px;max-width:100%}
+.orrery-intelligent-ui .orrery-ui-control{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;max-width:100%;width:100%;overflow-wrap:anywhere}
+.orrery-intelligent-ui :is(select,input[type="range"],progress){display:block;width:100%;min-width:0;max-width:100%;margin:0;font:inherit;accent-color:var(--amber)}
+.orrery-intelligent-ui :is(select,input[type="range"],button){min-height:44px}
+.orrery-intelligent-ui .orrery-ui-sort{width:100%;max-width:100%;white-space:normal;overflow-wrap:anywhere;border:1px solid var(--hair);border-radius:6px;background:var(--panel-2);color:var(--ink);font:inherit}
+.orrery-intelligent-ui .orrery-ui-chart{display:grid;gap:8px;margin-top:8px;max-width:100%}
+.orrery-intelligent-ui .orrery-ui-chart-row{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);align-items:center;gap:4px 8px;max-width:100%;overflow-wrap:anywhere}
+.orrery-intelligent-ui .orrery-ui-label{grid-column:1/-1;overflow-wrap:anywhere}
+.orrery-intelligent-ui .orrery-ui-chart-row svg{display:block;width:100%;max-width:100%;height:auto}
+.orrery-intelligent-ui .orrery-ui-scroll{width:100%;max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;touch-action:pan-x pan-y pinch-zoom}
+.orrery-intelligent-ui .orrery-ui-table{border-collapse:collapse;width:max-content;min-width:100%}
+.orrery-intelligent-ui .orrery-ui-table :is(th,td){max-width:14rem;padding:4px 7px;border:1px solid var(--hair);text-align:left;vertical-align:top;white-space:normal;overflow-wrap:anywhere}
+.orrery-intelligent-ui :is(button,select,input[type="range"],[tabindex]):focus-visible{outline:2px solid var(--amber);outline-offset:2px}
 .conversation-table-wrap{overflow-x:auto;margin:4px 0 6px}.conversation-table{border-collapse:collapse;font:10.5px/1.5 var(--mono)}
 .conversation-table th,.conversation-table td{border:1px solid var(--hair);padding:3px 7px;text-align:left;vertical-align:top}.conversation-table th{color:var(--ink-dim);font-weight:500}
 .conversation-tool{align-self:flex-start;font:10px var(--mono);color:var(--ink-dim);padding:0 4px}.conversation-tool:before{content:'⚙ '}
@@ -1304,7 +1323,8 @@ html[data-demo="on"] .reader-bar::after{
  box-shadow:0 12px 30px #0004;max-height:65dvh;overflow:auto}
 .mobile .reader-tools .reader-icon{display:flex;justify-content:flex-start;gap:12px;padding:0 14px;width:100%;border-radius:10px;color:var(--ink);font:14px var(--reader-sans)}
 .reader-tools .reader-icon:disabled{opacity:.45}
-.reader-tools #penWheelSound{width:20px;height:20px;margin:0;accent-color:var(--amber)}
+.reader-tools :is(#penWheelSound,#readerIntelligentUI){width:20px;height:20px;margin:0;accent-color:var(--amber)}
+.reader-intelligent-ui-label{display:grid;gap:2px}.reader-intelligent-ui-status{font:11px/1.2 var(--reader-sans);color:var(--ink-dim)}
 @media(prefers-reduced-motion:no-preference){
  .reader-tools:popover-open{transform-origin:top right;animation:reader-tools-in .15s ease-out}
  @keyframes reader-tools-in{from{opacity:0;transform:scale(.94)}}

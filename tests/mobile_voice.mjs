@@ -20,6 +20,7 @@ function record(){
  const noop=()=>{};
  const heads=[];
  const ctx={heads,make:()=>new Element(),clock:noop,paintSpeaker:noop,root:{},provider:'',relayPrefix:'',events:[],latestPage:[],pending:[],seen:new Set(),matchedSends:new Set(),recordConfirmed:true,detached:false,record:null,leaveOlder:noop,
+  window:{addEventListener:noop,dispatchEvent:noop},document:{documentElement:{dataset:{demoSync:'ready',demo:'off'}}},finder:null,
   pendingRows:new WeakMap(),list:{children:[],querySelector:noop,querySelectorAll:()=>heads,insertBefore:noop,scrollHeight:0},
   MAX_KEPT:100,olderButton:{},CSS:{escape:x=>x},markdown:noop,replyMotion:noop,row:noop,eventRows:new Map(),syncFileChips:noop,
   atBottom:()=>false,loadThumbnails:noop,setStatus:noop,flyLandings:noop,releasePendingRow:noop,
@@ -27,6 +28,7 @@ function record(){
  vm.runInNewContext(conversation.slice(conversation.indexOf('let playbackButton='),conversation.indexOf('function refreshProfiles('))+
   between('keepPending','paintQueueAction')+between('carryCrops','holdCrop')+
   conversation.slice(conversation.indexOf('let pendingOrder='),conversation.indexOf('function flyLandings('))+
+  conversation.slice(conversation.indexOf('const intelligentUIKey='),conversation.indexOf('function body('))+
   between('append','reset')+between('beginPending','addPending'),ctx);
  ctx.row=e=>{if(e.role==='assistant')heads.push(ctx.speaker(e))};
  return ctx;
@@ -52,7 +54,7 @@ function voiceTagDisplay(){
  const start=conversation.indexOf('const VOICE_TAG=');
  assert.ok(start>=0,'conversation.js must define VOICE_TAG');
  const end=conversation.indexOf('function chip(',start);
- vm.runInNewContext(between('sentNotes','carryCrops')+conversation.slice(start,end)+between('renderPending','settlePending'),ctx);
+ vm.runInNewContext(between('sentNotes','carryCrops')+between('intelligentUIForRecordedReply','disableIntelligentUI')+conversation.slice(start,end)+between('renderPending','settlePending'),ctx);
  const base=' [Voice 0123abcd · '+VOICE_BASE;
  const validCases=[
   ['Check offline mode'+base+']',false],

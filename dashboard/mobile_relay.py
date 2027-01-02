@@ -724,6 +724,7 @@ def static_assets(root=HERE):
         '/demo-sync.js': (root/'mobile/demo_sync.js', 'text/javascript; charset=utf-8'),
         '/network_view.js': (root/'mobile/network_view.js', 'text/javascript; charset=utf-8'),
         '/mail_comets.js': (root/'mobile/mail_comets.js', 'text/javascript; charset=utf-8'),
+        '/conversation_intelligent_ui.js': (root/'mobile/conversation_intelligent_ui.js', 'text/javascript; charset=utf-8'),
         '/conversation_markdown.js': (root/'mobile/conversation_markdown.js', 'text/javascript; charset=utf-8'),
         '/conversation_document_quote.js': (root/'mobile/conversation_document_quote.js', 'text/javascript; charset=utf-8'),
         '/conversation_visual.js': (root/'mobile/conversation_visual.js', 'text/javascript; charset=utf-8'),

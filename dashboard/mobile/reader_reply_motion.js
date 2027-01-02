@@ -173,7 +173,7 @@
     const cues = [], tails = [];
     if (demo && !demo.projectText) return {cues, tails};
     demo?.maskContent?.(body);
-    const skip = '.conversation-code-head, [aria-hidden="true"], [hidden]' +
+    const skip = '.conversation-code-head, [aria-hidden="true"], [hidden], [data-orrery-intelligent-ui]' +
       (className==='reader-reply-word' ? ', button' : '');
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
       acceptNode: node => node.parentElement.closest(skip) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
