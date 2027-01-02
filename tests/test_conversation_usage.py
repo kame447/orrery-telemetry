@@ -162,6 +162,45 @@ def test_codex_zero_token_counts_is_available_zero(tmp_path):
     }
 
 
+@pytest.mark.parametrize("samples,requests,input_tokens,cache_read", [
+    ([{"input_tokens": 100}], 1, 100, None),
+    ([{"input_tokens": 100, "cached_input_tokens": 0}], 1, 100, 0),
+    ([{"input_tokens": 100, "cached_input_tokens": True}], 1, 100, None),
+    ([{"input_tokens": 100, "cached_input_tokens": 101}], 1, 100, None),
+    ([{"input_tokens": 100, "cached_input_tokens": 25},
+      {"input_tokens": 200}], 2, 200, None),
+    ([{"input_tokens": 100, "cached_input_tokens": 25},
+      {"input_tokens": 200}, {"input_tokens": 200, "cached_input_tokens": 70}], 2, 200, 70),
+    ([{"input_tokens": 200, "cached_input_tokens": 50},
+      {"input_tokens": 100, "cached_input_tokens": 90}], 1, 200, 50),
+    ([{"input_tokens": 100, "cached_input_tokens": 20},
+      {"input_tokens": 100}], 1, 100, 20),
+    ([{"input_tokens": 100, "cached_input_tokens": 40},
+      {"input_tokens": 200, "cached_input_tokens": 20}], 2, 200, None),
+    ([{"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 10,
+       "reasoning_output_tokens": 0, "total_tokens": 110},
+      {"input_tokens": 250, "cached_input_tokens": -5, "output_tokens": 20,
+       "reasoning_output_tokens": 0, "total_tokens": 270},
+      {"input_tokens": 250, "cached_input_tokens": 200, "output_tokens": 20,
+       "reasoning_output_tokens": 0, "total_tokens": 270}], 2, 250, 200),
+], ids=["missing", "explicit-zero", "invalid-type", "above-input", "later-missing",
+        "late-duplicate", "older-total", "duplicate-missing", "decreasing-cache", "cache-correction-same-input"])
+def test_codex_cache_breakdown_requires_current_input_total(tmp_path, samples, requests, input_tokens, cache_read):
+    rows = [{"type": "session_meta", "payload": {"id": "codex-cache"}}]
+    rows.extend({"type": "event_msg", "payload": {"type": "token_count", "info": {
+        "total_token_usage": sample}}} for sample in samples)
+    path = _write_jsonl(tmp_path / "cache.jsonl", rows)
+    assert conversation_usage.read(_binding("codex", path, "codex-cache")) == {
+        "available": True,
+        "requests": requests,
+        "input_tokens": input_tokens,
+        "cache_read_tokens": cache_read,
+        "cache_creation_tokens": None,
+        "source": "codex_rollout",
+        "reason": None,
+    }
+
+
 def test_dsh_sums_assistant_usage_including_cache_and_supports_zstd(tmp_path):
     rows = [
         {"type": "turn/start", "seq": 1, "data": {"turn": 1}},

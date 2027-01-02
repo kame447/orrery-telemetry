@@ -173,7 +173,8 @@ def _read_codex(path: str, session_id: str, deadline: float) -> dict:
     previous: dict[str, int] = {}
     requests = 0
     input_tokens = 0
-    cache_read: int | None = 0
+    cache_read = 0
+    cache_input: int | None = None
     for index, line in enumerate(_iter_lines(path, archive=archive)):
         if index & 1023 == 0 and time.monotonic() > deadline:
             return _unavailable("timeout")
@@ -204,19 +205,23 @@ def _read_codex(path: str, session_id: str, deadline: float) -> dict:
         if not counts:
             continue
         comparable = previous.keys() & counts.keys()
-        if comparable and not any(counts[key] > previous[key] for key in comparable):
-            continue
-        requests += 1
-        for key, val in counts.items():
-            previous[key] = max(previous.get(key, 0), val)
-        # Codex total_token_usage.input_tokens already includes cached_input_tokens.
-        input_tokens = previous.get("input_tokens", input_tokens)
-        cached = _nonneg_int(total.get("cached_input_tokens"))
-        if cached is not None:
-            cache_read = max(cache_read or 0, cached)
+        if not comparable or any(counts[key] > previous[key] for key in comparable):
+            requests += 1
+            for key, val in counts.items():
+                previous[key] = max(previous.get(key, 0), val)
+            # Codex total_token_usage.input_tokens already includes cached_input_tokens.
+            input_tokens = previous.get("input_tokens", input_tokens)
+        # A duplicate cumulative update may supply a previously missing cache value.
+        # Only a valid observation at the current input total describes that total.
+        if counts.get("input_tokens") == input_tokens:
+            cached = _nonneg_int(total.get("cached_input_tokens"))
+            if cached is not None and cache_read <= cached <= input_tokens:
+                cache_read = cached
+                cache_input = input_tokens
     if not header_checked:
         return _unavailable("session_mismatch")
-    return _available("codex_rollout", requests, input_tokens, cache_read, None)
+    return _available("codex_rollout", requests, input_tokens,
+                      cache_read if not requests or cache_input == input_tokens else None, None)
 
 
 def _read_dsh(path: str, deadline: float) -> dict:
