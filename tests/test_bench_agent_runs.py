@@ -951,6 +951,37 @@ def test_codex_cache_write_is_passed_through(tmp_path):
     assert val(run, "tokens.uncached_input") == (500, None)  # input - cached - cache_write
 
 
+@pytest.mark.parametrize("first_write,second_write", [
+    (None, None),
+    (100, None),
+    (None, 100),
+    (0, 0),
+    (100, 0),
+    (100, 100),
+])
+def test_codex_uncached_input_requires_observed_write_for_every_request(tmp_path, first_write, second_write):
+    first = usage_codex(1000, 400, 50, first_write)
+    second = usage_codex(1000, 400, 50, second_write)
+    if first_write is None:
+        del first["cache_write_input_tokens"]
+    if second_write is None:
+        del second["cache_write_input_tokens"]
+    observed = first_write is not None and second_write is not None
+    total_write = first_write + second_write if observed else None
+    total = usage_codex(2000, 800, 100, total_write)
+    if not observed:
+        del total["cache_write_input_tokens"]
+    records = [codex_token(7, first, first), codex_token(15, total, second)]
+    run = one(codex_run(tmp_path, records=records), tmp_path)
+    assert val(run, "model_requests") == (2, None)
+    assert val(run, "tokens.output") == (100, None)
+    assert val(run, "tokens.cache_read") == (800, None)
+    assert val(run, "tokens.cumulative_input") == (2000, None)
+    assert val(run, "tokens.max_context") == (1000, None)
+    assert val(run, "tokens.cache_write") == ((total_write, None) if observed else (None, "missing"))
+    assert val(run, "tokens.uncached_input") == ((1200 - total_write, None) if observed else (None, "missing"))
+
+
 def test_codex_exec_cells_count_nested_tool_calls(tmp_path):
     cell1 = ("const r = await Promise.all([tools.exec_command({cmd: `ls ${SECRET}`}),\\n"
              "  tools.exec_command({cmd: 'pwd'})]);\\n"
