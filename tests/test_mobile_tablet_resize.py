@@ -130,6 +130,90 @@ def test_folded_reader_reveals_graph_target_and_draft(phone):
             wait("OrreryMobileTerminal.current()==='OtherAgent'")
 
 
+@pytest.mark.parametrize("phone", [(1180, 820)], ids=["tablet"], indirect=True)
+def test_same_name_external_mcp_unavailable_does_not_keep_ordinary_reader(phone):
+    _, js, wait, state = phone
+    snapshot = state['snapshot']
+    instance = 'a' * 32
+    ordinary = snapshot['agents'][0]
+    ordinary.update(mail_instance_id=instance, mail_agent_id=1)
+    external = dict(ordinary, node_kind='external_mcp', program='orrery-daemon',
+                    mail_agent_id=2**53, running=False, terminal=False,
+                    state='gone', act_state=None)
+    snapshot['agents'].append(external)
+    snapshot['graph']['nodes'] = snapshot['agents']
+    snapshot['capabilities'] = {'mail_node_history': 1}
+    state['targets'] = [dict(choice='fixture-choice', name='SampleAgent',
+                             pane_label='Window 0 · pane 0', revision='fixture-revision',
+                             mail_instance_id=instance, mail_agent_id=1)]
+
+    js("""OrreryMobileTerminal.close();
+        (()=>{const update=OrreryMobileNetwork.prototype.update;
+          window.tabletMailUpdate=update;
+          OrreryMobileNetwork.prototype.update=function(...args){
+            window.tabletMailGraph=this;return update.apply(this,args);
+          };})();
+        document.dispatchEvent(new Event('visibilitychange'))""")
+    wait("window.tabletMailGraph?.mailGroups.get('SampleAgent')?.length===2&&"
+         "OrreryMobileIdentity.forName('SampleAgent')?.mail_agent_id===1", 12)
+    assert js("OrreryMobileIdentity.forName('SampleAgent')") == {
+        'mail_instance_id': instance, 'mail_agent_id': 1}
+    assert js("OrreryMobileIdentity.roster()?.some(a=>a.name==='SampleAgent'&&"
+              "a.node_kind==='external_mcp'&&a.mail_agent_id===Number.MAX_SAFE_INTEGER+1)")
+    js("""OrreryMobileNetwork.prototype.update=tabletMailUpdate;delete window.tabletMailUpdate;
+        tabletMailGraph.mode='all';tabletMailGraph.renderKey='';
+        tabletMailGraph.update(tabletMailGraph.snapshot);tabletMailGraph.pause();
+        OrreryMobileTerminal.open('SampleAgent',OrreryMobileIdentity.forName('SampleAgent'))""")
+    wait("document.body.classList.contains('tablet-layout')&&"
+         "document.querySelector('#terminal-sheet[open]:not(:modal)')&&"
+         "Boolean(document.querySelector('#terminal-text:not([disabled])'))")
+    assert js("OrreryMobileTerminal.currentIncarnation()") == instance + ':1'
+    assert js("OrreryMobileTerminal.pinKey()") == 'orrery.mobile.pins.v1:' + instance + ':1'
+
+    def choose_node(label):
+        js("""document.querySelector('#gsvg .node[data-name=SampleAgent]')
+            .dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))""")
+        wait("document.querySelector('#mail-node-reader[open]')&&"
+             "document.querySelectorAll('.mail-node-choices button').length===2")
+        assert js("Array.from(document.querySelectorAll('.mail-node-choices button'),b=>b.textContent)") == [
+            'Agent details', 'Mail history unavailable']
+        js("Array.from(document.querySelectorAll('.mail-node-choices button')).find(b=>b.textContent==="
+           + json.dumps(label) + ").click()")
+
+    js("""window.ordinaryInput=document.querySelector('#terminal-text');
+        ordinaryInput.value='Keep this draft';
+        ordinaryInput.dispatchEvent(new Event('input',{bubbles:true}))""")
+    wait("OrreryMobileTerminal.computerState()==='draft'")
+    get_start = len(state['get_calls'])
+    call_start = len(state['calls'])
+    choose_node('Mail history unavailable')
+    wait("document.querySelector('.reader-toast.on')?.textContent==="
+         "'Finish or clear the current draft before switching agents.'")
+    assert js("document.querySelector('#terminal-text')===ordinaryInput&&"
+              "ordinaryInput.value==='Keep this draft'&&"
+              "OrreryMobileTerminal.current()==='SampleAgent'&&"
+              "!document.querySelector('#mail-node-reader[open]')")
+    assert js("OrreryMobileTerminal.currentIncarnation()") == instance + ':1'
+
+    js("ordinaryInput.value='';ordinaryInput.dispatchEvent(new Event('input',{bubbles:true}))")
+    wait("OrreryMobileTerminal.computerState()==='clear'")
+    choose_node('Mail history unavailable')
+    wait("document.querySelector('#mail-node-reader[open] .mail-node-status')?.textContent==="
+         "'Mail history unavailable'")
+    assert not js("document.querySelector('#terminal-sheet[open]')!==null")
+    assert not js("document.querySelector('#mail-node-reader .mail-node-body')!==null")
+    js("document.querySelector('#mail-node-reader .mail-node-header button').click()")
+    choose_node('Agent details')
+    wait("document.querySelector('#terminal-sheet[open]:not(:modal)')&&"
+         "Boolean(document.querySelector('#terminal-text:not([disabled])'))")
+    assert js("OrreryMobileTerminal.currentIncarnation()") == instance + ':1'
+    assert js("OrreryMobileTerminal.current()") == 'SampleAgent'
+    assert not any(path.startswith('/view/mail/node-history') for path in state['get_calls'][get_start:])
+    assert not any(operation in {'prepare', 'commit', 'keys', 'interrupt', 'queue', 'steer'}
+                   for operation, _ in state['calls'][call_start:])
+    assert not state.get('sent')
+
+
 def test_tablet_keyboard_and_rotation(phone):
     client, js, wait, _ = phone
 
