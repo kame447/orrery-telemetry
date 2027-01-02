@@ -140,6 +140,10 @@ def inventory(servers, native, users, *, unknown=False, check=False):
                                users=matched))
         gpus = [dict(label=label(g.get('label'), ''), **{k:number(g.get(k)) for k in ('used','total','util')})
                 for g in entry.get('gpus', [])]
+        # Utilization is a percentage; unlike memory sizes it cannot exceed 100.
+        for gpu in gpus:
+            if gpu['util'] is not None and gpu['util'] > 100:
+                gpu['util'] = None
         result.append(dict(provider=provider, url_index=index, models=models, gpus=gpus,
                            label=label(entry.get('label'),provider), inflight=number(entry.get('inflight')),
                            users_unknown=not keys or any(m['url_index'] not in keys for m in models)))

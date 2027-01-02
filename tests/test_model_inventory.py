@@ -30,6 +30,24 @@ def test_missing_load_plan_does_not_expose_controller_text(monkeypatch):
     assert all('no_action_reason' not in m for m in models)
 
 
+def test_gpu_utilization_above_one_hundred_is_unknown(monkeypatch):
+    controller = server.model_controller
+    gpus = [dict(label='Idle', used=0, total=24576, util=0),
+            dict(label='Full', used=24576, total=24576, util=100),
+            dict(label='Invalid percent', used=512, total=24576, util=101),
+            dict(label='NaN', used=1024, total=24576, util=float('nan')),
+            dict(label='Missing', used=2048, total=24576),
+            dict(label='Fractional', used=1024, total=24576, util=99.5)]
+    original = [dict(gpu) for gpu in gpus]
+    monkeypatch.setattr(controller, 'read', lambda: [
+        dict(provider='shop', url_index=0, models=[], gpus=gpus)])
+    monkeypatch.setattr(controller, 'writable', lambda: False)
+    projected = controller.inventory({}, native, {})[0]['gpus']
+    assert [gpu['util'] for gpu in projected] == [0, 100, None, None, None, 99.5]
+    assert [(gpu['used'], gpu['total']) for gpu in projected] == [(gpu['used'], gpu['total']) for gpu in gpus]
+    assert gpus == original
+
+
 def test_controller_is_shared_and_filters_private_fields(monkeypatch):
     controller = server.model_controller
     calls = []
@@ -936,3 +954,16 @@ def test_command_two_servers_and_empty_drops_load_stay_enabled(monkeypatch):
     users2 = {(KEY, 'iris'): [dict(name='Nova', state='working')]}
     inv2 = c.inventory(servers, native, users2)
     assert not inv2[0]['models'][1]['review']['blocked']
+
+
+def test_gpu_util_validation_additional_boundaries(monkeypatch):
+    values = [True, -1, float('inf'), float('-inf'), 100.0001, 99.999]
+    gpus = [dict(label=f'GPU{i}', used=123, total=456, util=value) for i, value in enumerate(values)]
+    original = [dict(gpu) for gpu in gpus]
+    raw = [dict(provider='shop', url_index=0, models=[], gpus=gpus)]
+    monkeypatch.setattr(server.model_controller, 'read', lambda *args, **kwargs: raw, raising=False)
+    monkeypatch.setattr(server.model_controller, 'writable', lambda: False, raising=False)
+    projected = server.model_controller.inventory({}, native, {})[0]['gpus']
+    assert [gpu['util'] for gpu in projected] == [None, None, None, None, None, 99.999]
+    assert all(gpu['used'] == 123 and gpu['total'] == 456 for gpu in projected)
+    assert raw[0]['gpus'] == original
