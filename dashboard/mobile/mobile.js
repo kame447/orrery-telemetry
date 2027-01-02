@@ -383,9 +383,10 @@ function openGraphAgent(name,returnFocus,mailNode){
   nodeReader?.choose(name,mailNode.choices,returnFocus,row=>openGraphAgent(name,returnFocus,row));
   return;
  }
- const identity=mailRef(mailNode)||window.OrreryMobileIdentity?.forName(name);
- if(terminal?.keepGraphReader?.(name,identity))return;
- if(mailNode?.node_kind==='external_mcp'){
+ const external=mailNode?.node_kind==='external_mcp';
+ const identity=mailRef(mailNode)||(external?null:window.OrreryMobileIdentity?.forName(name));
+ if(terminal?.keepGraphReader?.(name,identity,undefined,external))return;
+ if(external){
   status.hidden=true;
   if($('#terminal-sheet')?.open)terminal?.close();
   nodeReader?.open(mailNode,{trigger:()=>returnFocus?.isConnected?returnFocus:network.elements.node.get(name)?.grp,
@@ -5899,12 +5900,12 @@ function revealFoldedReader(){
  if(alongside&&sheet.open&&!pane&&document.body.classList.contains('tablet-folded'))
   sheet.querySelector('.tablet-restore')?.click();
 }
-function keepGraphReader(next,identity,onSameTarget){
+function keepGraphReader(next,identity,onSameTarget,differentKind=false){
  if(!alongside||!sheet.open||pane)return false;
  revealFoldedReader();
  const resolved=window.OrreryMobileProfile?.target?.(next);
  const wanted=ref(resolved?.isRemote?resolved.agent:identity);
- if(next===name&&relayPrefix===(resolved?.isRemote ? resolved.relayPrefix : '')&&
+ if(!differentKind&&next===name&&relayPrefix===(resolved?.isRemote ? resolved.relayPrefix : '')&&
     wanted?.mail_instance_id===selector?.mail_instance_id&&wanted?.mail_agent_id===selector?.mail_agent_id){
   onSameTarget?.();
   return true;
