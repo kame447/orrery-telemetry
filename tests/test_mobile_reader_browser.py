@@ -2126,6 +2126,82 @@ def test_unknown_receipt_never_restores_draft_when_later_accepted(phone):
     assert sum(op=='commit' for op,_ in state['calls']) == 1
 
 
+@pytest.mark.parametrize("via,reason,hint", [
+    ('commit', 'editor-not-empty', 'The terminal appears to contain a draft. Check it before sending again.'),
+    ('commit', 'editor-not-ready', 'The terminal is not ready for input. Check it before sending again.'),
+    ('commit', 'editor-changed', 'The terminal changed. Check it before sending again.'),
+    ('commit', 'fixture-private-reason-token', 'Check the terminal.'),
+    ('status', 'editor-not-empty', 'The terminal appears to contain a draft. Check it before sending again.'),
+], ids=['commit-nonempty', 'commit-not-ready', 'commit-changed', 'commit-unrecognized', 'status-nonempty'])
+def test_manual_refusal_shows_only_verified_editor_reason(phone, via, reason, hint):
+    _, js, wait, state = phone
+    draft = 'Keep this ordinary fixture draft'
+    state.update(commit_state='unknown' if via == 'status' else 'refused',
+                 commit_error='editor-changed' if via == 'status' else reason,
+                 receipt_state='refused')
+
+    def deliveries():
+        return [op for op, body in state['calls']
+                if op in ('prepare', 'commit', 'status', 'keys', 'interrupt')
+                or op == 'queue' and body.get('action') != 'capability']
+
+    if via == 'status':
+        # The fixture's ordinary status reply has no error field; add only that
+        # field to the real loopback response, leaving its identity and state intact.
+        js("""(reason=>{
+            const original=window.fetch;
+            window.manualReceiptStatusCalls=0;
+            window.restoreManualReceiptFetch=()=>{window.fetch=original;};
+            window.fetch=async(...args)=>{
+                if(String(args[0])==='/view/terminal/status')window.manualReceiptStatusCalls++;
+                const response=await original.apply(window,args);
+                if(String(args[0])!=='/view/terminal/status'||!response.ok)return response;
+                const value=await response.json();
+                if(value.state==='refused')value.error=reason;
+                return new Response(JSON.stringify(value),{
+                    status:response.status,headers:{'Content-Type':'application/json'}
+                });
+            };
+        })(""" + json.dumps(reason) + ")")
+    try:
+        wait("document.querySelector('#terminal-text')?.disabled===false")
+        js("const f=document.querySelector('#terminal-text');f.value="+json.dumps(draft)
+           +";f.dispatchEvent(new Event('input',{bubbles:true}))")
+        send_when_ready(phone)
+        if via == 'status':
+            wait("!!document.querySelector('.reader-receipt.unknown')")
+            assert js("document.querySelector('.reader-receipt.unknown strong').textContent") == 'Delivery unknown'
+            assert js("document.querySelector('.reader-receipt.unknown small').textContent") == 'Check the terminal before sending again.'
+            assert js("document.querySelector('.reader-receipt.unknown button').textContent") == 'Check receipt'
+            assert js("document.querySelector('#terminal-text').readOnly")
+            assert js("document.querySelector('#terminal-text').value") == draft
+            assert deliveries() == ['prepare', 'commit']
+            assert js("manualReceiptStatusCalls") == 0
+            assert js("window.manualReceiptStatus=document.querySelector('.reader-receipt.unknown button').onclick;manualReceiptStatus();manualReceiptStatusCalls") == 1
+
+        wait("!!document.querySelector('.reader-receipt.refused')")
+        assert js("document.querySelector('.reader-receipt.refused strong').textContent") == 'Not sent'
+        assert js("document.querySelector('.reader-receipt.refused small').textContent") == hint
+        assert reason not in js("document.querySelector('.reader-receipt.refused').textContent")
+        assert js("!document.querySelector('.reader-receipt.unknown')&&!document.querySelector('.reader-receipt.refused button')")
+        wait("document.querySelector('#terminal-text:enabled')?.readOnly===false&&!document.querySelector('#terminal-review').disabled")
+        assert js("document.querySelector('#terminal-text').value") == draft
+        assert state['draft'] == draft
+        assert state['prepared_target']['choice'] == 'fixture-choice'
+        assert state['prepared_target']['revision'] == 'fixture-revision'
+        assert [p.get('mode') for op, p in state['calls'] if op == 'prepare'] == [None]
+        assert [(p['intent'], p['confirmation'], p['epoch']) for op, p in state['calls'] if op == 'commit'] == [
+            ('fixture-intent', 'fixture-confirmation', 'fixture-epoch')]
+        if via == 'status':
+            assert js("manualReceiptStatus();manualReceiptStatusCalls") == 1  # A detached receipt cannot check or send again.
+            assert [p for op, p in state['calls'] if op == 'status'] == [
+                {'epoch': 'fixture-epoch', 'intent': 'fixture-intent'}]
+        assert deliveries() == (['prepare', 'commit', 'status'] if via == 'status' else ['prepare', 'commit'])
+    finally:
+        if via == 'status':
+            js("restoreManualReceiptFetch()")
+
+
 @pytest.mark.parametrize("next_native_queue", [False, True])
 def test_stale_receipt_check_cannot_query_a_later_input(phone, next_native_queue):
     _, js, wait, state = phone
