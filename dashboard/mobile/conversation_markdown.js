@@ -1,4 +1,4 @@
-// Source: gyroid-eth/orrery bridge/conversation_markdown.js @ 5dd166ab (Apache License 2.0 with the Commons Clause License Condition v1.0).
+// Source: kame447/orrery bridge/conversation_markdown.js @ 3874bba230e099252e9233692f6b1654b911254b (Apache License 2.0 with the Commons Clause License Condition v1.0).
 /* Small Markdown projection. HTML stays text. Document attachments go
    through the Reader's local preview service. */
 (function(root){
@@ -280,6 +280,7 @@
     return ()=>{closed=true;observer.disconnect();pending.clear();cache.clear();};
   }
   const ESCAPE=/[\\`*_{}[\]()#+\-.!|~<>]/;
+  const INLINE_ARROW=String.raw`$\rightarrow$`;
   // The part after a link's or an image's label: ](target "title")
   const LINK_CHAR=String.raw`(?:[^()\\\s]|\\[()\\]|\\(?![()\\]))`;
   const LINK_PARENS=String.raw`\((?:${LINK_CHAR}|\(${LINK_CHAR}*\))*\)`;
@@ -412,6 +413,11 @@
           flush();const code=el('code'),value=text.slice(i+run,end).replace(/^ ([\s\S]*\S[\s\S]*) $/,'$1');if(inLink)code.textContent=value;else renderText(value,code);host.appendChild(code);i=end+run;continue;
         }
         plain+='`'.repeat(run);i+=run;continue;
+      }
+      // Only this complete inline math symbol is supported, never general TeX.
+      if(ch==='$'&&text.startsWith(INLINE_ARROW,i)&&text[i-1]!=='$'&&text[i+INLINE_ARROW.length]!=='$'){
+        let begin=i;while(begin>0&&text[begin-1]==='\\')begin--;
+        if((i-begin)%2===0){plain+='→';i+=INLINE_ARROW.length;continue;}
       }
       if(wikiLink&&!inLink&&ch==='['&&text[i-1]!=='!'&&text[i+1]==='['&&(m=at(WIKI_LINK,text,i))){
         const link=wikiLinkData(m[1]);
