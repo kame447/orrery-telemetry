@@ -27,6 +27,8 @@ COMPACT_TOOL_DESCRIPTIONS = MappingProxyType(
             "List mail without marking read/ack. since_id < ID < before_id. "
             "before_id pages by descending ID. unread_only filters unread mail. "
             "unacked_only filters pending ACK requests. Bodies only for incomplete notices."
+            " For required notice-body fetch #N (exact header ID 1..9007199254740990), if both bounds exist, "
+            "use since_id=N-1, before_id=N+1, limit=1, include_bodies=true. Verify ID=N. If ID or bounds absent, use normal lookup."
         ),
         "fetch_summary": "Check unread and urgent counts with short previews.",
         "fetch_topic": "List recent messages tagged with a project topic.",
