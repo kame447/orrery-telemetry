@@ -86,6 +86,10 @@ class Deliveries{
 const SVG='http://www.w3.org/2000/svg';
 const MAX_QUEUED_COMETS=40;
 const CAPTION_WIDTH=200,CAPTION_HEIGHT=20,CAPTION_INSET=4;
+function setGeometry(shape,name,value){
+ const shown=String(value);
+ if(shape.getAttribute(name)!==shown)shape.setAttribute(name,shown);
+}
 let sharedEffects;
 function loadEffects(){
  if(!sharedEffects){
@@ -226,22 +230,22 @@ class MailComets{
  }
  placeCaption(name,shape){
   const node=this.node(name);
-  if(!node){this.setArrival(name,false);shape.setAttribute('visibility','hidden');return;}
+  if(!node){this.setArrival(name,false);setGeometry(shape,'visibility','hidden');return;}
   const {vx,vy,k:zoom}=this.network.view;
   const {w,h}=this.network.viewport??this.network.dimensions();
   const x=(node.x-vx)*zoom,y=(node.y-vy)*zoom;
   const inView=x>=0&&x<=w&&y>=0&&y<=h;
   this.setArrival(name,inView);
-  if(!inView){shape.setAttribute('visibility','hidden');return;}
+  if(!inView){setGeometry(shape,'visibility','hidden');return;}
   const offset=39*this.network.params.NSIZE/13*zoom;
   const left=Math.max(CAPTION_INSET,Math.min(w-CAPTION_WIDTH-CAPTION_INSET,x-CAPTION_WIDTH/2));
   const bottomLimit=h-CAPTION_HEIGHT-CAPTION_INSET;
   const below=y+offset-CAPTION_HEIGHT/2;
   const top=below<=bottomLimit?below:y-offset-CAPTION_HEIGHT/2;
-  shape.setAttribute('x',left-x);
-  shape.setAttribute('y',Math.max(CAPTION_INSET,Math.min(bottomLimit,top))-y);
-  shape.removeAttribute('visibility');
-  shape.setAttribute('transform',`translate(${node.x} ${node.y}) scale(${1/zoom})`);
+  setGeometry(shape,'x',left-x);
+  setGeometry(shape,'y',Math.max(CAPTION_INSET,Math.min(bottomLimit,top))-y);
+  if(shape.hasAttribute('visibility'))shape.removeAttribute('visibility');
+  setGeometry(shape,'transform',`translate(${node.x} ${node.y}) scale(${1/zoom})`);
  }
  placeCaptions(){
   for(const [name,{shape}] of this.captions)this.placeCaption(name,shape);

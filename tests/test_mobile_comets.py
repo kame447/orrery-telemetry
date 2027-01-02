@@ -93,6 +93,58 @@ console.log(JSON.stringify(samples.map(([s,active])=>keys(d.observe(s,active))))
 """) == [[], [], [], [], [], [], [], ['new']]
 
 
+def test_caption_geometry_writes_only_changed_svg_attributes():
+    result = node("""
+const {MailComets}=require('./dashboard/mobile/mail_comets.js');
+const attributes=new Map(),calls=[];
+const shape={
+ getAttribute:name=>attributes.get(name)??null,hasAttribute:name=>attributes.has(name),
+ setAttribute(name,value){calls.push(['set',name]);attributes.set(name,String(value));},
+ removeAttribute(name){calls.push(['remove',name]);attributes.delete(name);},
+};
+const layer=()=>({visible:false,classList:{toggle(name,value){if(name!=='has-mail-arrival')throw Error(name);this.layer.visible=value;}}});
+const layers=[layer(),layer(),layer()];
+for(const item of layers)item.classList.layer=item;
+let dimensions=0;
+const network={map:new Map(),elements:{node:new Map([['Agent',{grp:layers[0],role:layers[1],lbl:layers[2]}]])},
+ view:{vx:0,vy:0,k:1},viewport:{w:800,h:600},params:{NSIZE:13},dimensions(){dimensions++;return {w:800,h:600}}};
+const comets=Object.create(MailComets.prototype);
+comets.network=network;comets.node=name=>network.map.get(name);
+const label={textContent:'Fixture literal caption'};
+comets.captions=new Map([['Agent',{shape,label}]]);
+const run=xy=>{
+ if(xy===null)network.map.delete('Agent');else network.map.set('Agent',{x:xy[0],y:xy[1]});
+ calls.length=0;comets.placeCaptions();
+ return {sets:calls.filter(c=>c[0]==='set').length,removes:calls.filter(c=>c[0]==='remove').length,
+  attrs:Object.fromEntries(attributes),arrivals:layers.map(item=>item.visible)};
+};
+const moving=[0,1,2,3].map(i=>run([300+i,250]));
+const stationary=run([303,250]);
+const edge=run([799,599]);
+const hidden=[run(null),run([NaN,250]),run([801,250])];
+const recovered=run([400,300]);
+attributes.set('x','fixture drift');attributes.set('transform','fixture drift');attributes.set('visibility','visible');
+const repaired=run([400,300]);
+network.viewport=null;network.view={vx:200,vy:150,k:2};
+const zoomed=run([400,300]);
+console.log(JSON.stringify({moving,stationary,edge,hidden,recovered,repaired,zoomed,dimensions,label:label.textContent}));
+""")
+    def shown(sets, removes, x, y, transform):
+        return dict(sets=sets, removes=removes, attrs=dict(x=x, y=y, transform=transform), arrivals=[True]*3)
+    assert result['moving'] == [shown(3 if i == 0 else 1, 0, '-100', '29',
+                                     f'translate({300+i} 250) scale(1)') for i in range(4)]
+    assert result['stationary'] == shown(0, 0, '-100', '29', 'translate(303 250) scale(1)')
+    edge = shown(3, 0, '-203', '-49', 'translate(799 599) scale(1)')
+    assert result['edge'] == edge
+    hidden_attrs = {**edge['attrs'], 'visibility': 'hidden'}
+    assert result['hidden'] == [dict(sets=1 if i == 0 else 0, removes=0,
+                                     attrs=hidden_attrs, arrivals=[False]*3) for i in range(3)]
+    assert result['recovered'] == shown(3, 1, '-100', '29', 'translate(400 300) scale(1)')
+    assert result['repaired'] == shown(2, 1, '-100', '29', 'translate(400 300) scale(1)')
+    assert result['zoomed'] == shown(2, 0, '-100', '68', 'translate(400 300) scale(0.5)')
+    assert result['dimensions'] == 1 and result['label'] == 'Fixture literal caption'
+
+
 def prepare_effects(phone, count, reduced=False):
     if not os.environ.get('ORRERY_GRAPH_EFFECTS_BRIDGE_ROOT'):
         pytest.skip('ORRERY_GRAPH_EFFECTS_BRIDGE_ROOT must point to the cockpit bridge')
