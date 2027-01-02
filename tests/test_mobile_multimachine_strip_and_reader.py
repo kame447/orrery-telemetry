@@ -1094,6 +1094,111 @@ sandbox.fetch = async (url, opts) => {
     }
 
 
+def test_hidden_snapshot_denial_invalidates_cached_node_mail_and_pending_older_page():
+    # Characterize the existing refusal path, not hidden successful renders.
+    got = _mobile_ui(
+        """
+(async () => {
+  const settle = async () => { for (let i = 0; i < 50; i++) await Promise.resolve(); };
+  const hidden = sandbox.document;
+  await settle();
+  const row = sandbox.OrreryMobileNodeMail.forIdentity(fixtureNode.mail_instance_id, fixtureNode.mail_agent_id);
+  const postsBefore = fetchedUrls.filter(x => x.method === 'POST').length;
+  const open = () => sandbox.OrreryMobileNodeMail.open(fixtureNode.name, null, row);
+  const dialogOpen = () => root.querySelector('#mail-node-reader')?.open === true;
+  const bodies = () => root.querySelectorAll('.mail-node-body').map(el => el.textContent);
+  const status = () => root.querySelector('.mail-node-status')?.textContent;
+  const terminalOpen = () => root.querySelector('#terminal-sheet').open === true;
+  if (!row) throw Error('Fixture Mail identity unavailable');
+  open();
+  await settle();
+  const initial = {open:dialogOpen(), bodies:bodies(), terminal:terminalOpen()};
+  root.querySelector('.mail-node-older').click();
+  await settle();
+  const pending = {count:olderRequests, held:!!releaseOlder, aborted:olderSignal?.aborted,
+    bodies:bodies(), olderDisabled:root.querySelector('.mail-node-older').disabled};
+  denySnapshot = true;
+  const refresh = sandbox.OrreryMobileAgents.refresh();
+  await settle();
+  const beforeHide = {count:denialRequests, held:!!releaseDenied, aborted:deniedSignal?.aborted};
+  hidden.hidden = true;
+  hidden.dispatchEvent(new sandbox.Event('visibilitychange'));
+  const afterHide = {snapshotAborted:deniedSignal?.aborted, olderAborted:olderSignal?.aborted,
+    open:dialogOpen(), bodies:bodies()};
+  releaseDenied();
+  await refresh;
+  await settle();
+  const denied = {hidden:hidden.hidden, open:dialogOpen(), bodies:bodies(),
+    olderAborted:olderSignal?.aborted, terminal:terminalOpen()};
+  releaseOlder();
+  await settle();
+  const late = {delivered:olderDelivered, open:dialogOpen(), bodies:bodies()};
+  sandbox.navigator.onLine = false;
+  hidden.hidden = false;
+  hidden.dispatchEvent(new sandbox.Event('visibilitychange'));
+  await settle();
+  open();
+  await settle();
+  const offline = {open:dialogOpen(), bodies:bodies(), status:status(), terminal:terminalOpen()};
+  console.log(JSON.stringify({initial,pending,beforeHide,afterHide,denied,late,offline,
+    olderRequests,denialRequests,nodeRequests,
+    posts:fetchedUrls.filter(x=>x.method==='POST').length-postsBefore}));
+})();
+""",
+        before_start="""
+const fixtureNode = {name:'FixtureMCP', running:false, state:'gone', node_kind:'external_mcp',
+  mail_instance_id:'b'.repeat(32), mail_agent_id:42};
+localSnapPayload.capabilities = {mail_node_history:1};
+localSnapPayload.agents.push(fixtureNode);
+const docEvents = {};
+sandbox.document.addEventListener = (type, fn) => (docEvents[type] ||= []).push(fn);
+sandbox.document.dispatchEvent = event => { for (const fn of docEvents[event.type] || []) fn(event); };
+sandbox.navigator.onLine = true;
+let denySnapshot = false, denialRequests = 0, nodeRequests = 0, olderRequests = 0, olderDelivered = 0;
+let releaseDenied, deniedSignal, releaseOlder, olderSignal;
+const originalFetch = sandbox.fetch;
+const nodeReply = older => ({ok:true,status:200,json:async()=>({
+  ok:true,target:{mail_instance_id:fixtureNode.mail_instance_id,mail_agent_id:fixtureNode.mail_agent_id},
+  observed_at:1700000000,next_cursor:older?null:'fixture-older',
+  messages:[{direction:'incoming',sender:{name:'FixtureSender'},recipients:[],
+    body_md:older?'Late fixture reply':'Cached fixture body'}],
+})});
+sandbox.fetch = async (url, opts) => {
+  if (url.startsWith('/view/snapshot?') && denySnapshot) {
+    denySnapshot = false;denialRequests++;deniedSignal = opts.signal;
+    fetchedUrls.push({url,method:'GET'});
+    // Model a transport that supplies a refusal even after visibility abort.
+    return new Promise(resolve => { releaseDenied = () => resolve({ok:false,status:403}); });
+  }
+  if (url.startsWith('/view/snapshot?') && sandbox.navigator.onLine === false) {
+    fetchedUrls.push({url,method:'GET'});
+    return {ok:false,status:503};
+  }
+  if (url.startsWith('/view/mail/node-history?')) {
+    nodeRequests++;
+    fetchedUrls.push({url,method:'GET'});
+    const older = new URL(url,'https://fixture.invalid').searchParams.has('cursor');
+    if (!older) return nodeReply(false);
+    olderRequests++;olderSignal = opts.signal;
+    // Deliberately ignore abort here: a stale successful reply must not refill the cache.
+    return new Promise(resolve => { releaseOlder = () => { olderDelivered++;resolve(nodeReply(true)); }; });
+  }
+  return originalFetch(url, opts);
+};
+""",
+    )
+    assert got["initial"] == {"open": True, "bodies": ["Cached fixture body"], "terminal": False}
+    assert got["pending"] == {"count": 1, "held": True, "aborted": False,
+                              "bodies": ["Cached fixture body"], "olderDisabled": True}
+    assert got["beforeHide"] == {"count": 1, "held": True, "aborted": False}
+    assert got["afterHide"] == {"snapshotAborted": True, "olderAborted": False,
+                                "open": True, "bodies": ["Cached fixture body"]}
+    assert got["denied"] == {"hidden": True, "open": False, "bodies": [], "olderAborted": True, "terminal": False}
+    assert got["late"] == {"delivered": 1, "open": False, "bodies": []}
+    assert got["offline"] == {"open": True, "bodies": [], "status": "Offline · messages not yet retrieved", "terminal": False}
+    assert (got["nodeRequests"], got["olderRequests"], got["denialRequests"], got["posts"]) == (2, 1, 1, 0)
+
+
 @pytest.mark.parametrize("input_kind", ["keyboard", "mouse", "touch"])
 def test_mobile_workspace_avoids_offering_mail_nodes_as_terminal_panes(input_kind):
     got = _mobile_ui(
