@@ -979,6 +979,7 @@ def write_json(path, data):
 AGGREGATE_SCHEMA = "paired_agent_usage_v1"
 AGGREGATE_PHASES = ("A", "B", "C1", "C2", "C3", "D")
 AGGREGATE_TRANSITIONS = tuple(zip(AGGREGATE_PHASES, AGGREGATE_PHASES[1:]))
+AGGREGATE_CUMULATIVE = (("B", "C2"), ("B", "C3"), ("B", "D"))
 AGGREGATE_METRICS = ("request_observations", "physical_requests", "input_tokens",
                      "cache_read_tokens", "cache_write_recorded_tokens",
                      "cache_write_provider_tokens", "output_tokens")
@@ -1141,8 +1142,9 @@ def analyze_aggregate_report(manifest):
         if type(ident) is not str or not _AGGREGATE_LABEL.fullmatch(ident) or ident in seen_pairs:
             raise ManifestError("aggregate pair identity is invalid or repeated")
         seen_pairs.add(ident)
-        if (pair["before_phase"], pair["after_phase"]) not in AGGREGATE_TRANSITIONS:
-            raise ManifestError("aggregate phases are not a declared adjacent comparison")
+        contrast = (pair["before_phase"], pair["after_phase"])
+        if contrast not in (*AGGREGATE_TRANSITIONS, *AGGREGATE_CUMULATIVE):
+            raise ManifestError("aggregate phases are not a declared comparison")
         a, b = pair["before"], pair["after"]
         for arm, phase in ((a, pair["before_phase"]), (b, pair["after_phase"])):
             _aggregate_arm(arm, phase)
@@ -1165,6 +1167,7 @@ def analyze_aggregate_report(manifest):
             delta_percent[key] = (round(100 * deltas[key] / left, 6)
                                   if deltas[key] is not None and left > 0 else None)
         result.append({"pair_index": len(result) + 1,
+                       "comparison": "cumulative" if contrast in AGGREGATE_CUMULATIVE else "stage",
                        "before_phase": pair["before_phase"], "after_phase": pair["after_phase"],
                        "before": redacted_arm(a), "after": redacted_arm(b),
                        "status": status, "deltas": deltas, "delta_percent": delta_percent})
@@ -1177,7 +1180,7 @@ def render_aggregate_report(result):
         a, b = pair["before"], pair["after"]
         arm = a or b or {}
         lines.append(f"pair {pair['pair_index']} {arm.get('harness', '-')} {arm.get('model') or '-'} "
-                     f"{pair['before_phase']} -> {pair['after_phase']}: {pair['status']}")
+                     f"{pair['before_phase']} -> {pair['after_phase']} ({pair['comparison']}): {pair['status']}")
         for key in AGGREGATE_METRICS:
             def shown(value):
                 if value is None:

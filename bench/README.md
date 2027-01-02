@@ -221,8 +221,13 @@ only names of missing provenance fields are shown. Ordinals are not stable acros
 Explicit adjacent
 phases are A (original), B (previous self-optimization), C1 (short long-Mail
 preview), C2 (targeted fetch), C3 (parentless description), D (native transport,
-not implemented). These are not provider rankings. C3 is not applicable to
-narrow surfaces. Missing arms never count as zero.
+not implemented). Besides adjacent stage comparisons, B→C2, B→C3 and B→D
+are declared cumulative comparisons of the previous optimized build against a
+combined build. Reuse the exact same measured arms rather than performing extra
+runs; D remains held while native transport is unimplemented. Output labels
+these as cumulative, never sums adjacent percentage changes. These are not
+provider rankings. C3 is not applicable to narrow surfaces. Missing arms never
+count as zero.
 
 An arm supplies the following **anonymous declarations**, with exact names:
 - `phase`, `harness` (claude-code/codex/agy), `model`, `effort` (bounded

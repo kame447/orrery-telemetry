@@ -115,6 +115,8 @@ def test_historical_reference_missing_c_and_parentless_only_c3():
 
 def test_phase_chain_reuses_an_exact_arm_but_rejects_conflicts():
     a, b, c = arm("B", 1), arm("C1", 2), arm("C2", 3)
+    b["metrics"]["input_tokens"] = ar.ok(140000)
+    c["metrics"]["input_tokens"] = ar.ok(120000)
     p1, p2 = pair(a, b, "first"), pair(b, c, "second", before="C1", after="C2")
     result = report(p1, p2)
     assert [p["status"] for p in result["pairs"]] == ["synthetic_comparable"] * 2
@@ -122,8 +124,18 @@ def test_phase_chain_reuses_an_exact_arm_but_rejects_conflicts():
     conflict["metrics"]["input_tokens"] = ar.ok(1)
     with pytest.raises(ar.ManifestError, match="conflicting aggregate run"):
         report(p1, pair(conflict, c, "second", before="C1", after="C2"))
-    with pytest.raises(ar.ManifestError, match="adjacent"):
-        report(pair(a, c, before="B", after="C2"))
+    c3 = arm("C3", 4)
+    c3["metrics"]["input_tokens"] = ar.ok(100000)
+    p3 = pair(c, c3, "third", before="C2", after="C3")
+    both = report(p1, p2, p3, pair(a, c3, "total", before="B", after="C3"))["pairs"]
+    assert [item["comparison"] for item in both] == ["stage", "stage", "stage", "cumulative"]
+    assert both[-1]["deltas"]["input_tokens"] == -50043
+    assert both[-1]["delta_percent"]["input_tokens"] == round(-50043 * 100 / 150043, 6)
+    assert both[-1]["delta_percent"]["input_tokens"] != sum(item["delta_percent"]["input_tokens"] for item in both[:3])
+    assert report(pair(a, None, before="B", after="D"))["pairs"][0]["status"] == "not_measured"
+    assert report(pair(a, arm("D", 5), before="B", after="D"))["pairs"][0]["status"] == "hold_native_unimplemented"
+    with pytest.raises(ar.ManifestError, match="declared comparison"):
+        report(pair(b, c3, before="C1", after="C3"))
 
 
 def test_invalid_counts_physical_claims_and_raw_fields_are_refused():
