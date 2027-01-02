@@ -131,6 +131,105 @@ def test_repeated_snapshot_and_one_new_mail_build_only_what_changed(phone):
     assert js("document.querySelectorAll('#events article').length") == 61
 
 
+def test_activity_raw_model_refresh_is_scoped_to_qualified_rows(phone):
+    _, js, wait, state = phone
+    js("OrreryMobileTerminal.close()")
+    name = 'TwinFixture'
+    local = dict(agents(1)[0], name=name, displayName=name, provider='local',
+                 locality='local', model='gpt-5', mail_instance_id='a'*32, mail_agent_id=1)
+    now = int(time.time())
+    def event(key, stamp):
+        return dict(key=key*32, source=name, target='OtherFixture',
+                    kind='to', count=1, event_at=stamp)
+    local_mail = event('d', now-2)
+    state['snapshot']['agents'] = [local]
+    state['snapshot']['graph'].update(nodes=[local], edges=[], spawn=[])
+    state['snapshot']['timeline'].update(scope='e'*32, mail=[local_mail], states=[
+        dict(name=name, to='wait', observed_at=now-3, mail_instance_id='a'*32, mail_agent_id=1)],
+        events_truncated=False, edges_truncated=False, states_truncated=False)
+    peers = peer_snapshot(0, True)
+    peers['machines'].append(dict(id='m-c', name='node-c', slug='node-c', tone_token='peer-b',
+                                  isLocal=False, shareable=True))
+    peers['agents'] = [
+        dict(name=name, qualified_name=name+'@node-'+suffix, machine_id='m-'+suffix,
+             machine_slug='node-'+suffix, isLocal=False, shareable=True, running=True,
+             provider='local', locality='local', model='gpt-5', act_state='wait',
+             mail_instance_id=suffix*32, mail_agent_id=i+2)
+        for i, suffix in enumerate(('b', 'c'))
+    ]
+    peers['agents'][1]['model_raw'] = 'qwen/gpt-5'
+    state['peer_snapshot'] = peers
+    state['mail_page'] = [local_mail]
+    state['portrait'] = PORTRAIT  # The loopback image and the normal remote fallback are both synthetic.
+    state['peer_relay'] = {'node-b': {'mail': [event('b', now-1)]},
+                           'node-c': {'mail': [event('c', now)]}}
+    js("window.testNetwork=null;const original=OrreryMobileNetwork.prototype.update;"
+       "OrreryMobileNetwork.prototype.update=function(...args){testNetwork=this;return original.apply(this,args)};"
+       "OrreryMobileAgents.refresh()")
+    wait("testNetwork!==null&&!testNetwork.peerPending", 12)
+    js("testNetwork.pollPeerSnapshot(true)")
+    wait("!testNetwork.peerPending&&testNetwork.agents.length===3", 12)
+    js("testNetwork.pause();document.querySelector('[data-view=activity]').click()")
+    wait("document.querySelectorAll('#events .activity-mail').length===3&&"
+         "document.querySelectorAll('#events .status-line').length===1&&!OrreryPeople.masked()", 12)
+    portraits = "(()=>{const imgs=[...document.querySelectorAll('#events .face img')];return imgs.length===7&&imgs.every(img=>img.complete&&img.naturalWidth>0)})()"
+    wait(portraits, 12)
+    js("""window.labelRows=()=>['b','c','d'].map(id=>document.querySelector(
+      '#events .activity-mail[data-event="'+id.repeat(32)+'"]').closest('article'))
+      .concat(document.querySelector('#events .status-line').closest('article'));
+    window.labelView=()=>labelRows().map(row=>({
+      text:row.textContent, title:row.querySelector('.activity-mail,.status-line').title,
+      aria:row.querySelector('.activity-mail,.status-line').getAttribute('aria-label'),
+      identity:[row.querySelector('.activity-mail,.status-line').dataset.event||'',
+        row.querySelector('.activity-mail,.status-line').dataset.mailInstanceId||'',
+        row.querySelector('.activity-mail,.status-line').dataset.mailAgentId||''],
+      portraits:[...row.querySelectorAll('img')].map(img=>img.getAttribute('src'))}));
+    window.labelMarks=()=>labelRows().map(row=>[...row.querySelectorAll('.face')].map(face=>
+      face.querySelector('.provider-logo')?.dataset.provider??null));
+    window.labelPrevious=labelRows();window.labelOriginal=labelView();
+    window.labelCheck=()=>{const rows=labelRows(),changed=rows.map((row,i)=>row===labelPrevious[i]?-1:i).filter(i=>i>=0);
+      labelPrevious=rows;return {marks:labelMarks(),changed,
+        sameView:JSON.stringify(labelView())===JSON.stringify(labelOriginal),
+        connected:rows.every(row=>row.isConnected)&&document.querySelectorAll('#events article').length===4,
+        inOrder:[...document.querySelectorAll('#events article')].every((row,i)=>row===rows[[1,0,2,3][i]])};};
+    """)
+    initial = [[None, None], ['qwen', None], [None, None], [None]]
+    assert js("labelMarks()") == initial
+    first = js("labelView()")
+    assert 'node-b' in first[0]['title'] and 'node-c' in first[1]['title']
+    assert first[3]['identity'] == ['', 'a'*32, '1']
+    assert js("labelCheck()") == dict(marks=initial, changed=[], sameView=True, connected=True, inOrder=True)
+    before = len(state['calls'])
+    before_get = len(state['get_calls'])
+    for location, raw, maker, changed in (
+        ('peer', 'qwen/gpt-5', 'qwen', [0]), ('peer', 'qwen/gpt-5', 'qwen', []),
+        ('peer', 'mistralai/gpt-5', 'mistral', [0]), ('peer', '', None, [0]), ('peer', None, None, []),
+        ('local', 'qwen/gpt-5', 'qwen', [2, 3]), ('local', 'qwen/gpt-5', 'qwen', []),
+        ('local', '', None, [2, 3]), ('local', None, None, []),
+    ):
+        target = peers['agents'][0] if location == 'peer' else local
+        if raw is None:
+            target.pop('model_raw', None)
+        else:
+            target['model_raw'] = raw
+        field = 'peerSnap' if location == 'peer' else 'snapshot'
+        wait("!testNetwork.peerPending", 12)
+        js(f"window.labelBeforePoll=testNetwork.{field}")
+        js("testNetwork.pollPeerSnapshot(true)" if location == 'peer' else "OrreryMobileAgents.refresh()")
+        row = f"testNetwork.{field}.agents[0]"
+        observed = f"!Object.hasOwn({row},'model_raw')" if raw is None else f"{row}.model_raw==={raw!r}"
+        wait(f"testNetwork.{field}!==labelBeforePoll&&!testNetwork.peerPending&&({observed})", 12)
+        wait(portraits, 12)
+        actual = initial.copy()
+        if location == 'peer':
+            actual[0] = [maker, None]
+        else:
+            actual[2], actual[3] = [maker, None], [maker]
+        assert js("labelCheck()") == dict(marks=actual, changed=changed, sameView=True, connected=True, inOrder=True)
+    assert not [op for op, _ in state['calls'][before:] if op in ('prepare', 'commit', 'keys', 'interrupt')]
+    assert not [url for url in state['get_calls'][before_get:] if '/view/message?' in url]
+
+
 def test_peer_refresh_updates_meters_without_rebuilding_the_menu(phone):
     client, js, wait, state = phone
     js("OrreryMobileTerminal.close()")
