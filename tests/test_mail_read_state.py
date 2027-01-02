@@ -94,15 +94,15 @@ def _period_fixture(tmp_path, retired_at=None):
         connection.executescript(
             'CREATE TABLE mail_instances (id INTEGER PRIMARY KEY, instance_id TEXT);'
             'CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, retired_at TEXT);'
-            'CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER, created_ts TEXT);'
+            'CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER, sender_id INTEGER, created_ts TEXT);'
             'CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER,'
             ' read_ts TEXT, ack_ts TEXT, PRIMARY KEY(message_id, agent_id));'
             "INSERT INTO mail_instances VALUES (1, 'fixture-instance');"
             "INSERT INTO agents VALUES (2, 2, 'Other', NULL);")
         connection.execute("INSERT INTO agents VALUES (1, 1, 'Reader', ?)", (retired_at,))
         for mid, created, owner, read, ack in rows:
-            connection.execute('INSERT INTO messages VALUES (?, ?, ?)',
-                               (mid, 2 if mid == 16 else 1, created))
+            connection.execute('INSERT INTO messages VALUES (?, ?, ?, ?)',
+                               (mid, 2 if mid == 15 else 1, owner, created))
             connection.execute('INSERT INTO message_recipients VALUES (?, ?, ?, ?)',
                                (mid, owner, read, ack))
     entries = {}
@@ -130,7 +130,7 @@ def _period_count(db, state, **changes):
 def test_period_uses_mail_arrival_not_withdrawal_or_retirement(tmp_path, retired_at):
     db, state = _period_fixture(tmp_path, retired_at)
     before = db.read_bytes(), state.read_bytes()
-    # 9 after prior, 10 exact current, 16 cross-project recipient, 17 terminal-source.
+    # 9 after prior, 10 exact current, 16 same-project recipient, 17 terminal-source.
     # The helper classifies last_result, not whether any text actually appeared.
     assert _period_count(db, state) == 4
     # A later window cannot repeat those 4; only 11 arrived after the opening.
@@ -155,7 +155,8 @@ def test_period_rejects_unknown_owner_or_clock(tmp_path, changes):
 
 
 @pytest.mark.parametrize('case', [
-    'duplicate-name', 'wrong-recipient', 'missing-message', 'bad-created', 'date-only',
+    'duplicate-name', 'wrong-recipient', 'missing-message', 'foreign-project', 'missing-sender',
+    'bad-created', 'date-only',
     'broken-state', 'missing-state', 'missing-db', 'fallback-key', 'boolean-key',
     'overflow-key', 'noncanonical-key', 'mismatched-key', 'wrong-name', 'missing-result',
 ])
@@ -170,6 +171,12 @@ def test_period_does_not_report_partial_counts_when_unknown(tmp_path, case):
     elif case == 'missing-message':
         with sqlite3.connect(db) as connection:
             connection.execute('DELETE FROM messages WHERE id = 9')
+    elif case == 'foreign-project':
+        with sqlite3.connect(db) as connection:
+            connection.execute('UPDATE messages SET project_id = 2 WHERE id = 9')
+    elif case == 'missing-sender':
+        with sqlite3.connect(db) as connection:
+            connection.execute('UPDATE messages SET sender_id = 99 WHERE id = 9')
     elif case in ('bad-created', 'date-only'):
         with sqlite3.connect(db) as connection:
             connection.execute('UPDATE messages SET created_ts = ? WHERE id = 9',

@@ -115,8 +115,10 @@ def unnotified_unread_between(agent, state_file, *, database, instance_id,
 
     None means unknown; 0 means no eligible retained record. The caller must
     already have proved that this state file and both confirmed open events
-    belong to the same Mail instance and owner. A legacy notice is name-keyed,
-    not instance-keyed, so this function cannot establish that provenance.
+    belong to the same Mail instance and owner. project_id must be the
+    canonical project from the existing origin-aware inbox resolution.
+    A legacy notice is name-keyed, not instance-keyed, so this function
+    cannot establish that provenance or resolve a stale project alias.
     No read/ACK, retention or open watermark is changed.
     """
     if (not isinstance(agent, str) or not agent
@@ -172,8 +174,9 @@ def unnotified_unread_between(agent, state_file, *, database, instance_id,
             rows = connection.execute(
                 'SELECT m.id, m.created_ts, (r.read_ts IS NULL AND r.ack_ts IS NULL) '
                 'FROM messages m JOIN message_recipients r ON r.message_id = m.id '
-                'WHERE r.agent_id = ? AND m.id IN (' + ','.join('?' for _ in batch) + ')',
-                (agent_id, *batch)).fetchall()
+                'JOIN agents s ON s.id = m.sender_id '
+                'WHERE m.project_id = ? AND r.agent_id = ? AND m.id IN ('
+                + ','.join('?' for _ in batch) + ')', (project_id, agent_id, *batch)).fetchall()
             if len(rows) != len(batch) or {row[0] for row in rows} != set(batch):
                 return None
             for _, created_ts, is_unread in rows:
