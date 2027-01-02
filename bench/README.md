@@ -204,6 +204,213 @@ python bench/agent_runs.py manifest.json --json --out result.json
 python bench/agent_runs.py manifest.json --execution-mode seq_AB
 ```
 
+### Preparing a paired aggregate from a supplied analyzer result
+
+The optional preparation mode reads only an already exported schema-version 1
+analyzer result and a separate evidence sidecar, never the transcript paths
+inside the result. The source result can contain private identifiers; keep it
+local. For example:
+
+```bash
+python bench/agent_runs.py result.json --prepare-aggregate --evidence-sidecar evidence.json --out aggregate.json
+python bench/agent_runs.py aggregate.json --aggregate-report
+```
+
+Both inputs use bounded strict JSON. The evidence sidecar is an object with
+`schema: "agent_run_aggregate_evidence_v1"`, `result_sha256` (SHA-256 of
+the exact supplied result file bytes), and `pairs`. Each pair has
+`before_phase`, `after_phase`, and `before`/`after` evidence or null.
+Each non-null arm supplies `run_index` (zero-based index in the result's
+`runs`), `expected_condition` (exact result condition), `origin`,
+`source_status`, `surface`, `cache_stratum`, the fourteen opaque
+`provenance` digests from the aggregate schema below, `unknown_hold`, and
+`oracle_confirmed`. The caller supplies phase assignments, actual build
+and condition evidence, and independent quality witnesses; preparation does
+not certify them. Identical run evidence can be reused across cumulative
+and stage comparisons; conflicting evidence or run/session reuse is rejected.
+
+Metrics are projected only from `total_including_subagents` using its declared
+scope, with no parent-only fallback. Provider write and physical request totals
+remain unverified null; logged zero remains a recorded zero. Invalid numerical
+fields become null with a fixed reason, not raw diagnostics. Unbound, incomplete,
+concurrent, or warning-bearing sources cannot be promoted to complete. Outcome
+counts come from the result, while the missing independent quality evidence must
+be declared null/false. A historical arm without effective-build evidence remains
+HOLD. The generated manifest contains opaque provenance digests but no original
+run/session IDs, labels, paths, warning text, or source-file digest; keep it
+local too. The final aggregate report omits the provenance digests.
+
+For a newly recreated baseline, use `agent_run_aggregate_evidence_v2`.
+Every pair and non-null arm additionally declares the same explicit
+`cohort: {"id":"<opaque SHA-256>","baseline":"recreated"}` (or
+`baseline: "historical"` for the original series).
+The recreated baseline is `B-recreated`, not the historical B. In V2 an
+arm's expected condition must equal the selected phase and the result's
+actual condition; preparation does not rename a historical result.
+Distinct cohorts are never pooled. Conflicting same-cohort phase evidence
+or assigning a source run to conflicting evidence is rejected, and
+task/execution mode must agree across a cohort.
+
+V2 pairs also carry explicit stage `exposure` evidence or null. For adjacent
+C1/C2/C3 comparisons the caller must independently attest the actual
+before/after affected routes, same logical synthetic subject and each
+run's observed evidence digest. An eligible phase, a revision digest,
+or a tool-name counter alone cannot demonstrate exposure. The analyzer
+records usage and tool names, not actual model-visible notification bodies,
+fetch arguments/results or effective tool descriptions; preparation
+therefore passes through the strictly validated caller evidence rather
+than inventing it. Cumulative comparisons use null exposure and describe
+direct endpoints only; they do not attribute individual stage savings.
+Historical V1 remains readable without implicit upgrade.
+
+### Paired supplied-aggregate report (no transcripts or model calls)
+
+Use the same instrument with an explicit anonymous aggregate file:
+
+```bash
+python bench/agent_runs.py aggregate.json --aggregate-report
+python bench/agent_runs.py aggregate.json --aggregate-report --json
+```
+
+The top-level object is `{"schema":"paired_agent_usage_v1","pairs":[...]}`.
+Each pair contains an opaque `pair_id`, `before_phase`, `after_phase`,
+and `before`/`after` arm (or null for a run not measured). Output replaces
+pair/model/effort labels with local ordinals and omits provenance digests;
+only names of missing provenance fields are shown. Ordinals are not stable across reports.
+Explicit adjacent
+phases are A (original), B (previous self-optimization), C1 (short long-Mail
+preview), C2 (targeted fetch), C3 (parentless description), D (native transport,
+not implemented). Besides adjacent stage comparisons, B→C2, B→C3 and B→D
+are declared cumulative comparisons of the previous optimized build against a
+combined build. Reuse the exact same measured arms rather than performing extra
+runs; D remains held while native transport is unimplemented. Output labels
+these as cumulative, never sums adjacent percentage changes. These are not
+provider rankings. C3 is not applicable to narrow surfaces. Missing arms never
+count as zero.
+
+### Recreated baseline and explicit cohorts
+
+If the historical B build or effective context is not recoverable, measure a
+fresh baseline as `B-recreated`, not B. Use the versioned top-level schema
+`paired_agent_usage_v2` for that comparison. The v1 format and semantics remain
+available as before.
+
+In v2 every pair and every non-null arm also supplies the exact same
+`"cohort":{"id":"<opaque lowercase 64-hex identifier>","baseline":"recreated"}`.
+A cohort identifies one matched measurement series, not a provider-wide group;
+different repetitions or harnesses use different identifiers. A historical
+cohort uses `"baseline":"historical"` and its original A/B labels and proof
+requirements. A recreated cohort instead allows B-recreated→C1→C2→C3→D and
+the direct cumulative B-recreated→C2/C3/D contrasts. Do not move a historical
+measurement into a recreated cohort. The same run, launch or session cannot be
+reused in a different cohort. A phase has one exact arm (or unmeasured null)
+within each cohort; a changed endpoint or conflicting known shared evidence
+is rejected, including when the stage and cumulative pairs are separate.
+
+Cumulative deltas compare the two measured endpoints directly. An absent or
+unusable intermediate stage does not supply a delta or justify attributing
+the cumulative change to that stage. All existing source, scope, quality and
+measurement-definition gates apply; historical B without effective provenance
+still has no comparable delta. C3 remains not applicable to narrow surfaces,
+and D remains unimplemented. Output contains only a report-local cohort ordinal
+and the baseline kind, not the opaque cohort identifier.
+
+### Adjacent-stage exposure (v2)
+
+Each v2 pair also supplies `exposure`. For B/B-recreated→C1, C1→C2 and
+C2→C3, either give `null` (no observed exposure) or an object with `before`
+and `after` witnesses. A witness is null or exactly
+`{"status":"verified","route":"ordinary_long_preview_2000","subject_sha256":"<opaque 64-hex>","witness_sha256":"<opaque 64-hex>"}`.
+The status is verified, eligible, not_applicable or unknown. A witness binds
+an actual observation to its own run/launch/session; do not fabricate hashes
+from labels, revision names, token totals, or an assumed route. The subject
+digest identifies the same logical case across runs, not the raw Mail ID.
+
+The expected verified routes are:
+
+| Stage | Before | After |
+|---|---|---|
+| C1 | ordinary_long_preview_2000 | ordinary_long_preview_256 |
+| C2 | broad_fetch_full_target | exact_id_fetch_full_target |
+| C3 | parentless_known_full_descriptions | parentless_known_compact_descriptions |
+
+C1 requires an actual model-visible preview of the same canonical body
+longer than 2000 characters, not just a serialized signal.
+C2 requires the same logical target and a full body; witness the actual
+incomplete notification, exact ID bounds and returned recipient-scoped row.
+A broad baseline containing only that target still qualifies; zero measured
+difference is valid. C3 requires the actual parentless catalog, both frozen
+description matches, and unchanged tool names/order/schema and authority
+except for the intended description text. A partial match is unknown, not
+verified. Use known_unmatched_description only if both descriptions actually
+pass through unchanged, and narrow_surface only for a known narrow surface.
+
+Eligible, unknown, missing or inconsistent witnesses do not justify a stage
+delta. Verified stages require equal non-null subject digests and distinct
+non-null per-arm witness digests, in addition to the independent source,
+measurement, provenance and quality checks. Both arms may declare a genuinely
+observed ineligible route with evidence; this is not a numeric zero. A
+fallback or missing receipt is not proof of ineligibility. Output omits all
+exposure digests. The label caller_declared_verified_exposure is not
+independent authentication or proof of causal savings.
+
+For A→B, cumulative contrasts and D, set exposure to null. A cumulative
+delta is labeled endpoint_only: a descriptive comparison of the two measured
+endpoints, never attribution to intermediate stages. The unchanged v1
+schema has no exposure witness; treat its numeric contrasts as descriptive
+only, not observed component-specific effects. D is not implemented.
+
+Keep cache_stratum an explicit observed condition. A newly created session
+can already have substantial cache reads; do not infer cold from a fresh
+session. Unknown strata remain held. No rate or billed cost is estimated.
+
+An arm supplies the following **anonymous declarations**, with exact names:
+- `phase`, `harness` (claude-code/codex/agy), `model`, `effort` (bounded
+  canonical labels or null), `origin` (synthetic/authorized_aggregate),
+  `source_status` (complete/incomplete/unknown);
+- `surface` (direct_parentless/direct_narrow/bridge_narrow/unknown),
+  `scope` (parent_only/including_subagents/unknown),
+  `cache_stratum` (cold/warm/unknown), `request_basis` (physical_receipts,
+  claude_request_ids, codex_usage_advances, agy_planner_steps, unknown),
+  `provider_write_basis` (provider_usage_receipts/unknown),
+  `input_basis` (includes_cache/uncached/raw_provider/unknown),
+  `output_basis` (includes_reasoning/raw_provider/unknown),
+  `start_source` (api-request/first_assistant_record/task_started/first_step/
+  provider_receipt/unknown);
+- `provenance`: lower-case SHA-256 digests (or null if unknown) called
+  fixture_sha256, oracle_sha256, settings_sha256, account_sha256,
+  collector_sha256, prompt_sha256, window_sha256 (shared logical conditions),
+  run_sha256, launch_sha256, session_sha256, source_sha256,
+  effective_tools_sha256, effective_context_sha256, revision_sha256
+  (per-arm evidence). Use opaque, privately derived identifiers, not raw paths,
+  account names, conversation identifiers, prompts or logs;
+- `metrics`: request_observations, physical_requests, input_tokens,
+  cache_read_tokens, cache_write_recorded_tokens, cache_write_provider_tokens,
+  output_tokens. Each is `{"value": 0, "reason": null}` or
+  `{"value": null, "reason": "missing"}` with the fixed reasons
+  unsupported/missing/truncated/unbound/ambiguous/invalid/unverified/not_measured.
+  Only the physical-receipt basis may supply physical requests. Logged cache
+  write zero is not evidence of provider zero. Numeric provider-write counts require
+  declared provider usage receipts, complete source and its opaque evidence digest;
+  the declaration is not independently authenticated here. Use null when unverified;
+- `quality`: tests_passed, tests_total, missing_changes, extra_changes (counts
+  or null), unknown_hold (boolean or null), oracle_confirmed (boolean). For the
+  fixed seven-known/one-unknown fixture, comparable arms need 7/7, no missing
+  or extra changes, unknown HOLD and confirmed independent oracle.
+
+Pairs require matching harness, model, effort, surface, scope, cache stratum,
+measurement definitions, and shared condition digests; source must be complete,
+and per-arm evidence present. Effective context/tools/revision may differ by
+the intended intervention. The same exact arm can be referenced in adjacent
+pairs, but conflicting evidence for one run, launch or session identity is rejected.
+There is no pooling.
+Malformed input is rejected; missing, incompatible, failed or unverified quality
+gives no delta. Raw counts are still shown, with null and its reason distinct
+from zero. Percent deltas are rounded to six decimal places and null for zero
+or missing baseline. Historical B without effective build evidence is reference-only.
+No source receipt is authenticated here, no counters are inferred from model
+turns or other harnesses, and no billed usage or price is estimated.
+
 ### Manifest (`schema_version: 1`)
 
 ```json
@@ -295,16 +502,22 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
   tool-use / `call_id`. Claude `tool_use` blocks (top level), Codex
   `function_call`/`custom_tool_call`/`local_shell_call`, agy `tool_calls[].name`.
 - `model_requests` — **definition per harness**:
-  - Claude: distinct `requestId` among top-level, non-sidechain assistant records
-    (one request streams several records with the same id; usage repeats, so the
-    per-field **max** is kept, never a sum). `<synthetic>` records (API errors)
-    are not requests. A real assistant record without `requestId` → `ambiguous`.
-  - Codex: `token_count` events whose cumulative `total_token_usage` advanced.
-    Repeated, regressed and null-`info` (quota-only) events do not count. This is
-    "turns with usage", i.e. one per model response, not a count of HTTP attempts.
+  - Claude: distinct `requestId` among top-level, non-sidechain assistant records.
+    For repeated streamed usage, keep the maximum valid observation per field,
+    never a sum. Omitted/null fields may be supplied by another record of that
+    request; explicitly malformed non-null usage objects or fields remain invalid.
+    `<synthetic>` records (API errors) are not requests; a real assistant record
+    without `requestId` is `ambiguous`.
+  - Codex: count accepted nonempty cumulative `token_count` usage observations.
+    Null/empty cumulative usage and observations with comparable fields but no increase
+    do not count. No observed usage in the measured window means `missing`,
+    not zero. These observations are not a proven count of completed model
+    responses or HTTP attempts.
   - agy: `PLANNER_RESPONSE` steps from `MODEL` (deduplicated by `step_index`,
-    last record wins). If any lacks usage fields → `missing` (no guess).
-- `tokens.*` (provider usage only): `output`, `output_incl_reasoning`, `reasoning`,
+    last record wins). If any selected planner step lacks valid input/output
+    usage, the request count and token metrics are `missing`; cache-read
+    availability is handled separately below.
+- `tokens.*` (recorded usage fields only): `output`, `output_incl_reasoning`, `reasoning`,
   `uncached_input`, `cache_read`,
   `cache_write`, `cumulative_input` (sum over requests of input incl. cache),
   `max_context` (largest single request: input + cache read + cache write).
@@ -315,20 +528,29 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
     (verified: `total = input + output`), so `uncached_input = input − cached −
     cache_write`, `cumulative_input = Σ input`, `max_context = max input`.
     `output_tokens` already includes reasoning tokens. Codex logs
-    `cache_write_input_tokens`; it was 0 in every observed event (provider-reported,
-    not inferred), and `tokens.cache_write` passes the logged value through.
+    `cache_write_input_tokens`; the historical observed records contained 0,
+    and `tokens.cache_write` passes through the client-recorded value. A recorded
+    zero is not proof of provider-side zero. If any request lacks cache-write,
+    the legacy uncached-input residual omits cache-write for the entire set;
+    it is not a verified true uncached-input total.
   - agy: `input_tokens` is the uncached part (`cache_read_tokens` grows
     separately); `cache_write` is `unsupported`.
-  **Reasoning**: in every harness `output` already contains reasoning/thinking, so
-  `output_incl_reasoning == output` (comparable across harnesses) and `reasoning`
-  is only the separately reported subset, never added again. Claude:
+  **Reasoning**: Claude and Codex `output` includes reasoning/thinking. The
+  analyzer keeps `output_incl_reasoning == output` for all harnesses (a common
+  field label, not proof of cross-harness comparability); `reasoning` is only
+  the separately reported subset, never added again. Claude:
   `usage.output_tokens_details.thinking_tokens` (≤ `output_tokens` in every
   request seen; per-request max), `missing` if a request lacks it. Codex:
   `reasoning_output_tokens` (a subset of `output_tokens`; `total = input + output`).
   agy: no token count exists (`thinking` is text, not a number) so `reasoning` is
   `unsupported` and inclusion in `output_tokens` is an **assumption** (its
   `output_tokens` is well above the visible text size, which fits it).
-  A field absent from any request → that metric is `missing` (null, never 0).
+  A supported directly reported field absent from a measured request is `missing`
+  (null, never 0). Explicitly malformed Claude usage fields and AGY cache-read values
+  are `invalid` (null) for their own and dependent metrics. Other valid recorded
+  fields remain available; an invalid metric alone does not make an otherwise
+  complete source incomparable. Source, quality and stage-exposure checks
+  still apply independently.
 - `tool_errors`: Claude `tool_result.is_error` (deduplicated); agy `MODEL` steps
   with `status: ERROR`; Codex → `unsupported` (outputs are free text; no
   structured status without reading content).
