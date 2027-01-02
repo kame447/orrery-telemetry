@@ -87,7 +87,7 @@ function messageCard(message){
 
 function create({request}){
  const cache=new Map();
- let dialog,title,status,content,older,closeButton,active=null,pending=null;
+ let dialog,title,status,content,older,closeButton,active=null,pending=null,painted=null;
  function setup(){
   dialog=element('dialog','mail-node-reader');
   dialog.id='mail-node-reader';
@@ -118,6 +118,7 @@ function create({request}){
  function close(){
   const previous=active;
   active=null;
+  painted=null;
   stop();
   if(dialog?.open)dialog.close();
   content?.replaceChildren();
@@ -130,15 +131,23 @@ function create({request}){
   cache.clear();
   close();
  }
- function paint(page,notice='',offline=false){
+ function paint(page,notice='',offline=false,appendFrom=null){
   status.textContent=notice;
   if(page){
    status.append(notice?' · Last checked ':'Last checked ',timestamp(page.observedAt));
-   content.replaceChildren(...page.messages.map(messageCard));
-   if(!page.messages.length)content.append(element('p','mail-node-note','No visible messages'));
+   // Only a pending or successful older load can preserve its already authorized cards.
+   const keep=appendFrom?.messages.length&&painted?.page===appendFrom&&painted.active===active&&
+    content.childElementCount===appendFrom.messages.length;
+   if(keep){
+    if(page!==appendFrom)content.append(...page.messages.slice(appendFrom.messages.length).map(messageCard));
+   }else{
+    content.replaceChildren(...page.messages.map(messageCard));
+    if(!page.messages.length)content.append(element('p','mail-node-note','No visible messages'));
+   }
   }else{
    content.replaceChildren();
   }
+  painted=page?{page,active}:null;
   older.hidden=!page?.nextCursor&&!page?.refresh;
   older.textContent=page?.refresh?'Refresh Mail history':'Load older messages';
   older.disabled=offline||!!pending;
@@ -166,7 +175,7 @@ function create({request}){
   const controller=new AbortController();
   pending=controller;
   const previous=cursor!==null?cache.get(opened.key):null;
-  paint(previous,cursor!==null?'Loading older messages…':'Loading Mail history…');
+  paint(previous,cursor!==null?'Loading older messages…':'Loading Mail history…',false,previous);
   let data;
   try{
    data=await request(opened.target,cursor,controller.signal);
@@ -185,7 +194,7 @@ function create({request}){
       (data.next_cursor!==null&&typeof data.next_cursor!=='string'))throw Error('Mail history unavailable');
    const page={messages:[...(previous?.messages||[]),...data.messages],
     nextCursor:data.next_cursor,observedAt:data.observed_at};
-   paint(page);
+   paint(page,'',false,previous);
    cache.set(opened.key,page);
   }catch(error){
    unavailable(opened,error,cursor);
