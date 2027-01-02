@@ -692,6 +692,98 @@ def test_codex_forecast_accepts_missing_source_config_for_empty_selection(stoppe
     assert profile == "orrery-only"
 
 
+@pytest.mark.parametrize("case", ["legacy", "same", "different", "missing", "added", "revision-stale", "snapshot-stale"])
+def test_codex_permission_preflight_reads_the_validated_state_source(monkeypatch, case):
+    from types import SimpleNamespace
+
+    default = "/fixture/default"
+    named = "/fixture/account-a"
+    observed = "/fixture/account-b"
+    homes = {home: {"mcp_servers": {marker: {"command": "fixture"}}}
+             for home, marker in ((default, "default"), (named, "account_a"), (observed, "account_b"))}
+    reads, classifications, applications, checks = [], [], [], []
+    state = {} if case in ("legacy", "added") else {
+        "named_codex_id": "fixture-a", "named_codex_home": named,
+    }
+    raw = {} if case in ("legacy", "missing") else {
+        "named_codex_id": "fixture-b", "named_codex_home": observed,
+    } if case in ("different", "added") else state.copy()
+    expected = default if case in ("legacy", "added") else named
+
+    class MemoryPath:
+        def __init__(self, value):
+            self.value = str(value)
+
+        def __truediv__(self, part):
+            return MemoryPath(self.value + "/" + part)
+
+        def exists(self):
+            return self.value.removesuffix("/config.toml") in homes
+
+        def read_text(self):
+            home = self.value.removesuffix("/config.toml")
+            reads.append(self.value)
+            marker, = homes[home]["mcp_servers"]
+            return f'[mcp_servers.{marker}]\ncommand = "fixture"\n'
+
+    def forbidden(*a, **kw):
+        pytest.fail("forecast must not stop, launch or stage a tools change")
+
+    def material(name, sid, *, live=None):
+        assert (name, sid, live) == (NAME, SID, None)
+        return "codex", "codex", state.copy(), None, {"base": "mail-only", "tools": {}}, "/fixture/project"
+
+    def change(tools, permission, definitions, **kw):
+        classifications.append(definitions)
+        return child_tools.change_permission(tools, permission, definitions, **kw)
+
+    def apply(config, spec):
+        applications.append((config, spec))
+
+    def cli_ready(*a, **kw):
+        checks.append("cli")
+        return True
+
+    def ready(name, current, *, allow_active):
+        assert (name, current, allow_active) == (NAME, state, False)
+        checks.append("home")
+
+    selection = SimpleNamespace(normalize=child_tools.normalize, change_permission=change,
+        codex_apply=apply, CODEX_RECORD_VERSION=child_tools.CODEX_RECORD_VERSION,
+        check_screen_relay=lambda *a, **kw: None)
+    module = SimpleNamespace(boot_time=lambda: 0, _toml=child_resume._toml,
+                             begin_tools_change=forbidden)
+    monkeypatch.setattr(server, "pathlib", SimpleNamespace(Path=MemoryPath))
+    monkeypatch.setattr(server, "os", SimpleNamespace(environ={"CODEX_HOME": default, "AGENTSTACK_HOME": "/fixture/install"},
+                                                       path=SimpleNamespace(expanduser=lambda v: v)))
+    monkeypatch.setattr(server, "RUNTIME_DIR", "/fixture/runtime")
+    monkeypatch.setattr(server, "_child_session_live", lambda *a: False)
+    monkeypatch.setattr(server, "_permission_resume_material", material)
+    monkeypatch.setattr(server, "_card_private_mapping", lambda *a: raw.copy())
+    monkeypatch.setattr(server, "_child_tools_module", lambda: selection)
+    monkeypatch.setattr(server, "_env_path", lambda *a: "/fixture/claude")
+    monkeypatch.setattr(server, "_expected_action_launch", lambda *a, **kw: case != "revision-stale")
+    monkeypatch.setattr(server, "_codex_resume_cli_ready", cli_ready)
+    monkeypatch.setattr(server, "_codex_resume_child_home", ready)
+    monkeypatch.setattr(server, "_restart_snapshot", lambda *a: (("changed", "stopped"), {}, {}))
+    monkeypatch.setattr(server, "do_resume", forbidden)
+    monkeypatch.setattr(server, "_do_exit", forbidden)
+
+    options = dict(base=server._TOOLS_UNSET, tools=server._TOOLS_UNSET, open_terminal=False, audit={},
+                   permission={"history_session_id": SID}, expected_start="stopped")
+    if case == "snapshot-stale":
+        with pytest.raises(ValueError) as stale:
+            server._jump_with_tools(NAME, module, restart={"snapshot": ("reviewed", "stopped")}, **options)
+        assert str(stale.value) == server.reconfigure.STALE
+    else:
+        result = server._jump_with_tools(NAME, module, check_only=True, **options)
+        assert result["ok"] is (case != "revision-stale")
+    assert reads == [expected + "/config.toml"]
+    assert classifications == [homes[expected]["mcp_servers"]]
+    assert applications == [(homes[expected], {"base": "mail-only", "tools": {}})]
+    assert checks == ([] if case in ("revision-stale", "snapshot-stale") else ["cli", "home"])
+
+
 @pytest.mark.parametrize("provider", ["codex-app", "gemini", ""])
 def test_unsupported_provider_never_changes_or_activates(stopped, monkeypatch, provider):
     _, record, _, _ = stopped

@@ -14758,7 +14758,7 @@ def _jump_with_tools(session, module, *, base, tools, open_terminal, audit, perm
         config = selection.native_codex_config(resume=module)
     elif provider == "codex":
         source = pathlib.Path(
-            _card_private_mapping(runtime / "child-agents" / f"{session}.json").get("named_codex_home")
+            state.get("named_codex_home")
             or os.path.expanduser(os.environ.get("CODEX_HOME", "").strip() or "~/.codex"))
         config_path = source / "config.toml"
         config = module._toml().loads(config_path.read_text()) if config_path.exists() else {}
