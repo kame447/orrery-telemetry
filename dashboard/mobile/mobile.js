@@ -3805,7 +3805,9 @@ const inputValid=()=>modelSwitch?.empty()&&!draftText()?true:preview?.question
 let questionSelection={token:null,choices:new Set()};
 function refreshApproval(host,approval){
  const signature=JSON.stringify([approval.state,approval.token,approval.message,phase]);
- if(host.dataset.approval===signature)return;
+ if(host.dataset.approval===signature&&(approval.state!=='terminal'||!canSubmit()||
+   ((host.querySelector('.reader-question-prompt')?.textContent||'')===(approval.title||'')&&
+    (host.querySelector('.reader-approval-reason')?.textContent||'')===(approval.reason||''))))return;
  delete host.dataset.question;
  host.dataset.approval=signature;host.classList.add('reader-question-approval');host.replaceChildren();host.hidden=!canSubmit();
  if(host.hidden)return;

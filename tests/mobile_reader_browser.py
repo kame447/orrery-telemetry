@@ -686,6 +686,50 @@ def test_phone_approval_terminal_shows_reason_and_open_terminal(phone):
     wait("document.querySelector('.reader-approval-terminal')===null")
 
 
+def test_phone_terminal_approval_updates_display_without_changing_authority(phone):
+    _, js, wait, state = phone
+    before = len(state['calls'])
+    approval = dict(state='terminal', title='Fixture title A', body='', reason='Fixture reason A',
+                    message='Approval needs terminal review — recorded command unavailable')
+    state['approval'] = approval
+    js("document.querySelector('[aria-label=Terminal]').click()")
+    wait("document.querySelector('.reader-question:not([hidden])')?.textContent.includes('Fixture title A')")
+    assert js("document.querySelector('.reader-approval-reason').textContent") == approval['reason']
+    js("""(()=>{const field=document.querySelector('#terminal-text');
+          field.value='Local unsent draft';field.dispatchEvent(new Event('input',{bubbles:true}));
+          window.fixtureApprovalHost=document.querySelector('.reader-question');
+          window.fixtureApprovalSignature=fixtureApprovalHost.dataset.approval;})()""")
+
+    def refresh(number, title, reason):
+        previous = sum(op == 'preview' for op, _ in state['calls'])
+        state['approval'] = dict(approval, title=title, reason=reason)
+        state['preview_text'] = f'Fixture approval display poll {number}'
+        wait("document.querySelector('#terminal-output')?.textContent===" +
+             json.dumps(state['preview_text']), timeout=10)
+        assert sum(op == 'preview' for op, _ in state['calls']) > previous
+        got = js("""(()=>{const host=document.querySelector('.reader-question');return {
+            sameHost:host===fixtureApprovalHost, sameSignature:host.dataset.approval===fixtureApprovalSignature,
+            visible:!host.hidden, title:host.querySelector('.reader-question-prompt')?.textContent??null,
+            reason:host.querySelector('.reader-approval-reason')?.textContent??null,
+            choices:host.querySelectorAll('.reader-question-choice').length,
+            blocked:document.querySelector('#terminal-review').disabled,
+            draft:document.querySelector('#terminal-text').value
+        };})()""")
+        assert got == dict(sameHost=True, sameSignature=True, visible=True, title=title,
+                           reason=reason or None, choices=0, blocked=True, draft='Local unsent draft'), got
+
+    refresh(1, 'Fixture title A', 'Fixture reason B')
+    refresh(2, 'Fixture title B', 'Fixture reason B')
+    refresh(3, 'Fixture title B', '')
+    refresh(4, None, '')
+    js("window.fixtureApprovalChildren=[...fixtureApprovalHost.children]")
+    refresh(5, None, '')
+    assert js("""fixtureApprovalHost.children.length===fixtureApprovalChildren.length &&
+                  fixtureApprovalChildren.every((child,i)=>fixtureApprovalHost.children[i]===child)""")
+    assert not [op for op, _ in state['calls'][before:]
+                if op in ('prepare', 'commit', 'keys', 'interrupt')]
+
+
 def test_phone_approval_card_clears_after_each_request(phone):
     _, js, wait, state = phone
     js("document.querySelector('[aria-label=Terminal]').click()")
