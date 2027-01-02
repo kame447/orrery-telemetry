@@ -983,9 +983,21 @@ def write_json(path, data):
 
 # -------------------------------------------------------- supplied aggregates
 AGGREGATE_SCHEMA = "paired_agent_usage_v1"
+AGGREGATE_COHORT_SCHEMA = "paired_agent_usage_v2"
 AGGREGATE_PHASES = ("A", "B", "C1", "C2", "C3", "D")
 AGGREGATE_TRANSITIONS = tuple(zip(AGGREGATE_PHASES, AGGREGATE_PHASES[1:]))
 AGGREGATE_CUMULATIVE = (("B", "C2"), ("B", "C3"), ("B", "D"))
+AGGREGATE_RECREATED_TRANSITIONS = (("B-recreated", "C1"), *AGGREGATE_TRANSITIONS[2:])
+AGGREGATE_RECREATED_CUMULATIVE = tuple(("B-recreated", end) for _, end in AGGREGATE_CUMULATIVE)
+# Expected actual routes for an adjacent intervention, and observed ineligible routes.
+AGGREGATE_EXPOSURE_ROUTES = {
+    "C1": (("ordinary_long_preview_2000", "ordinary_long_preview_256"),
+           ("short_complete", "embedded_no_task_mail", "metadata_only", "body_disabled")),
+    "C2": (("broad_fetch_full_target", "exact_id_fetch_full_target"),
+           ("complete_notice_no_fetch", "embedded_no_task_mail", "known_no_exact_target", "already_exact_fetch")),
+    "C3": (("parentless_known_full_descriptions", "parentless_known_compact_descriptions"),
+           ("narrow_surface", "known_unmatched_description")),
+}
 AGGREGATE_METRICS = ("request_observations", "physical_requests", "input_tokens",
                      "cache_read_tokens", "cache_write_recorded_tokens",
                      "cache_write_provider_tokens", "output_tokens")
@@ -1028,11 +1040,22 @@ def _aggregate_count(value):
         raise ManifestError("aggregate metric must be an exact nonnegative count or null")
 
 
-def _aggregate_arm(arm, phase):
+def _aggregate_cohort(cohort):
+    _aggregate_shape(cohort, ("id", "baseline"))
+    if (type(cohort["id"]) is not str or not _AGGREGATE_DIGEST.fullmatch(cohort["id"])
+            or cohort["baseline"] not in ("historical", "recreated")):
+        raise ManifestError("aggregate cohort declaration is invalid")
+
+
+def _aggregate_arm(arm, phase, *, cohort=None):
     if arm is None:
         return
-    _aggregate_shape(arm, ("phase", "harness", "model", "effort", "provenance",
-                           "quality", "metrics", *AGGREGATE_ENUMS))
+    fields = ("phase", "harness", "model", "effort", "provenance", "quality", "metrics", *AGGREGATE_ENUMS)
+    _aggregate_shape(arm, fields if cohort is None else (*fields, "cohort"))
+    if cohort is not None:
+        _aggregate_cohort(arm["cohort"])
+        if arm["cohort"] != cohort:
+            raise ManifestError("aggregate arm belongs to a different cohort")
     if arm["phase"] != phase or arm["harness"] not in HARNESSES:
         raise ManifestError("aggregate phase or harness is invalid")
     for key in ("model", "effort"):
@@ -1116,6 +1139,72 @@ def _aggregate_pair_status(before, after, after_phase):
     return "synthetic_comparable" if before["origin"] == "synthetic" else "supplied_comparable"
 
 
+def _aggregate_stage_exposure(exposure, phase, before, after):
+    """Validate caller-declared route evidence, not the underlying provider receipts."""
+    if exposure is None:
+        return "hold_exposure_unknown", None
+    _aggregate_shape(exposure, ("before", "after"))
+    expected, ineligible = AGGREGATE_EXPOSURE_ROUTES[phase]
+    witnesses, public = [], {}
+    for key, arm in (("before", before), ("after", after)):
+        witness = exposure[key]
+        witnesses.append(witness)
+        if witness is None:
+            public[key] = None
+            continue
+        if arm is None:
+            raise ManifestError("aggregate exposure has no measured arm")
+        _aggregate_shape(witness, ("status", "route", "subject_sha256", "witness_sha256"))
+        if (witness["status"] not in ("eligible", "verified", "not_applicable", "unknown")
+                or witness["route"] not in (*expected, *ineligible, "unknown")):
+            raise ManifestError("aggregate exposure declaration is invalid")
+        if phase == "C3":
+            if arm["surface"] in ("direct_narrow", "bridge_narrow") and (
+                    witness["status"] == "verified" or witness["route"] == "known_unmatched_description"):
+                raise ManifestError("aggregate exposure conflicts with narrow surface")
+            if arm["surface"] == "direct_parentless" and witness["route"] == "narrow_surface":
+                raise ManifestError("aggregate exposure conflicts with parentless surface")
+        for field in ("subject_sha256", "witness_sha256"):
+            value = witness[field]
+            if value is not None and (type(value) is not str or not _AGGREGATE_DIGEST.fullmatch(value)):
+                raise ManifestError("aggregate exposure digest is invalid")
+        public[key] = {"status": witness["status"], "route": witness["route"],
+                       "missing_evidence": witness["subject_sha256"] is None or witness["witness_sha256"] is None}
+    if any(w is None or w["status"] in ("eligible", "unknown") or w["route"] == "unknown"
+           or w["subject_sha256"] is None or w["witness_sha256"] is None for w in witnesses):
+        return "hold_exposure_unknown", public
+    a, b = witnesses
+    if a["subject_sha256"] != b["subject_sha256"] or a["witness_sha256"] == b["witness_sha256"]:
+        return "hold_exposure_mismatch", public
+    if a["status"] == b["status"] == "verified" and (a["route"], b["route"]) == expected:
+        return "verified", public
+    if a["status"] == b["status"] == "not_applicable" and a["route"] == b["route"] and a["route"] in ineligible:
+        return "not_applicable", public
+    return "hold_exposure_mismatch", public
+
+
+def _remember_cohort_arm(cohort, phase, arm, arms, evidence):
+    # One cohort is one matched series. Reusing an endpoint is allowed only
+    # when the entire arm (including its absence) agrees across contrasts.
+    key = (cohort["id"], phase)
+    if key in arms and arms[key] != arm:
+        raise ManifestError("conflicting aggregate cohort phase")
+    arms[key] = arm
+    if arm is None:
+        return
+    known = evidence.setdefault(cohort["id"], {})
+    common = ("harness", "model", "effort",
+              *(k for k in AGGREGATE_ENUMS if k not in ("source_status", "provider_write_basis")))
+    shared = {k: arm[k] for k in common}
+    shared.update({k: arm["provenance"][k] for k in AGGREGATE_SHARED})
+    for field, value in shared.items():
+        if value is None or value == "unknown":
+            continue
+        if field in known and known[field] != value:
+            raise ManifestError("incompatible aggregate cohort evidence")
+        known[field] = value
+
+
 def analyze_aggregate_report(manifest):
     """Compare explicitly supplied anonymous arms, never open a transcript.
 
@@ -1124,11 +1213,15 @@ def analyze_aggregate_report(manifest):
     """
     _aggregate_shape(manifest, ("schema", "pairs"))
     pairs = manifest["pairs"]
-    if manifest["schema"] != AGGREGATE_SCHEMA or type(pairs) is not list or not 1 <= len(pairs) <= MAX_RUNS:
+    schema = manifest["schema"]
+    if schema not in (AGGREGATE_SCHEMA, AGGREGATE_COHORT_SCHEMA) or type(pairs) is not list or not 1 <= len(pairs) <= MAX_RUNS:
         raise ManifestError("aggregate report schema or pair count is invalid")
+    cohort_mode = schema == AGGREGATE_COHORT_SCHEMA
     result, seen_pairs = [], set()
     seen_identities = {key: {} for key in ("run_sha256", "launch_sha256", "session_sha256")}
     aliases = {"model": {}, "effort": {}}
+    cohorts, cohort_arms, cohort_evidence = {}, {}, {}
+    cohort_contrasts = set()
 
     def redacted_arm(arm):
         if arm is None:
@@ -1143,17 +1236,34 @@ def analyze_aggregate_report(manifest):
         return public
 
     for pair in pairs:
-        _aggregate_shape(pair, ("pair_id", "before_phase", "after_phase", "before", "after"))
+        fields = ("pair_id", "before_phase", "after_phase", "before", "after")
+        _aggregate_shape(pair, (*fields, "cohort", "exposure") if cohort_mode else fields)
         ident = pair["pair_id"]
         if type(ident) is not str or not _AGGREGATE_LABEL.fullmatch(ident) or ident in seen_pairs:
             raise ManifestError("aggregate pair identity is invalid or repeated")
         seen_pairs.add(ident)
         contrast = (pair["before_phase"], pair["after_phase"])
-        if contrast not in (*AGGREGATE_TRANSITIONS, *AGGREGATE_CUMULATIVE):
+        transitions, cumulative = AGGREGATE_TRANSITIONS, AGGREGATE_CUMULATIVE
+        cohort = pair["cohort"] if cohort_mode else None
+        if cohort_mode:
+            _aggregate_cohort(cohort)
+            record = cohorts.setdefault(cohort["id"], (len(cohorts) + 1, cohort["baseline"]))
+            if record[1] != cohort["baseline"]:
+                raise ManifestError("conflicting aggregate cohort baseline")
+            if cohort["baseline"] == "recreated":
+                transitions, cumulative = AGGREGATE_RECREATED_TRANSITIONS, AGGREGATE_RECREATED_CUMULATIVE
+        if contrast not in (*transitions, *cumulative):
             raise ManifestError("aggregate phases are not a declared comparison")
+        if cohort_mode:
+            contrast_key = (cohort["id"], *contrast)
+            if contrast_key in cohort_contrasts:
+                raise ManifestError("duplicate aggregate cohort contrast")
+            cohort_contrasts.add(contrast_key)
         a, b = pair["before"], pair["after"]
         for arm, phase in ((a, pair["before_phase"]), (b, pair["after_phase"])):
-            _aggregate_arm(arm, phase)
+            _aggregate_arm(arm, phase, cohort=cohort)
+            if cohort_mode:
+                _remember_cohort_arm(cohort, phase, arm, cohort_arms, cohort_evidence)
             if arm is not None:
                 for key, identities in seen_identities.items():
                     ident = arm["provenance"][key]
@@ -1162,6 +1272,18 @@ def analyze_aggregate_report(manifest):
                             raise ManifestError("conflicting aggregate run, launch or session identity")
                         identities[ident] = arm  # Exact arm can be the reference for the next pair.
         status = _aggregate_pair_status(a, b, pair["after_phase"])
+        if cohort_mode:
+            exposure_status, public_exposure = "not_required", None
+            attribution = "endpoint_only" if contrast in cumulative or contrast == ("A", "B") else "unattributed"
+            if contrast not in cumulative and pair["after_phase"] in AGGREGATE_EXPOSURE_ROUTES:
+                exposure_status, public_exposure = _aggregate_stage_exposure(pair["exposure"], pair["after_phase"], a, b)
+                if status in ("synthetic_comparable", "supplied_comparable"):
+                    if exposure_status == "verified":
+                        attribution = "caller_declared_verified_exposure"
+                    else:
+                        status = exposure_status
+            elif pair["exposure"] is not None:
+                raise ManifestError("aggregate exposure applies only to adjacent C stages")
         deltas, delta_percent = {}, {}
         for key in AGGREGATE_METRICS:
             left = a["metrics"][key]["value"] if a is not None else None
@@ -1173,11 +1295,14 @@ def analyze_aggregate_report(manifest):
             delta_percent[key] = (round(100 * deltas[key] / left, 6)
                                   if deltas[key] is not None and left > 0 else None)
         result.append({"pair_index": len(result) + 1,
-                       "comparison": "cumulative" if contrast in AGGREGATE_CUMULATIVE else "stage",
+                       "comparison": "cumulative" if contrast in cumulative else "stage",
                        "before_phase": pair["before_phase"], "after_phase": pair["after_phase"],
                        "before": redacted_arm(a), "after": redacted_arm(b),
                        "status": status, "deltas": deltas, "delta_percent": delta_percent})
-    return {"schema": AGGREGATE_SCHEMA, "evidence": "caller_supplied_only", "pairs": result}
+        if cohort_mode:
+            result[-1].update(cohort_index=record[0], baseline=record[1], attribution=attribution,
+                              exposure_status=exposure_status, exposure=public_exposure)
+    return {"schema": schema, "evidence": "caller_supplied_only", "pairs": result}
 
 
 def render_aggregate_report(result):
@@ -1185,8 +1310,11 @@ def render_aggregate_report(result):
     for pair in result["pairs"]:
         a, b = pair["before"], pair["after"]
         arm = a or b or {}
-        lines.append(f"pair {pair['pair_index']} {arm.get('harness', '-')} {arm.get('model') or '-'} "
+        cohort = f" cohort {pair['cohort_index']} {pair['baseline']}" if "cohort_index" in pair else ""
+        lines.append(f"pair {pair['pair_index']}{cohort} {arm.get('harness', '-')} {arm.get('model') or '-'} "
                      f"{pair['before_phase']} -> {pair['after_phase']} ({pair['comparison']}): {pair['status']}")
+        if "attribution" in pair:
+            lines.append(f"  attribution {pair['attribution']}; exposure {pair['exposure_status']}")
         for key in AGGREGATE_METRICS:
             def shown(value):
                 if value is None:
@@ -1210,6 +1338,7 @@ def render_aggregate_report(result):
 
 
 AGGREGATE_EVIDENCE_SCHEMA = "agent_run_aggregate_evidence_v1"
+AGGREGATE_EVIDENCE_COHORT_SCHEMA = "agent_run_aggregate_evidence_v2"
 
 
 def prepare_aggregate_manifest(result, evidence, *, result_sha256):
@@ -1220,8 +1349,9 @@ def prepare_aggregate_manifest(result, evidence, *, result_sha256):
             type(runs) is not list or not 1 <= len(runs) <= MAX_RUNS):
         raise ManifestError("aggregate source is not an analyzer result")
     _aggregate_shape(evidence, ("schema", "result_sha256", "pairs"))
-    if evidence["schema"] != AGGREGATE_EVIDENCE_SCHEMA:
+    if evidence["schema"] not in (AGGREGATE_EVIDENCE_SCHEMA, AGGREGATE_EVIDENCE_COHORT_SCHEMA):
         raise ManifestError("aggregate evidence schema is invalid")
+    cohort_mode = evidence["schema"] == AGGREGATE_EVIDENCE_COHORT_SCHEMA
     if type(result_sha256) is not str or not _AGGREGATE_DIGEST.fullmatch(result_sha256) or (
             evidence["result_sha256"] != result_sha256):
         raise ManifestError("aggregate evidence does not match the supplied result")
@@ -1230,6 +1360,7 @@ def prepare_aggregate_manifest(result, evidence, *, result_sha256):
     aliases = {"model": {}, "effort": {}}
     identities = {"run_id": {}, "session_id": {}}
     used = {}
+    cohort_sources = {}
 
     def count(metric):
         if not isinstance(metric, dict):
@@ -1241,11 +1372,16 @@ def prepare_aggregate_manifest(result, evidence, *, result_sha256):
             return null("invalid")
         return projected
 
-    def project(spec, phase):
+    def project(spec, phase, *, cohort=None):
         if spec is None:
             return None
-        _aggregate_shape(spec, ("run_index", "expected_condition", "origin", "source_status",
-                                "surface", "cache_stratum", "provenance", "unknown_hold", "oracle_confirmed"))
+        fields = ("run_index", "expected_condition", "origin", "source_status",
+                  "surface", "cache_stratum", "provenance", "unknown_hold", "oracle_confirmed")
+        _aggregate_shape(spec, fields if cohort is None else (*fields, "cohort"))
+        if cohort is not None:
+            _aggregate_cohort(spec["cohort"])
+            if spec["cohort"] != cohort or spec["expected_condition"] != phase:
+                raise ManifestError("aggregate source cohort or phase does not match")
         index = spec["run_index"]
         if not _int(index) or index >= len(runs) or not isinstance(runs[index], dict):
             raise ManifestError("aggregate source run index is invalid")
@@ -1260,6 +1396,10 @@ def prepare_aggregate_manifest(result, evidence, *, result_sha256):
             return old_arm
         if type(run.get("task_id")) is not str or not run["task_id"]:
             raise ManifestError("aggregate source task is invalid")
+        if cohort is not None:
+            source_group = (run["task_id"], run.get("execution_mode"))
+            if cohort_sources.setdefault(cohort["id"], source_group) != source_group:
+                raise ManifestError("aggregate source cohort task or execution mode does not match")
         harness = run.get("harness")
         if harness not in HARNESSES:
             raise ManifestError("aggregate source harness is invalid")
@@ -1313,24 +1453,36 @@ def prepare_aggregate_manifest(result, evidence, *, result_sha256):
                                 cache_write_recorded_tokens=count(tokens.get("cache_write")),
                                 cache_write_provider_tokens={"value": None, "reason": "unverified"},
                                 output_tokens=count(tokens.get("output_incl_reasoning"))))
-        _aggregate_arm(arm, phase)
+        if cohort is not None:
+            arm["cohort"] = cohort
+        _aggregate_arm(arm, phase, cohort=cohort)
         used[index] = (spec, arm)
         return arm
 
     pairs = []
     for item in evidence["pairs"]:
-        _aggregate_shape(item, ("before_phase", "after_phase", "before", "after"))
+        fields = ("before_phase", "after_phase", "before", "after")
+        _aggregate_shape(item, (*fields, "cohort", "exposure") if cohort_mode else fields)
         a, b = item["before_phase"], item["after_phase"]
-        if (a, b) not in (*AGGREGATE_TRANSITIONS, *AGGREGATE_CUMULATIVE):
+        cohort = item["cohort"] if cohort_mode else None
+        transitions, cumulative = AGGREGATE_TRANSITIONS, AGGREGATE_CUMULATIVE
+        if cohort_mode:
+            _aggregate_cohort(cohort)
+            if cohort["baseline"] == "recreated":
+                transitions, cumulative = AGGREGATE_RECREATED_TRANSITIONS, AGGREGATE_RECREATED_CUMULATIVE
+        if (a, b) not in (*transitions, *cumulative):
             raise ManifestError("aggregate source phases are not a declared comparison")
-        before, after = project(item["before"], a), project(item["after"], b)
+        before, after = project(item["before"], a, cohort=cohort), project(item["after"], b, cohort=cohort)
         if before is not None and after is not None:
             ra, rb = (runs[item[key]["run_index"]] for key in ("before", "after"))
             if (ra["task_id"] != rb["task_id"] or ra.get("execution_mode") != rb.get("execution_mode")):
                 raise ManifestError("aggregate source task or execution mode does not match")
         pairs.append(dict(pair_id=f"pair-{len(pairs) + 1}", before_phase=a, after_phase=b,
                           before=before, after=after))
-    manifest = {"schema": AGGREGATE_SCHEMA, "pairs": pairs}
+        if cohort_mode:
+            pairs[-1]["cohort"] = cohort
+            pairs[-1]["exposure"] = item["exposure"]
+    manifest = {"schema": AGGREGATE_COHORT_SCHEMA if cohort_mode else AGGREGATE_SCHEMA, "pairs": pairs}
     analyze_aggregate_report(manifest)  # Also check declared cross-pair identities.
     return manifest
 

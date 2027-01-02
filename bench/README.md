@@ -240,6 +240,29 @@ HOLD. The generated manifest contains opaque provenance digests but no original
 run/session IDs, labels, paths, warning text, or source-file digest; keep it
 local too. The final aggregate report omits the provenance digests.
 
+For a newly recreated baseline, use `agent_run_aggregate_evidence_v2`.
+Every pair and non-null arm additionally declares the same explicit
+`cohort: {"id":"<opaque SHA-256>","baseline":"recreated"}` (or
+`baseline: "historical"` for the original series).
+The recreated baseline is `B-recreated`, not the historical B. In V2 an
+arm's expected condition must equal the selected phase and the result's
+actual condition; preparation does not rename a historical result.
+Distinct cohorts are never pooled. Conflicting same-cohort phase evidence
+or assigning a source run to conflicting evidence is rejected, and
+task/execution mode must agree across a cohort.
+
+V2 pairs also carry explicit stage `exposure` evidence or null. For adjacent
+C1/C2/C3 comparisons the caller must independently attest the actual
+before/after affected routes, same logical synthetic subject and each
+run's observed evidence digest. An eligible phase, a revision digest,
+or a tool-name counter alone cannot demonstrate exposure. The analyzer
+records usage and tool names, not actual model-visible notification bodies,
+fetch arguments/results or effective tool descriptions; preparation
+therefore passes through the strictly validated caller evidence rather
+than inventing it. Cumulative comparisons use null exposure and describe
+direct endpoints only; they do not attribute individual stage savings.
+Historical V1 remains readable without implicit upgrade.
+
 ### Paired supplied-aggregate report (no transcripts or model calls)
 
 Use the same instrument with an explicit anonymous aggregate file:
@@ -264,6 +287,82 @@ runs; D remains held while native transport is unimplemented. Output labels
 these as cumulative, never sums adjacent percentage changes. These are not
 provider rankings. C3 is not applicable to narrow surfaces. Missing arms never
 count as zero.
+
+### Recreated baseline and explicit cohorts
+
+If the historical B build or effective context is not recoverable, measure a
+fresh baseline as `B-recreated`, not B. Use the versioned top-level schema
+`paired_agent_usage_v2` for that comparison. The v1 format and semantics remain
+available as before.
+
+In v2 every pair and every non-null arm also supplies the exact same
+`"cohort":{"id":"<opaque lowercase 64-hex identifier>","baseline":"recreated"}`.
+A cohort identifies one matched measurement series, not a provider-wide group;
+different repetitions or harnesses use different identifiers. A historical
+cohort uses `"baseline":"historical"` and its original A/B labels and proof
+requirements. A recreated cohort instead allows B-recreated→C1→C2→C3→D and
+the direct cumulative B-recreated→C2/C3/D contrasts. Do not move a historical
+measurement into a recreated cohort. The same run, launch or session cannot be
+reused in a different cohort. A phase has one exact arm (or unmeasured null)
+within each cohort; a changed endpoint or conflicting known shared evidence
+is rejected, including when the stage and cumulative pairs are separate.
+
+Cumulative deltas compare the two measured endpoints directly. An absent or
+unusable intermediate stage does not supply a delta or justify attributing
+the cumulative change to that stage. All existing source, scope, quality and
+measurement-definition gates apply; historical B without effective provenance
+still has no comparable delta. C3 remains not applicable to narrow surfaces,
+and D remains unimplemented. Output contains only a report-local cohort ordinal
+and the baseline kind, not the opaque cohort identifier.
+
+### Adjacent-stage exposure (v2)
+
+Each v2 pair also supplies `exposure`. For B/B-recreated→C1, C1→C2 and
+C2→C3, either give `null` (no observed exposure) or an object with `before`
+and `after` witnesses. A witness is null or exactly
+`{"status":"verified","route":"ordinary_long_preview_2000","subject_sha256":"<opaque 64-hex>","witness_sha256":"<opaque 64-hex>"}`.
+The status is verified, eligible, not_applicable or unknown. A witness binds
+an actual observation to its own run/launch/session; do not fabricate hashes
+from labels, revision names, token totals, or an assumed route. The subject
+digest identifies the same logical case across runs, not the raw Mail ID.
+
+The expected verified routes are:
+
+| Stage | Before | After |
+|---|---|---|
+| C1 | ordinary_long_preview_2000 | ordinary_long_preview_256 |
+| C2 | broad_fetch_full_target | exact_id_fetch_full_target |
+| C3 | parentless_known_full_descriptions | parentless_known_compact_descriptions |
+
+C1 requires an actual model-visible preview of the same canonical body
+longer than 2000 characters, not just a serialized signal.
+C2 requires the same logical target and a full body; witness the actual
+incomplete notification, exact ID bounds and returned recipient-scoped row.
+A broad baseline containing only that target still qualifies; zero measured
+difference is valid. C3 requires the actual parentless catalog, both frozen
+description matches, and unchanged tool names/order/schema and authority
+except for the intended description text. A partial match is unknown, not
+verified. Use known_unmatched_description only if both descriptions actually
+pass through unchanged, and narrow_surface only for a known narrow surface.
+
+Eligible, unknown, missing or inconsistent witnesses do not justify a stage
+delta. Verified stages require equal non-null subject digests and distinct
+non-null per-arm witness digests, in addition to the independent source,
+measurement, provenance and quality checks. Both arms may declare a genuinely
+observed ineligible route with evidence; this is not a numeric zero. A
+fallback or missing receipt is not proof of ineligibility. Output omits all
+exposure digests. The label caller_declared_verified_exposure is not
+independent authentication or proof of causal savings.
+
+For A→B, cumulative contrasts and D, set exposure to null. A cumulative
+delta is labeled endpoint_only: a descriptive comparison of the two measured
+endpoints, never attribution to intermediate stages. The unchanged v1
+schema has no exposure witness; treat its numeric contrasts as descriptive
+only, not observed component-specific effects. D is not implemented.
+
+Keep cache_stratum an explicit observed condition. A newly created session
+can already have substantial cache reads; do not infer cold from a fresh
+session. Unknown strata remain held. No rate or billed cost is estimated.
 
 An arm supplies the following **anonymous declarations**, with exact names:
 - `phase`, `harness` (claude-code/codex/agy), `model`, `effort` (bounded
