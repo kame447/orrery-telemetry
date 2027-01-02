@@ -4255,8 +4255,32 @@ async def emit_notification_signal(
         if message_metadata.get("peer_note"):
             signal_data["message"]["peer_note"] = message_metadata["peer_note"]
 
-    # Write signal file
+    # Keep the legacy ASCII JSON representation. The Codex App signal
+    # scanners reject files above 16 KiB before parsing them. A complete
+    # body can exceed that limit even when its source has <= 2000 characters.
     payload = json.dumps(signal_data, indent=2)
+    reader_limit = 16 * 1024
+
+    def wire_size(text: str) -> int:
+        # ASCII JSON: Windows always uses the portable text writer, which
+        # expands its indentation newlines to CRLF. POSIX preserves LF.
+        return len(text) + (text.count("\n") if os.name == "nt" else 0)
+
+    message = signal_data.get("message")
+    if (wire_size(payload) > reader_limit and isinstance(message, dict)
+            and type(message_metadata) is dict and message_metadata.get("body_truncated") is False):
+        body = message.get("body_snippet")
+        if (message.get("body_truncated") is False and type(body) is str and len(body) > 256
+                and not any(0xD800 <= ord(char) <= 0xDFFF for char in body)):
+            preview = {
+                **signal_data,
+                "message": {**message, "body_snippet": body[:256], "body_truncated": True},
+            }
+            preview_payload = json.dumps(preview, indent=2)
+            # Only downgrade when the entire new envelope fits. Large
+            # metadata alone is a separate limit, not proof of delivery.
+            if wire_size(preview_payload) <= reader_limit:
+                payload = preview_payload
 
     def _write_signal() -> None:
         if _signal_dir_fd_supported():
