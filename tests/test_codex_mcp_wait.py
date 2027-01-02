@@ -104,3 +104,62 @@ def test_malformed_fixed_description_does_not_alert(text):
     state = server._runtime_activity(text)[0]
     evidence = human_wait.observe(text, "codex", state)
     assert getattr(evidence, "kind", None) != 'approval'
+
+
+# Codex's official approval form without the remember capabilities has just
+# the two tool-approval options, with their fixed descriptions.
+NO_PERSIST = '''Field 1/1
+Allow the github MCP server to run tool "create_issue"?
+repository: "test/fixture"
+title: "private-marker-123"
+› 1. Allow   Run the tool and continue
+  2. Cancel  Cancel this tool call
+enter to submit | esc to cancel'''
+
+
+@pytest.mark.parametrize("text", [
+    NO_PERSIST,
+    _without_arguments(NO_PERSIST),
+    NO_PERSIST.replace('MCP server to run', 'MCP server\n  to run'),
+    NO_PERSIST.replace('Run the tool and continue', 'Run the tool\n     and continue'),
+    NO_PERSIST.replace('submit | esc', 'submit |\n  esc'),
+    NO_PERSIST.replace('› 1.', '  1.').replace('  2.', '› 2.'),
+])
+def test_native_tool_approval_without_remember_choices_is_waiting(text):
+    assert terminal_state.approval_menu(text.splitlines()) == ("codex", ("Codex MCP approval",))
+    assert terminal_state.current_modal_activity(text.splitlines()) == "ask"
+    state = server._runtime_activity(text)[0]
+    evidence = human_wait.observe(text, "codex", state)
+    assert state == "ask"
+    assert evidence == human_wait.Screen("approval", ("Codex MCP approval",))
+    for secret in ('private-marker-123', 'test/fixture', 'create_issue', 'Run the tool'):
+        assert secret not in repr(evidence)
+
+
+@pytest.mark.parametrize("text", [
+    NO_PERSIST.replace('Allow the github MCP server to run tool "create_issue"?', 'Allow this request?'),
+    NO_PERSIST.replace('Allow the github MCP server to run tool "create_issue"?', 'A story about tool approval?'),
+    NO_PERSIST.replace('Run the tool and continue', '').replace('Cancel this tool call', ''),
+    NO_PERSIST.replace('Run the tool and continue', 'arbitrary description'),
+    NO_PERSIST.replace('  2. Cancel  Cancel this tool call\n', ''),
+    NO_PERSIST.replace('  2.', '› 2.'),
+    NO_PERSIST.replace('› 1.', '  1.'),
+    NO_PERSIST.replace('  2. Cancel', '  4. Cancel'),
+    NO_PERSIST.replace('› 1. Allow', '  1. Allow\n› 1. Allow'),
+    NO_PERSIST.replace('Field 1/1', 'Field 1/2'),
+    '~~~\n' + NO_PERSIST,
+    chr(96)*3 + '\n' + NO_PERSIST + '\n' + chr(96)*3,
+    NO_PERSIST + '\n› Draft',
+    NO_PERSIST.replace('title: "private-marker-123"', 'title: "prefix 2. Cancel private-marker-123"'),
+    '''Field 1/1
+Boolean elicit MCP example: do you confirm?
+› 1. Allow   Allow this request and continue
+  2. Deny    Decline this request and continue
+  3. Cancel  Cancel this request
+enter to submit | esc to cancel''',
+])
+def test_incomplete_or_non_tool_two_choice_form_is_not_approval(text):
+    assert terminal_state.approval_menu(text.splitlines()) is None
+    state = server._runtime_activity(text)[0]
+    evidence = human_wait.observe(text, "codex", state)
+    assert getattr(evidence, "kind", None) != "approval"

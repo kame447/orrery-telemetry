@@ -596,6 +596,11 @@ def _codex_mcp_wait(lines):
             r"(?:› )?2\. Allow for this session Run the tool and remember this choice for this session "
             r"(?:› )?3\. Always allow Run the tool and remember this choice for future tool calls "
             r"(?:› )?4\. Cancel Cancel this tool call enter to submit \| esc to cancel$", body)
+    if options is None:
+        # Native tool approvals with no remember capability expose Allow and Cancel.
+        options = re.search(
+            r" (?:› )?1\. Allow Run the tool and continue "
+            r"(?:› )?2\. Cancel Cancel this tool call enter to submit \| esc to cancel$", body)
     if not options or options[0].count("› ") != 1 or options.start() < title.end():
         return False
     # A second menu-like option before the complete suffix is ambiguous.
