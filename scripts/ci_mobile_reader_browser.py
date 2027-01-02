@@ -36,7 +36,8 @@ def verify_report(report: Path) -> None:
         filename, name = node_id.split("::", 1)
         expected[filename.removesuffix(".py").replace("/", "."), name] += 1
 
-    cases = list(ElementTree.parse(report).iter("testcase"))
+    tree = ElementTree.parse(report)
+    cases = list(tree.iter("testcase"))
     recorded = Counter((case.get("classname", ""), case.get("name", "")) for case in cases)
     if recorded != expected:
         raise ValueError(
@@ -47,6 +48,13 @@ def verify_report(report: Path) -> None:
         for outcome in ("skipped", "failure", "error"):
             if case.find(outcome) is not None:
                 raise ValueError(f"{case.attrib['classname']}::{case.attrib['name']} reported {outcome}")
+    # Exact case IDs cannot make a contradictory aggregate outcome successful.
+    for suite in tree.iter():
+        if suite.tag not in ("testsuite", "testsuites"):
+            continue
+        for outcome in ("skipped", "failures", "errors"):
+            if suite.get(outcome, "0") != "0":
+                raise ValueError(f"Required browser suite has nonzero or invalid {outcome}")
 
 
 if __name__ == "__main__":
