@@ -8,6 +8,7 @@ are then resolved from the private identity store for every allowlisted call.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1338,6 +1339,29 @@ TOOL_TABLE: dict[str, ToolSpec] = {
 }
 
 
+# The parentless projection hides project_key, but the two frozen upstream read
+# descriptions still describe that fixed argument. Compact only the
+# exact known texts; a newer/unknown server keeps its own description unchanged.
+_PARENTLESS_READ_DESCRIPTIONS = {
+    "search_messages": (
+        "033d2d0415aee1964a5aaa5e1f8acfdc5fa68297a0802c26d9c09d516c2c4c6d",
+        "Search this bound project's subjects and bodies (SQLite FTS5). "
+        'Phrases: "build plan"; prefixes: migrat*; boolean: plan AND users; urgent AND deployment. '
+        "Best bm25 matches first; limit defaults to 20 (raise for broad queries). "
+        "Returns [{id,subject,importance,ack_required,created_ts,thread_id,from}].",
+    ),
+    "summarize_thread": (
+        "7a5f8748c7b8ad777542a367c52a9e902df72ef401a2633a6e0cca441491dac1",
+        "Summarize this bound project's thread_id. "
+        "Single ID: {thread_id,summary:{participants[],key_points[],action_items[]},examples[]}. "
+        "Comma-separated IDs: {threads:[{thread_id,summary}],aggregate:{top_mentions[],key_points[],action_items[]}}. "
+        "include_examples=true (single only): up to 3 sample messages. "
+        "llm_mode=true refines with AI if enabled; llm_model overrides model. "
+        "per_thread_limit: max messages per thread (multi-thread).",
+    ),
+}
+
+
 def _full_tool_definitions(schemas: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The parentless catalog: local rows unchanged, upstream rows stripped.
 
@@ -1368,9 +1392,14 @@ def _full_tool_definitions(schemas: Mapping[str, Mapping[str, Any]]) -> list[dic
         required = [
             key for key in (schema.get("required") or []) if key not in hidden
         ]
+        description = upstream.get("description") or name
+        compact = _PARENTLESS_READ_DESCRIPTIONS.get(name)
+        if (compact is not None and type(description) is str and description.isascii()
+                and hashlib.sha256(description.encode("ascii")).hexdigest() == compact[0]):
+            description = compact[1]
         definitions.append({
             "name": name,
-            "description": upstream.get("description") or name,
+            "description": description,
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
