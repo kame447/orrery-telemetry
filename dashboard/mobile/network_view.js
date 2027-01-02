@@ -290,7 +290,7 @@ class NetworkView{
   const layoutKey=JSON.stringify([this.mode,this.mode==='focus'?this.selected:'',scopeRoster.map(a=>a.name),
    scopeRoster.map(a=>a.machineId||''),scopeMail.map(([key])=>key),scopeSpawn.map(spawnKey)]);
   const renderKey=JSON.stringify(scopeRoster.map(a=>[a.name,a.displayName||'',a.machineId||'',a.machineName||'',a.machineSlug||'',a.machineGlyph||'',a.machineGlyphId||'',a.machineEmoji||'',a.machineColor||'',a.machineTone||'',a.isRemote?1:0,
-   a.role,a.provider,a.model,a.program||'',a.locality,a.running,a.retired,a.state,a.act_disp??a.act_state,
+   a.role,a.provider,a.model,a.model_raw||'',a.program||'',a.locality,a.running,a.retired,a.state,a.act_disp??a.act_state,
    typeof a.ctx_used==='number'?Math.round(a.ctx_used):null,
    Number.isFinite(a.decode_tps)?a.decode_tps:null,ringAgentKey(a),a.node_kind,this.mailChoiceKey(a.name)]));
   const countKey=JSON.stringify(scopeMail.map(([,edge])=>edge.count));
