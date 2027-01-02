@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 import pytest
 
@@ -119,8 +120,15 @@ def test_real_deleted_cwd_is_reported_and_explicit_cd_recovers(darwin_tmux):
     # Existing top-level launchers explicitly cd inside the pane.
     tmux("new-session", "-d", "-s", "recovery", "-c", str(healthy),
          "cd " + shlex.quote(str(healthy)) + " && exec sleep 60")
-    assert tmux("display-message", "-p", "-t", "recovery:0.0",
-                "#{pane_current_path}").strip() == str(healthy)
+    # Detached new-session may return before the shell executes its explicit cd.
+    deadline = time.monotonic() + 3
+    while True:
+        actual = tmux("display-message", "-p", "-t", "recovery:0.0",
+                      "#{pane_current_path}").strip()
+        if actual == str(healthy) or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    assert actual == str(healthy)
 
 
 def test_real_recreated_cwd_is_still_reported(darwin_tmux):
