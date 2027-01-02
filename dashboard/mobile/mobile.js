@@ -1235,7 +1235,7 @@ function render(data){
 function renderAttention(data,rosterObserved,rosterFresh){
  const attention=$('#attention');
  const needs=data.agents.filter(a=>needsReview(a)||a.state==='unknown');
- renderHomeNotice(needs);
+ renderHomeNotice(needs,rosterObserved,rosterFresh);
  const attentionCount=$('#attention-count');
  attentionCount.querySelector('b').textContent=rosterObserved?String(needs.length):'–';
  attentionCount.title=rosterObserved?'Needs attention: '+(rosterFresh?'':'last known ')+needs.length:'Attention count unavailable';
@@ -1885,7 +1885,13 @@ new ResizeObserver(()=>{
  if(!home.hidden&&more.hidden)fitPanel();else syncLabelLimit();
 }).observe($('#home-notice'));
 new ResizeObserver(()=>{if(!controls.hidden)fitPanel();}).observe(controls);
-function renderHomeNotice(needs){
+let homeNoticeKey=null;
+function clearHomeNotice(notice){
+ if(!notice.childElementCount)return;
+ for(const title of notice.querySelectorAll('.graph-status-name'))OrreryPeople.fitNames.unobserve?.(title);
+ notice.replaceChildren();
+}
+function renderHomeNotice(needs,rosterObserved,rosterFresh){
  const notice=$('#home-notice'),first=needs[0];
  for(const container of [more,controls]){
   let button=container.querySelector('.home-needs');
@@ -1895,20 +1901,38 @@ function renderHomeNotice(needs){
    button.onclick=()=>{closeHome();showView('activity',false);};
    (container===more?homeAction('info'):$('#orbit-usage')).after(button);
   }
-  button.textContent='Needs attention · '+needs.length;
+  const text='Needs attention · '+needs.length;
+  if(button.textContent!==text)button.textContent=text;
  }
- notice.replaceChildren();
  $('#home-activity').classList.toggle('has-notice',!!first);
  notice.hidden=!first||readingView==='activity';
- if(!first)return;
+ if(!first){clearHomeNotice(notice);homeNoticeKey=null;return;}
+ const person=OrreryPeople.describe(first),masked=OrreryPeople.masked();
+ const reason=attentionReasons[first.act_state]||'Observation unavailable';
+ const {demo,demoSync}=document.documentElement.dataset;
+ const key=JSON.stringify([needs.length,readingView,rosterObserved,rosterFresh,demo,demoSync,masked,
+  first.name,first.qualified_name,first.mail_instance_id,first.mail_agent_id,first.node_kind,
+  first.machineId,first.machine_id,first.machineSlug,first.machine_slug,
+  first.act_state,first.state,first.provider,first.model,first.locality,mailOnly(first),
+  person.name,person.role,person.pc,person.label,reason]);
+ const current=notice.firstElementChild,oldFace=current?.firstElementChild;
+ if(homeNoticeKey===key&&notice.childElementCount===(needs.length>1?2:1)&&oldFace?.classList.contains('face')){
+  // The named portrait is revalidated on each observation; preserve that
+  // request and fallback behavior while keeping the focused name row.
+  oldFace.replaceWith(window.OrreryMobileProfile.face(masked?person.name:first.name));
+  current.onclick=()=>showAgentActivity(first.name,mailOnly(first)?'mail':'all');
+  return;
+ }
+ clearHomeNotice(notice);
  const row=node('button');
- OrreryPeople.draw(row,first,'',attentionReasons[first.act_state]||'Observation unavailable');
+ OrreryPeople.draw(row,first,'',reason);
  row.onclick=()=>showAgentActivity(first.name,mailOnly(first)?'mail':'all');
  notice.append(row);
  if(needs.length>1){
   const count=node('button','','+'+(needs.length-1));
   count.onclick=()=>showView('activity',false);notice.append(count);
  }
+ homeNoticeKey=key;
 }
 const fold=$('#tablet-fold');
 // A split Reader still owns its dialog, draft and scroll position. Move only the divider.

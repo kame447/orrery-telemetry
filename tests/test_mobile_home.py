@@ -118,6 +118,40 @@ def test_home_attention(phone):
     assert not state.get('sent')
 
 
+@pytest.mark.parametrize('phone',[{'agent_fields':{'act_state':'question'}}],indirect=True)
+def test_home_attention_reuses_row_but_refreshes_face_and_target(phone):
+    _, js, wait, state = phone
+    start(js, wait)
+    wait("!q('#home-notice').hidden && !!q('#home-notice button .face')")
+    js("""window.noticeRow=q('#home-notice button');
+        window.noticeFace=noticeRow.querySelector('.face');
+        window.noticeObserved=q('#observed').textContent;
+        noticeRow.focus({preventScroll:true})""")
+    assert js("document.activeElement===noticeRow")
+    state['snapshot']['observed_at'] -= 120
+    state['snapshot']['agents'][0]['last_active'] = state['snapshot']['observed_at']
+    js("OrreryMobileAgents.refresh()")
+    wait("q('#observed').textContent!==noticeObserved")
+    assert js("""q('#home-notice button')===noticeRow &&
+        document.activeElement===noticeRow &&
+        noticeRow.querySelector('.face')!==noticeFace""")
+
+    # Same label, different Mail identity must not reuse the previous row.
+    js("window.noticeObserved=q('#observed').textContent")
+    state['snapshot']['observed_at'] -= 120
+    state['snapshot']['agents'][0].update(mail_instance_id='a'*32, mail_agent_id=2)
+    js("OrreryMobileAgents.refresh()")
+    wait("q('#observed').textContent!==noticeObserved")
+    assert js("q('#home-notice button')!==noticeRow")
+    state['snapshot']['agents'][0].update(role='Current role', act_state='ask', mail_only=True)
+    js("OrreryMobileAgents.refresh()")
+    wait("q('#home-notice').innerText.includes('Current role') && q('#home-notice').innerText.includes('Awaiting review')")
+    js("tap('#home-notice button')")
+    wait("!q('#activity').hidden && q('#home-notice').hidden")
+    assert js("q('[data-kind=mail]').ariaPressed==='true' && q('#agent-filter').textContent.includes('SampleAgent')")
+    assert not state.get('sent')
+
+
 def test_all_active_fits_above_panel_without_resetting_manual_view(phone):
     _, js, wait, state = phone
     state['snapshot']['agents'][0]['act_state'] = 'wait'
