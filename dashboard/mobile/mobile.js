@@ -946,6 +946,8 @@ function renderActivity(privacyChange=false){
   if(kind!=='all'&&e.type!==kind)continue;
   if(exactMail&&e.type==='mail'){
    if(!(e._parties||[mailParty(e.source),mailParty(e.target)]).includes(exactMail))continue;
+  }else if(exactMail&&e.type==='state'){
+   if(mailParty(e._targetName||e.name)!==exactMail)continue;
   }else if(agentFilter){
    const baseName=agentFilter.split('@')[0];
    if(![e._from,e._to,e.source,e.target,e._agentName,e._targetName,e.name].filter(Boolean).some(n=>n===agentFilter||n.split('@')[0]===baseName))continue;

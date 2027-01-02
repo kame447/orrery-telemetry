@@ -21,6 +21,7 @@ NODE_IDS = (
     "tests/mobile_reader_browser.py::test_phone_approval_ready_renders_and_sends_choice",
     "tests/test_mobile_steer_browser.py::test_mobile_queue_unknown_leaves_no_commit_to_retry[phone0]",
     "tests/test_mobile_usage_browser.py::test_usage_identifies_default_and_lab_in_strip_and_sheet",
+    "tests/test_mobile_activity_refresh.py::test_activity_status_filter_keeps_same_name_machines_separate[same-name]",
     "tests/test_dashboard_help_map.py::test_network_controls_are_annotated_without_crossing",
     "tests/test_dashboard_mail_markdown.py::test_network_edge_mail_renders_document_on_expand",
     "tests/test_live_effort_harnesses.py::test_desktop_panel_explains_unselectable_effort",
