@@ -331,12 +331,39 @@ def test_archive_capacity_log_level(
         monkeypatch.setenv("AGENTSTACK_MAIL_ARCHIVE_WARN_BYTES", str(threshold))
     settings = _settings(monkeypatch, tmp_path)
     assert settings.storage.archive_warn_bytes == threshold
-    monkeypatch.setattr(storage, "_archive_allocated_bytes", lambda _root: (100, 40))
+    root = storage._windows_extended_path(Path(settings.storage.root).expanduser().resolve())
+    original_scan = storage._archive_allocated_bytes
+    owner: threading.Thread | None = None
+    loop_thread = threading.current_thread()
+    observed: list[tuple[int, str]] = []
+    sampled = threading.Event()
+
+    def sample(path: Path) -> tuple[int, int]:
+        nonlocal owner
+        if path != root:
+            return original_scan(path)
+        owner = threading.current_thread()
+        return 100, 40
+
+    class OwnCapacity(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            # A cancelled maintenance task may leave another capacity daemon
+            # finishing. Use thread object identity, not its reusable ID.
+            current = threading.current_thread()
+            if record.name == storage.__name__ and (current is owner or current is loop_thread):
+                message = record.getMessage()
+                if message.startswith("archive.capacity"):
+                    observed.append((record.levelno, message))
+                    sampled.set()
+
+    monkeypatch.setattr(storage, "_archive_allocated_bytes", sample)
     caplog.set_level(logging.INFO, logger=storage.__name__)
+    logger = logging.getLogger(storage.__name__)
+    capture = OwnCapacity()
 
     async def run() -> None:
         async def wait_for_sample() -> None:
-            while not any(m.startswith("archive.capacity") for m in caplog.messages):
+            while not sampled.is_set():
                 await asyncio.sleep(0.01)
 
         task = asyncio.create_task(storage.run_archive_gc_maintenance(settings))
@@ -347,10 +374,13 @@ def test_archive_capacity_log_level(
             with pytest.raises(asyncio.CancelledError):
                 await task
 
-    asyncio.run(run())
-    assert [
-        (r.levelno, r.getMessage()) for r in caplog.records if r.getMessage().startswith("archive.capacity")
-    ] == [(
+    logger.addHandler(capture)
+    try:
+        asyncio.run(run())
+    finally:
+        logger.removeHandler(capture)
+        capture.close()
+    assert observed == [(
         expected_level,
         f"{expected_event} allocated_bytes=100 git_allocated_bytes=40"
         f" delta_bytes=None git_delta_bytes=None warn_bytes={threshold}",

@@ -502,16 +502,22 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
   tool-use / `call_id`. Claude `tool_use` blocks (top level), Codex
   `function_call`/`custom_tool_call`/`local_shell_call`, agy `tool_calls[].name`.
 - `model_requests` — **definition per harness**:
-  - Claude: distinct `requestId` among top-level, non-sidechain assistant records
-    (one request streams several records with the same id; usage repeats, so the
-    per-field **max** is kept, never a sum). `<synthetic>` records (API errors)
-    are not requests. A real assistant record without `requestId` → `ambiguous`.
-  - Codex: `token_count` events whose cumulative `total_token_usage` advanced.
-    Repeated, regressed and null-`info` (quota-only) events do not count. This is
-    "turns with usage", i.e. one per model response, not a count of HTTP attempts.
+  - Claude: distinct `requestId` among top-level, non-sidechain assistant records.
+    For repeated streamed usage, keep the maximum valid observation per field,
+    never a sum. Omitted/null fields may be supplied by another record of that
+    request; explicitly malformed non-null usage objects or fields remain invalid.
+    `<synthetic>` records (API errors) are not requests; a real assistant record
+    without `requestId` is `ambiguous`.
+  - Codex: count accepted nonempty cumulative `token_count` usage observations.
+    Null/empty cumulative usage and observations with comparable fields but no increase
+    do not count. No observed usage in the measured window means `missing`,
+    not zero. These observations are not a proven count of completed model
+    responses or HTTP attempts.
   - agy: `PLANNER_RESPONSE` steps from `MODEL` (deduplicated by `step_index`,
-    last record wins). If any lacks usage fields → `missing` (no guess).
-- `tokens.*` (provider usage only): `output`, `output_incl_reasoning`, `reasoning`,
+    last record wins). If any selected planner step lacks valid input/output
+    usage, the request count and token metrics are `missing`; cache-read
+    availability is handled separately below.
+- `tokens.*` (recorded usage fields only): `output`, `output_incl_reasoning`, `reasoning`,
   `uncached_input`, `cache_read`,
   `cache_write`, `cumulative_input` (sum over requests of input incl. cache),
   `max_context` (largest single request: input + cache read + cache write).
@@ -522,20 +528,29 @@ unsupported|missing|truncated|unbound|ambiguous|invalid}`. Nothing is estimated.
     (verified: `total = input + output`), so `uncached_input = input − cached −
     cache_write`, `cumulative_input = Σ input`, `max_context = max input`.
     `output_tokens` already includes reasoning tokens. Codex logs
-    `cache_write_input_tokens`; it was 0 in every observed event (provider-reported,
-    not inferred), and `tokens.cache_write` passes the logged value through.
+    `cache_write_input_tokens`; the historical observed records contained 0,
+    and `tokens.cache_write` passes through the client-recorded value. A recorded
+    zero is not proof of provider-side zero. If any request lacks cache-write,
+    the legacy uncached-input residual omits cache-write for the entire set;
+    it is not a verified true uncached-input total.
   - agy: `input_tokens` is the uncached part (`cache_read_tokens` grows
     separately); `cache_write` is `unsupported`.
-  **Reasoning**: in every harness `output` already contains reasoning/thinking, so
-  `output_incl_reasoning == output` (comparable across harnesses) and `reasoning`
-  is only the separately reported subset, never added again. Claude:
+  **Reasoning**: Claude and Codex `output` includes reasoning/thinking. The
+  analyzer keeps `output_incl_reasoning == output` for all harnesses (a common
+  field label, not proof of cross-harness comparability); `reasoning` is only
+  the separately reported subset, never added again. Claude:
   `usage.output_tokens_details.thinking_tokens` (≤ `output_tokens` in every
   request seen; per-request max), `missing` if a request lacks it. Codex:
   `reasoning_output_tokens` (a subset of `output_tokens`; `total = input + output`).
   agy: no token count exists (`thinking` is text, not a number) so `reasoning` is
   `unsupported` and inclusion in `output_tokens` is an **assumption** (its
   `output_tokens` is well above the visible text size, which fits it).
-  A field absent from any request → that metric is `missing` (null, never 0).
+  A supported directly reported field absent from a measured request is `missing`
+  (null, never 0). Explicitly malformed Claude usage fields and AGY cache-read values
+  are `invalid` (null) for their own and dependent metrics. Other valid recorded
+  fields remain available; an invalid metric alone does not make an otherwise
+  complete source incomparable. Source, quality and stage-exposure checks
+  still apply independently.
 - `tool_errors`: Claude `tool_result.is_error` (deduplicated); agy `MODEL` steps
   with `status: ERROR`; Codex → `unsupported` (outputs are free text; no
   structured status without reading content).
