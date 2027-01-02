@@ -24,7 +24,10 @@ def cockpit(runtime):
     """The commit the cockpit recorded when it started, or None when that pid is gone."""
     try:
         record = json.loads((Path(runtime) / "cockpit-service.json").read_text(encoding="utf-8"))
-        os.kill(record["pid"], 0)
+        pid = record["pid"]
+        if type(pid) is not int or pid <= 0:
+            return None
+        os.kill(pid, 0)
         return _commit(record.get("commit"))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return None

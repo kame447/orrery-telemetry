@@ -53,6 +53,15 @@ def test_cockpit_commit_comes_from_its_own_record(tmp_path, record, expected):
     assert running_commits.cockpit(tmp_path) == expected
 
 
+@pytest.mark.parametrize("pid", [0, -1, True])
+def test_cockpit_invalid_pid_is_unknown_without_os_query(tmp_path, monkeypatch, pid):
+    (tmp_path / "cockpit-service.json").write_text(json.dumps({"pid": pid, "commit": COCKPIT}), encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(running_commits, "os", SimpleNamespace(kill=lambda pid, _signal: calls.append(pid)))
+    assert running_commits.cockpit(tmp_path) is None
+    assert calls == []
+
+
 def test_a_stopped_cockpit_has_no_running_commit(tmp_path):
     stopped = subprocess.Popen(["true"])
     stopped.wait()
