@@ -482,6 +482,94 @@ def test_session_transport_failure_before_and_after_dispatch(tmp_path, monkeypat
         _teardown_bridge_stack(stack)
 
 
+@pytest.mark.parametrize("peer_label", ["fixture-mac", "fixture-lab"])
+@pytest.mark.parametrize("case, expected_status, expected_body, sent", [
+    ("destination_legacy", 503, b'{"error":"input_unavailable","state":"unavailable"}', 1),
+    ("destination_diagnostic", 503, b'{"error":"input_unavailable","state":"unavailable","session_failure":"response_invalid"}', 1),
+    ("source_timeout", 503, b'{"ok":false,"error":"peer_relay_unavailable"}', 1),
+    ("source_connect", 502, b'{"error":"session_not_sent"}', 0),
+])
+def test_peer_session_view_distinguishes_destination_failure_from_transport(
+        monkeypatch, peer_label, case, expected_status, expected_body, sent):
+    from email.message import Message
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    # Both peers expose the same synthetic agent name; use the qualified route,
+    # not the short name, to select the destination. No socket or peer file.
+    config = {"peers": {"fixture-mac": {}, "fixture-lab": {}}}
+    body = json.dumps({"epoch": "a" * 32, "action": "view", "name": "Fixture"}).encode()
+    monkeypatch.setattr(server, "_load_peer_snapshot_config", lambda: config)
+    connects, requests, closes, long_timeouts = [], [], [], []
+    invalidations = []
+    monkeypatch.setattr(server, "invalidate_display_reuse", lambda: invalidations.append(True))
+
+    class Response:
+        status = 503
+
+        def getheader(self, name):
+            return "application/json; charset=utf-8" if name == "Content-Type" else None
+
+        def read(self, limit):
+            assert case.startswith("destination_")
+            return expected_body[:limit]
+
+    class Connection:
+        sock = SimpleNamespace(settimeout=long_timeouts.append)
+
+        def request(self, method, path, *, body, headers):
+            requests.append((method, path, body, headers))
+
+        def getresponse(self):
+            if case == "source_timeout":
+                raise TimeoutError("fixture-private-transport")
+            return Response()
+
+        def close(self):
+            closes.append(True)
+
+    def connect(actual_config, peer, timeout):
+        assert actual_config is config and peer is config["peers"][peer_label]
+        connects.append(timeout)
+        if case == "source_connect":
+            raise OSError("fixture-private-transport")
+        return Connection()
+
+    monkeypatch.setattr(server, "_connect_relay", connect)
+    handler = server.Handler.__new__(server.Handler)
+    handler.command = "POST"
+    handler.path = f"/api/peer-relay/{peer_label}/view/terminal/session"
+    handler.client_address = ("127.0.0.1", 0)
+    handler.headers = Message()
+    origin = "http://127.0.0.1:9090"
+    handler._legacy_origins = frozenset({("http", "127.0.0.1", 9090)})
+    for key, value in (("Origin", origin), ("Content-Type", "application/json"),
+                       ("Content-Length", str(len(body)))):
+        handler.headers[key] = value
+    handler.rfile, handler.wfile = BytesIO(body), BytesIO()
+    statuses, headers = [], {}
+    handler.send_response = statuses.append
+    handler.send_header = lambda name, value: headers.__setitem__(name, value)
+    handler.end_headers = lambda: None
+
+    # Real route parser, relay transaction and response forwarding. Only the
+    # actual connection is substituted with an inert recording object.
+    handler._handle_peer_relay("POST")
+    assert connects == [server._PEER_RELAY_TIMEOUT]
+    assert requests == ([("POST", "/v1/relay/view/terminal/session", body,
+                          {"Connection": "close", "Content-Type": "application/json",
+                           "Content-Length": str(len(body))})] if sent else [])
+    assert closes == ([True] if sent else [])
+    assert not long_timeouts and not invalidations
+    assert statuses == [expected_status]
+    assert headers["Cache-Control"] == "no-store"
+    assert headers["Content-Length"] == str(len(expected_body))
+    assert headers["Content-Type"].split(";")[0] == "application/json"
+    raw = handler.wfile.getvalue()
+    assert raw == expected_body
+    assert "ticket" not in json.loads(raw) and b"fixture-private-transport" not in raw
+
+
 def test_peer_voice_upgrade(tmp_path, monkeypatch):
     stack = _make_bridge_stack(tmp_path, monkeypatch)
     port = stack["dash_httpd"].server_port
