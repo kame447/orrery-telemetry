@@ -220,6 +220,31 @@ def test_future_or_nonfinite_timestamp_is_not_fresh(ts_offset):
     assert not g.wakes
 
 
+def test_unconfirmed_delivery_is_not_rearmed_by_unfresh_work():
+    g = Rig(status="delivery_unknown")
+    waiting = rows(Parent="wait", Kid="wait")
+    working = rows(Parent="wait", Kid="work")
+    g.run(waiting, 4)
+    assert [a[3] for a in g.wakes] == [1]
+
+    # A prior send may have committed. Only a fresh observed work sample
+    # can reset the budget, not an old, future or unreadable report of work.
+    for offset in (-999, 60, math.nan, math.inf):
+        g.t += 10
+        g.w.tick(working, g.t + offset, g.t)
+        g.run(waiting, 4)
+        assert [a[3] for a in g.wakes] == [1]
+    g.run(None, 1)
+    g.run(waiting, 4)
+    assert [a[3] for a in g.wakes] == [1]
+
+    g.run(working)
+    g.run(waiting, 4)
+    assert [a[3] for a in g.wakes] == [1, 1]
+    g.run(waiting, 500)
+    assert [a[3] for a in g.wakes] == [1, 1]
+
+
 # --- configuration (PR50 audit D) ---
 
 @pytest.mark.parametrize("raw", ['{"projects": []}', '{"projects": null}', '[]', '"x"', '{bad'])
