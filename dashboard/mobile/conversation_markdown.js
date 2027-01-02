@@ -1,4 +1,4 @@
-// Source: gyroid-eth/orrery bridge/conversation_markdown.js @ 5dd166ab (Apache License 2.0 with the Commons Clause License Condition v1.0).
+// Source: gyroid-eth/orrery bridge/conversation_markdown.js @ 5dd166ab (Apache License 2.0 with the Commons Clause License Condition v1.0). Reviewed Core multiline inline-code comment protection overlay.
 /* Small Markdown projection. HTML stays text. Document attachments go
    through the Reader's local preview service. */
 (function(root){
@@ -473,10 +473,35 @@
   function stripObsidianComments(lines){
     if(!lines.some(line=>line.includes('%%')))return lines;
     const token=/\\[\\%`]|(`+)|%%/g;
-    let fence=null,comment=null;
+    let fence=null,comment=null,codeEnd=null;
+    const quotePrefix=line=>/^(?: {0,3}> ?)*/.exec(line)[0];
+    // The inline renderer can span nonblank lines within a paragraph. Keep
+    // comment markers inside those bounded code spans, without crossing a
+    // heading, list item, table, fence, or quote boundary.
+    function continuation(row,prefix,body,run,start){
+      let distance=lines[row].length-start+1;
+      if(distance>SPAN||HEADING.test(body)||RULE.test(body)||body.includes('|')||CALLOUT.test(body.trim()))return null;
+      const depth=prefix.split('>').length,head=ITEM.exec(body),width=head?head[0].length:0;
+      for(let k=row+1;k<lines.length&&distance<=SPAN;k++){
+        const raw=lines[k],lead=quotePrefix(raw);
+        if(lead.split('>').length!==depth)break;
+        const content=raw.slice(lead.length),part=width?dedent(content,width):content;
+        if(!part.trim()||part.includes('|')||ITEM.test(part)||interrupts(part)||/^( {4}|\t)/.test(part))break;
+        const end=part.indexOf(run);
+        if(end>=0){
+          if(distance+end>SPAN||part[end+run.length]==='`')break;
+          return {row:k,column:raw.length-part.length+end+run.length};
+        }
+        distance+=part.length+1;
+      }
+      return null;
+    }
     const visible=lines.map((line,row)=>{
-      const prefix=/^(?: {0,3}> ?)*/.exec(line)[0],body=line.slice(prefix.length);
-      if(!comment){
+      const prefix=quotePrefix(line),body=line.slice(prefix.length);
+      if(codeEnd&&row<codeEnd.row)return line;
+      const fromCode=codeEnd&&row===codeEnd.row?codeEnd.column:0;
+      if(fromCode)codeEnd=null;
+      if(!comment&&!fromCode){
         const marker=fenceOf(body);
         if(fence){
           if(marker&&marker.mark[0]===fence[0]&&marker.mark.length>=fence.length&&!marker.info)fence=null;
@@ -487,7 +512,7 @@
       }
       const continued=Boolean(comment);
       let cooked='',offset=continued?line.length:0,m;
-      token.lastIndex=0;
+      token.lastIndex=fromCode;
       while((m=token.exec(line))){
         if(m[0]==='%%'){
           if(comment){comment=null;offset=token.lastIndex;}
@@ -498,6 +523,7 @@
         }else if(!comment&&m[1]){
           const end=line.indexOf(m[1],token.lastIndex);
           if(end>=0&&end-m.index<=SPAN&&line[end+m[1].length]!=='`')token.lastIndex=end+m[1].length;
+          else if(end<0&&(codeEnd=continuation(row,prefix,body,m[1],m.index)))break;
         }
       }
       return (continued?prefix:'')+cooked+(comment?'':line.slice(offset));
