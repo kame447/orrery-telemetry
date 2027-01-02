@@ -692,7 +692,7 @@ def test_codex_forecast_accepts_missing_source_config_for_empty_selection(stoppe
     assert profile == "orrery-only"
 
 
-@pytest.mark.parametrize("case", ["legacy", "same", "different", "missing", "added", "revision-stale", "snapshot-stale"])
+@pytest.mark.parametrize("case", ["legacy", "same", "different", "missing", "added", "revision-stale", "snapshot-stale", "legacy-replacement"])
 def test_codex_permission_preflight_reads_the_validated_state_source(monkeypatch, case):
     from types import SimpleNamespace
 
@@ -707,7 +707,7 @@ def test_codex_permission_preflight_reads_the_validated_state_source(monkeypatch
     }
     raw = {} if case in ("legacy", "missing") else {
         "named_codex_id": "fixture-b", "named_codex_home": observed,
-    } if case in ("different", "added") else state.copy()
+    } if case in ("different", "added", "legacy-replacement") else state.copy()
     expected = default if case in ("legacy", "added") else named
 
     class MemoryPath:
@@ -771,7 +771,43 @@ def test_codex_permission_preflight_reads_the_validated_state_source(monkeypatch
 
     options = dict(base=server._TOOLS_UNSET, tools=server._TOOLS_UNSET, open_terminal=False, audit={},
                    permission={"history_session_id": SID}, expected_start="stopped")
-    if case == "snapshot-stale":
+    if case == "legacy-replacement":
+        # Legacy whole-tool replacement has no check_only mode. Stop at the
+        # staging boundary, with the verified state and candidate still local.
+        class BeforeStage(ValueError):
+            pass
+
+        registration = {"agent_id": 7, "project_key": "/fixture/project", "program": "codex"}
+        state.update(registration, agent_name=NAME, codex_mcp_profile="orrery-only")
+
+        def inspect(runtime, name, **kw):
+            assert (runtime.value, name, kw) == ("/fixture/runtime", NAME, registration)
+            return state.copy()
+
+        def before_stage(runtime, name, validated, record, candidate, profile, **kw):
+            assert (runtime.value, name, validated) == ("/fixture/runtime", NAME, state)
+            assert record.value == f"/fixture/runtime/child-agents/{NAME}.tools.json"
+            assert candidate == {"version": child_tools.CODEX_RECORD_VERSION, "base": "mail-only", "tools": {}}
+            assert profile == "orrery-only" and not kw and not options["audit"]
+            checks.append("before-stage")
+            raise BeforeStage("fixture stopped before staging")
+
+        module.inspect_retained = inspect
+        module.begin_tools_change = before_stage
+        selection.read_codex_record = lambda *a: {"base": "mail-only", "tools": {}}
+        selection.check_provider = child_tools.check_provider
+        monkeypatch.setattr(server, "_agent_program", lambda *a: "codex")
+        monkeypatch.setattr(server, "_codex_transcript_path", lambda *a: "/fixture/history.jsonl")
+        monkeypatch.setattr(server, "_codex_meta", lambda *a: (SID, "/fixture/project"))
+        monkeypatch.setattr(server, "_codex_registration", lambda *a: registration.copy())
+        monkeypatch.setattr(server, "_codex_resume_provenance", lambda *a, **kw: ({"launch_origin": "child"}, None))
+        monkeypatch.setattr(server, "_do_jump", forbidden)
+        options.update(permission=None, tools={})
+        options.pop("expected_start")
+        with pytest.raises(BeforeStage, match="fixture stopped before staging"):
+            server._jump_with_tools(NAME, module, check_only=False, **options)
+        assert not options["audit"]
+    elif case == "snapshot-stale":
         with pytest.raises(ValueError) as stale:
             server._jump_with_tools(NAME, module, restart={"snapshot": ("reviewed", "stopped")}, **options)
         assert str(stale.value) == server.reconfigure.STALE
@@ -779,9 +815,10 @@ def test_codex_permission_preflight_reads_the_validated_state_source(monkeypatch
         result = server._jump_with_tools(NAME, module, check_only=True, **options)
         assert result["ok"] is (case != "revision-stale")
     assert reads == [expected + "/config.toml"]
-    assert classifications == [homes[expected]["mcp_servers"]]
+    assert classifications == ([] if case == "legacy-replacement" else [homes[expected]["mcp_servers"]])
     assert applications == [(homes[expected], {"base": "mail-only", "tools": {}})]
-    assert checks == ([] if case in ("revision-stale", "snapshot-stale") else ["cli", "home"])
+    assert checks == (["before-stage"] if case == "legacy-replacement" else
+                      [] if case in ("revision-stale", "snapshot-stale") else ["cli", "home"])
 
 
 @pytest.mark.parametrize("provider", ["codex-app", "gemini", ""])
