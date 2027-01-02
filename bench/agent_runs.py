@@ -370,16 +370,25 @@ def collect_claude(reader, session_id, path, sub=False, cutoff=None, until=None)
             if not isinstance(request, str) or not request:
                 ambiguous += 1
                 continue
-            usage = _mapping(message.get("usage"))
+            raw_usage = message.get("usage")
+            usage = _mapping(raw_usage)
+            details = usage.get("output_tokens_details")
             entry = requests.setdefault(request, {})
-            # One request streams several records that repeat usage: keep the max.
-            for key, name in (("input_tokens", "input"), ("cache_read_input_tokens", "cache_read"),
-                              ("cache_creation_input_tokens", "cache_write"), ("output_tokens", "output")):
-                if _int(usage.get(key)):
-                    entry[name] = max(entry.get(name, 0), usage[key])
-            thinking = _mapping(usage.get("output_tokens_details")).get("thinking_tokens")
-            if _int(thinking):  # a subset of output_tokens, not an addition
-                entry["reasoning"] = max(entry.get("reasoning", 0), thinking)
+            # Streaming records may omit a field. Explicit malformed evidence
+            # cannot be repaired by another record's numeric value.
+            for value, name in ((usage.get("input_tokens"), "input"),
+                                (usage.get("cache_read_input_tokens"), "cache_read"),
+                                (usage.get("cache_creation_input_tokens"), "cache_write"),
+                                (usage.get("output_tokens"), "output"),
+                                (_mapping(details).get("thinking_tokens"), "reasoning")):
+                if ((raw_usage is not None and not isinstance(raw_usage, dict))
+                        or (name == "reasoning" and details is not None and not isinstance(details, dict))
+                        or (value is not None and not _int(value))):
+                    entry[name] = None
+                    out["reasons"]["raw_usage_" + name] = "invalid"
+                elif _int(value) and entry.get(name, 0) is not None:
+                    # Valid repeated observations retain their existing maximum.
+                    entry[name] = max(entry.get(name, 0), value)
         else:
             content = message.get("content")
             for block in content if isinstance(content, list) else ():
@@ -483,6 +492,9 @@ def collect_codex(reader, session_id, path, cutoff=None, until=None):
     if first:
         out["bound"] = "unbound"
         out["warnings"].append("empty transcript")
+    elif not out["usage"]:
+        out["reasons"]["model_requests"] = "missing"
+        out["warnings"].append("codex_usage_missing")
     return out
 
 
@@ -535,7 +547,11 @@ def collect_agy(reader, session_id, path, cutoff=None, until=None):
             continue
         out["requests"] += 1
         # input_tokens is the uncached remainder here: cache_read_tokens is reported separately.
-        out["usage"].append(_usage_row(step["input_tokens"], step.get("cache_read_tokens"), None, step["output_tokens"]))
+        cache_read = step.get("cache_read_tokens")
+        if cache_read is not None and not _int(cache_read):
+            cache_read = None
+            out["reasons"]["raw_usage_cache_read"] = "invalid"
+        out["usage"].append(_usage_row(step["input_tokens"], cache_read, None, step["output_tokens"]))
     out["first_request"], out["last_assistant"] = first, last
     out["first_request_source"] = "first_step"
     out["models"] = sorted(models)
@@ -614,10 +630,22 @@ def _tokens(collected):
     results = {"output": out_, "output_incl_reasoning": out_, "reasoning": reasoning, "uncached_input": uncached, "cache_read": cr, "cache_write": cw,
                "cumulative_input": None if context is None else sum(context),
                "max_context": None if context is None else max(context)}
+    # Malformed observed fields invalidate only their own dependent metrics;
+    # missing fields still use the existing missing/unsupported distinction.
+    dependencies = {
+        "output": ("output",), "output_incl_reasoning": ("output",),
+        "reasoning": ("reasoning",), "uncached_input": ("input",),
+        "cache_read": ("cache_read",), "cache_write": ("cache_write",),
+        "cumulative_input": ("input", "cache_read", "cache_write"),
+        "max_context": ("input", "cache_read", "cache_write"),
+    }
     metrics = {}
     for name in TOKEN_FIELDS:
         value = results[name]
-        if value is None:
+        if harness in ("claude-code", "agy") and any(
+                collected["reasons"].get("raw_usage_" + field) == "invalid" for field in dependencies.get(name, ())):
+            metrics[name] = null("invalid")
+        elif value is None:
             metrics[name] = null("unsupported" if harness == "agy" and name in ("cache_write", "reasoning")
                                  else "missing")
         else:

@@ -132,6 +132,81 @@ def test_claude_missing_usage_is_null_not_zero(tmp_path):
     assert val(run, "tokens.output") == (None, "missing")
 
 
+@pytest.mark.parametrize("field,bad,metric", [
+    ("input_tokens", True, "uncached_input"),
+    ("cache_read_input_tokens", -1, "cache_read"),
+    ("cache_creation_input_tokens", 1.0, "cache_write"),
+    ("output_tokens", "10", "output"),
+])
+@pytest.mark.parametrize("bad_first", [False, True])
+def test_claude_malformed_stream_usage_is_not_repaired_by_valid_repeat(field, bad, metric, bad_first):
+    good = usage(3, 4, 0, 7)
+    pair = [assistant(8, "r1", good), assistant(9, "r1", {field: bad})]
+    if bad_first:
+        pair = [assistant(8, "r1", {field: bad}), assistant(9, "r1", good)]
+    records = pair + [assistant(10, "r2", usage(1, 2, 0, 3))]
+
+    class FixtureReader:
+        def records(self):
+            return iter(records)
+
+    collected = ar.collect_claude(FixtureReader(), SID, SID + ".jsonl")
+    collected["harness"] = "claude-code"
+    result = ar._scope_metrics(collected)
+    assert result["model_requests"] == ar.ok(2)
+    expected = {"uncached_input": 4, "cache_read": 6, "cache_write": 0, "output": 10}
+    for name, value in expected.items():
+        assert result["tokens"][name] == (ar.null("invalid") if name == metric else ar.ok(value))
+    assert result["tokens"]["cumulative_input"] == (
+        ar.ok(10) if metric == "output" else ar.null("invalid"))
+    assert collected["warnings"] == []
+    merged = ar._scope_metrics(ar._merge([collected], "claude-code"))
+    assert merged["tokens"] == result["tokens"]
+
+
+@pytest.mark.parametrize("bad,all_fields", [
+    ([], True),
+    (False, True),
+    ({"output_tokens_details": "malformed"}, False),
+    ({"output_tokens_details": {"thinking_tokens": True}}, False),
+])
+def test_claude_malformed_usage_container_and_reasoning_are_not_numeric(bad, all_fields):
+    records = [assistant(8, "r1", bad),
+               assistant(9, "r1", dict(usage(3, 4, 0, 7), output_tokens_details={"thinking_tokens": 2}))]
+
+    class FixtureReader:
+        def records(self):
+            return iter(records)
+
+    collected = ar.collect_claude(FixtureReader(), SID, SID + ".jsonl")
+    collected["harness"] = "claude-code"
+    result = ar._scope_metrics(collected)
+    assert result["model_requests"] == ar.ok(1)
+    assert result["tokens"]["reasoning"] == ar.null("invalid")
+    assert result["tokens"]["output"] == (ar.null("invalid") if all_fields else ar.ok(7))
+    assert result["tokens"]["cumulative_input"] == (ar.null("invalid") if all_fields else ar.ok(7))
+    assert collected["warnings"] == []
+
+
+def test_claude_omitted_stream_fields_allow_explicit_zero_and_valid_maximum():
+    records = [assistant(8, "r1", None),
+               assistant(9, "r1", usage(0, 0, 0, 1)),
+               assistant(10, "r1", {"cache_read_input_tokens": None, "output_tokens": 3})]
+
+    class FixtureReader:
+        def records(self):
+            return iter(records)
+
+    collected = ar.collect_claude(FixtureReader(), SID, SID + ".jsonl")
+    collected["harness"] = "claude-code"
+    result = ar._scope_metrics(collected)
+    assert result["model_requests"] == ar.ok(1)
+    assert collected["warnings"] == []
+    for name in ("uncached_input", "cache_read", "cache_write", "cumulative_input"):
+        assert result["tokens"][name] == ar.ok(0)
+    assert result["tokens"]["output"] == ar.ok(3)
+
+
 def test_claude_assistant_without_request_id_is_ambiguous(tmp_path):
     record = assistant(8, "x", usage(1, 1, 1, 1))
     del record["requestId"]
@@ -267,6 +342,32 @@ def test_codex_derives_request_from_cumulative_when_last_usage_missing(tmp_path)
     assert val(run, "tokens.max_context") == (1200, None)
 
 
+@pytest.mark.parametrize("case", ["meta-only", "task-without-usage", "quota-only", "after-window"])
+def test_codex_unobserved_requests_are_missing_not_zero(tmp_path, case):
+    task = {"type": "event_msg", "timestamp": ts(4), "payload": {"type": "task_started"}}
+    tool = {"type": "response_item", "timestamp": ts(5), "payload": {
+        "type": "function_call", "name": "apply_patch", "call_id": "fixture-call"}}
+    records = [] if case == "meta-only" else [task, tool]
+    options = {}
+    if case == "quota-only":
+        records += [codex_token(7, {}, {}, info=False), codex_token(8, {}, {})]
+    elif case == "after-window":
+        options["report_sent_at"] = ts(6)
+        records += [{"type": "event_msg", "timestamp": ts(7), "payload": {"type": "user_message"}},
+                    codex_token(8, usage_codex(1000, 400, 50), usage_codex(1000, 400, 50))]
+    run = one(codex_run(tmp_path, records=records, **options), tmp_path)
+    assert run["binding"]["status"] == "bound"
+    assert "codex_usage_missing" in run["warnings"]
+    assert run["scope"]["total"] == "parent_only"
+    for scope in (run["metrics"], run["total_including_subagents"]):
+        assert scope["model_requests"] == ar.null("missing")
+        assert all(value == ar.null("missing") for value in scope["tokens"].values())
+        assert scope["tool_calls_total"] == ar.ok(0 if case == "meta-only" else 1)
+    if case == "after-window":
+        assert run["window"] == {"end_rule": "first_inbound_input_after_report_sent_at",
+                                 "records_excluded_after_window": 2}
+
+
 def test_codex_other_session_refused(tmp_path):
     other = {"type": "session_meta", "payload": {"id": "99999999-2222-3333-4444-555555555555"}}
     assert one(codex_run(tmp_path, first=other), tmp_path)["binding"]["status"] == "unbound"
@@ -319,6 +420,50 @@ def test_agy_step_without_usage_is_null_not_zero(tmp_path):
     assert val(run, "model_requests") == (None, "missing")
     assert val(run, "tokens.output") == (None, "missing")
     assert val(run, "tool_calls_total") == (0, None)
+
+
+@pytest.mark.parametrize("bad", [True, -1, 1.0, "5", [], {}])
+def test_agy_malformed_cache_read_never_becomes_numeric(bad):
+    records = [agy_step(2, usage_=(100, 0), out=20),
+               agy_step(5, usage_=(30, 5), out=9),
+               agy_step(5, usage_=(30, bad), out=10)]
+
+    class FixtureReader:
+        def records(self):
+            return iter(records)
+
+    collected = ar.collect_agy(FixtureReader(), SID, "transcript_full.jsonl")
+    collected["harness"] = "agy"
+    result = ar._scope_metrics(collected)
+    assert result["model_requests"] == ar.ok(2)
+    assert result["tokens"]["uncached_input"] == ar.ok(130)
+    assert result["tokens"]["output"] == ar.ok(30)
+    for name in ("cache_read", "cumulative_input", "max_context"):
+        assert result["tokens"][name] == ar.null("invalid")
+    assert result["tokens"]["cache_write"] == ar.null("unsupported")
+    assert collected["warnings"] == []
+
+
+@pytest.mark.parametrize("cache,omit", [(None, False), (None, True), (0, False), (8, False)])
+def test_agy_cache_read_uses_the_final_step_and_preserves_missing_or_zero(cache, omit):
+    final = agy_step(2, usage_=(100, cache), out=20)
+    records = [agy_step(2, usage_=(100, True), out=19), final]
+    if omit:
+        del final["cache_read_tokens"]
+
+    class FixtureReader:
+        def records(self):
+            return iter(records)
+
+    collected = ar.collect_agy(FixtureReader(), SID, "transcript_full.jsonl")
+    collected["harness"] = "agy"
+    result = ar._scope_metrics(collected)
+    assert collected["warnings"] == []
+    assert result["model_requests"] == ar.ok(1)
+    assert result["tokens"]["output"] == ar.ok(20)
+    assert result["tokens"]["cache_read"] == (ar.null("missing") if cache is None else ar.ok(cache))
+    assert result["tokens"]["cumulative_input"] == (
+        ar.null("missing") if cache is None else ar.ok(100 + cache))
 
 
 def test_agy_path_must_be_the_session_log(tmp_path):
