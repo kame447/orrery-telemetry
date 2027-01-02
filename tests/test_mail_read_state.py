@@ -213,3 +213,36 @@ def test_period_valid_empty_record_is_zero(tmp_path):
     before = db.read_bytes(), state.read_bytes()
     assert _period_count(db, state) == 0
     assert (db.read_bytes(), state.read_bytes()) == before
+
+
+@pytest.mark.parametrize('fault', [None, 'foreign-project', 'missing-sender',
+                                   'wrong-recipient', 'missing-recipient'])
+def test_period_validates_all_chunks_before_reporting(tmp_path, fault):
+    db, state = _period_fixture(tmp_path)
+    ids = list(range(1000, 1501))  # 501 eligible IDs, one after the current 500-ID chunk.
+    last = ids[-1]
+    with sqlite3.connect(db) as connection:
+        connection.executemany(
+            'INSERT INTO messages (id, project_id, sender_id, created_ts) VALUES (?, 1, 1, ?)',
+            [(mid, '2026-12-23 00:10:00') for mid in ids])
+        connection.executemany(
+            'INSERT INTO message_recipients VALUES (?, 1, NULL, NULL)',
+            [(mid,) for mid in ids])
+        # Corrupt only the later chunk. The first 500 remain eligible.
+        if fault == 'foreign-project':
+            connection.execute('UPDATE messages SET project_id = 2 WHERE id = ?', (last,))
+        elif fault == 'missing-sender':
+            connection.execute('UPDATE messages SET sender_id = 99 WHERE id = ?', (last,))
+        elif fault == 'wrong-recipient':
+            connection.execute('UPDATE message_recipients SET agent_id = 2 WHERE message_id = ?', (last,))
+        elif fault == 'missing-recipient':
+            connection.execute('DELETE FROM message_recipients WHERE message_id = ?', (last,))
+    # Reverse insertion order: batch selection must not depend on JSON order.
+    state.write_text(json.dumps({
+        f'Reader:{mid}': {'agent': 'Reader', 'msg_key': str(mid), 'last_result': ABSENT}
+        for mid in reversed(ids)
+    }), encoding='utf-8')
+    before = db.read_bytes(), state.read_bytes()
+    # A corrupt later chunk is unknown, not a partial count of 500 or zero.
+    assert _period_count(db, state) == (501 if fault is None else None)
+    assert (db.read_bytes(), state.read_bytes()) == before
