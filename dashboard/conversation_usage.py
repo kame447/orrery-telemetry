@@ -7,7 +7,9 @@ return explicit ``None`` values with a bounded reason code rather than zero.
 
 ``input_tokens`` always includes cache read and cache creation tokens across
 harnesses so totals can be compared directly; ``cache_read_tokens`` and
-``cache_creation_tokens`` carry the breakdown.
+``cache_creation_tokens`` carry the breakdown. Claude's optional
+``cache_creation_tokens_by_ttl`` is null when recorded TTL data cannot account
+for every request's cache creation total; legacy records omit it.
 """
 from __future__ import annotations
 
@@ -122,6 +124,8 @@ def _read_claude(path: str, session_id: str, deadline: float) -> dict:
     sid_bytes = session_id.encode("utf-8", "ignore")
     seen_session = False
     by_request: dict[str, list[int]] = {}
+    ttl_by_request: dict[str, tuple[int, tuple[int, int], bool]] = {}
+    ttl_observed = False
     for index, line in enumerate(_iter_lines(path, archive=False)):
         if index & 1023 == 0 and time.monotonic() > deadline:
             return _unavailable("timeout")
@@ -144,7 +148,22 @@ def _read_claude(path: str, session_id: str, deadline: float) -> dict:
             continue
         inp = _nonneg_int(usage.get("input_tokens")) or 0
         cread = _nonneg_int(usage.get("cache_read_input_tokens")) or 0
-        ccreate = _nonneg_int(usage.get("cache_creation_input_tokens")) or 0
+        creation = _nonneg_int(usage.get("cache_creation_input_tokens"))
+        ccreate = creation or 0
+        if "cache_creation" in usage:
+            ttl_observed = True
+            details = usage["cache_creation"]
+            if isinstance(details, dict):
+                five = _nonneg_int(details.get("ephemeral_5m_input_tokens"))
+                hour = _nonneg_int(details.get("ephemeral_1h_input_tokens"))
+                if creation is not None and five is not None and hour is not None and five + hour == creation:
+                    pair = (five, hour)
+                    previous_ttl = ttl_by_request.get(request_id)
+                    if previous_ttl is None or creation > previous_ttl[0]:
+                        ttl_by_request[request_id] = (creation, pair, False)
+                    elif creation == previous_ttl[0] and pair != previous_ttl[1]:
+                        # Conflicting allocations for the same cumulative total are unknown.
+                        ttl_by_request[request_id] = (creation, previous_ttl[1], True)
         prev = by_request.get(request_id)
         if prev is None:
             by_request[request_id] = [inp, cread, ccreate]
@@ -158,13 +177,25 @@ def _read_claude(path: str, session_id: str, deadline: float) -> dict:
     cread_total = sum(v[1] for v in by_request.values())
     ccreate_total = sum(v[2] for v in by_request.values())
     # Anthropic input_tokens excludes cache tokens; unify to total input.
-    return _available(
+    result = _available(
         "claude_transcript",
         len(by_request),
         uncached + cread_total + ccreate_total,
         cread_total,
         ccreate_total,
     )
+    if ttl_observed:
+        five_total = hour_total = 0
+        for request_id, usage in by_request.items():
+            observed = ttl_by_request.get(request_id)
+            if observed is None or observed[0] != usage[2] or observed[2]:
+                result["cache_creation_tokens_by_ttl"] = None
+                break
+            five_total += observed[1][0]
+            hour_total += observed[1][1]
+        else:
+            result["cache_creation_tokens_by_ttl"] = {"5m": five_total, "1h": hour_total}
+    return result
 
 
 def _read_codex(path: str, session_id: str, deadline: float) -> dict:

@@ -93,6 +93,58 @@ def test_claude_dedupes_request_ids_filters_session_and_handles_compaction(tmp_p
     assert "private" not in json.dumps(result)
 
 
+def _cache_ttl(five, hour):
+    return {"ephemeral_5m_input_tokens": five, "ephemeral_1h_input_tokens": hour}
+
+
+@pytest.mark.parametrize("records,requests,creation_total,ttl", [
+    ([("r1", 10, _cache_ttl(3, 7)), ("r1", 20, _cache_ttl(12, 8)),
+      ("r1", 20, _cache_ttl(12, 8)), ("r1", 10, _cache_ttl(3, 7)),
+      ("r2", 7, _cache_ttl(0, 7))], 2, 27, {"5m": 12, "1h": 15}),
+    ([("r1", 0, _cache_ttl(0, 0))], 1, 0, {"5m": 0, "1h": 0}),
+    ([("r1", 10, ...)], 1, 10, ...),
+    ([("r1", 10, {"ephemeral_5m_input_tokens": 10})], 1, 10, None),
+    ([("r1", 10, _cache_ttl(True, 9))], 1, 10, None),
+    ([("r1", 10, _cache_ttl(-1, 11))], 1, 10, None),
+    ([("r1", 10, _cache_ttl(5, 4))], 1, 10, None),
+    ([("r1", 10, _cache_ttl(3, 7)), ("r1", 20, ...)], 1, 20, None),
+    ([("r1", 10, ...), ("r1", 10, _cache_ttl(4, 6))], 1, 10, {"5m": 4, "1h": 6}),
+    ([("r1", 10, _cache_ttl(3, 7)), ("r1", 10, _cache_ttl(4, 6))], 1, 10, None),
+    ([("r1", 10, _cache_ttl(3, 7)), ("r1", 10, _cache_ttl(4, 6)),
+      ("r1", 20, _cache_ttl(12, 8))], 1, 20, {"5m": 12, "1h": 8}),
+    ([("r1", 10, _cache_ttl(3, 7)), ("r2", 5, ...)], 2, 15, None),
+    ([("r1", None, _cache_ttl(3, 7))], 1, 0, None),
+    ([("r1", 10, None)], 1, 10, None),
+    ([("r1", 10, _cache_ttl(3, 7)), ("r2", 0, ...)], 2, 10, None),
+], ids=["dedupe", "explicit-zero", "legacy", "partial", "bool", "negative", "sum-mismatch",
+        "later-missing", "late-duplicate", "conflicting", "newer-valid-after-conflict", "missing-request", "missing-total",
+        "null-detail", "zero-total-without-detail"])
+def test_claude_cache_creation_ttl_requires_complete_consistent_breakdown(
+        tmp_path, records, requests, creation_total, ttl):
+    rows = []
+    for request_id, total, details in records:
+        usage = {"input_tokens": 3, "cache_read_input_tokens": 2}
+        if total is not None:
+            usage["cache_creation_input_tokens"] = total
+        if details is not ...:
+            usage["cache_creation"] = details
+        rows.append({"type": "assistant", "sessionId": "sid-cache", "requestId": request_id,
+                     "message": {"usage": usage}})
+    path = _write_jsonl(tmp_path / "claude-cache.jsonl", rows)
+    expected = {
+        "available": True,
+        "requests": requests,
+        "input_tokens": requests * 5 + creation_total,
+        "cache_read_tokens": requests * 2,
+        "cache_creation_tokens": creation_total,
+        "source": "claude_transcript",
+        "reason": None,
+    }
+    if ttl is not ...:
+        expected["cache_creation_tokens_by_ttl"] = ttl
+    assert conversation_usage.read(_binding("claude", path, "sid-cache")) == expected
+
+
 def test_claude_distinguishes_zero_requests_from_mismatch(tmp_path):
     empty = _write_jsonl(tmp_path / "empty.jsonl", [
         {"type": "user", "sessionId": "sid-1", "message": {"content": "hi"}},
