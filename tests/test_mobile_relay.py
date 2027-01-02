@@ -1521,6 +1521,29 @@ def test_disabling_send_keeps_the_pending_result_connected():
     ('wrong_owner', 403, None, 0),
 ])
 def test_session_failure_classification_uses_actual_client_and_relay(monkeypatch, case, expected_status, reason, sent):
+    _check_session_failure_classification(monkeypatch, case, expected_status, reason, sent, 'exit')
+
+
+@pytest.mark.parametrize('case, expected_status, reason, sent', [
+    ('view_ready', 200, None, 1),
+    ('view_no_ticket', 200, None, 1),
+    ('view_refused', 200, None, 1),
+    ('schema', 503, 'response_invalid', 1),
+    ('json', 503, 'response_invalid', 1),
+    ('timeout', 503, 'response_timeout', 1),
+    ('epoch_before', 503, 'not_sent_epoch_changed', 0),
+    ('epoch_reply', 503, 'response_epoch_changed', 1),
+    ('connect', 503, 'not_sent_transport', 0),
+    ('partial', 503, 'outcome_unknown', 1),
+    ('denied', 503, 'response_denied', 1),
+    ('adapter_unavailable', 503, 'outcome_unknown', 1),
+    ('wrong_owner', 403, None, 0),
+])
+def test_view_failure_classification_never_sends_exit(monkeypatch, case, expected_status, reason, sent):
+    _check_session_failure_classification(monkeypatch, case, expected_status, reason, sent, 'view')
+
+
+def _check_session_failure_classification(monkeypatch, case, expected_status, reason, sent, action):
     from email.message import Message
     from io import BytesIO
     from types import SimpleNamespace
@@ -1528,23 +1551,41 @@ def test_session_failure_classification_uses_actual_client_and_relay(monkeypatch
 
     epoch, ticket = 'a'*32, 'b'*32
     operation = 'targets' if case == 'other_operation' else 'session'
-    payload = dict(epoch=epoch, action='exit', ticket=ticket) if operation == 'session' else dict(epoch=epoch, name='Fixture')
+    payload = dict(epoch=epoch, name='Fixture')
+    if operation == 'session':
+        payload['action'] = action
+        if action != 'view':
+            payload.pop('name')
+            payload['ticket'] = ticket
     data = json.dumps(payload).encode()
     base = dict(contract=mobile_input.CONTRACT, epoch=epoch)
     value = dict(base, ok=False, error='Approval is waiting.', stopped=False)
+    if action == 'view':
+        control = dict(value=None, action=None, reason='', observation='', options=[], unavailable={})
+        value = dict(base, ok=True, controls=dict(computer_use=dict(control), browser_use=dict(control)),
+                     can_exit=True, ticket=ticket, managed_launch=False)
+        if case == 'view_no_ticket':
+            value.update(can_exit=False, ticket=None)
+        elif case == 'view_refused':
+            value = dict(base, ok=False, error='Could not verify the session in Telemetry')
     if case == 'exited':
         value = dict(base, ok=True, result='exited', stopped=True)
     elif case == 'booked':
         value = dict(base, ok=True, result='booked', stopped=False)
     elif case == 'schema':
-        value = dict(base, ok=True, stopped=False, error='synthetic-private-marker')
+        if action == 'view':
+            value['ticket'] = 'synthetic-private-marker'
+        else:
+            value = dict(base, ok=True, stopped=False, error='synthetic-private-marker')
     elif case == 'epoch_reply':
         value['epoch'] = 'c'*32
+    elif case == 'adapter_unavailable':
+        value = dict(error='input_unavailable')
     wire = b'{' if case == 'json' else json.dumps(value).encode()
     calls = []
 
     class Response:
-        status = 403 if case == 'denied' else 200
+        status = 403 if case == 'denied' else 503 if case == 'adapter_unavailable' else 200
         headers = Message()
         for key, content in [('Content-Type','application/json'), ('Cache-Control','no-store'),
                              ('Content-Length',str(len(wire)))]:
@@ -1620,7 +1661,13 @@ def test_session_failure_classification_uses_actual_client_and_relay(monkeypatch
             expected['session_failure'] = reason
         assert result == expected
     assert len(calls) == sent
-    assert b'synthetic-private-marker' not in body and b'owner@example.test' not in body and ticket.encode() not in body
+    assert b'synthetic-private-marker' not in body and b'owner@example.test' not in body
+    if action == 'view':
+        assert all(call['action'] == 'view' and call['name'] == 'Fixture' and 'ticket' not in call for call in calls)
+        if expected_status != 200:
+            assert 'ticket' not in result
+    if action != 'view' or case != 'view_ready':
+        assert ticket.encode() not in body
 
 
 @pytest.mark.parametrize('managed', [False, True])
