@@ -34,6 +34,45 @@ def test_review_cannot_be_replayed_or_moved_to_another_session(monkeypatch):
         review("Fixture", False)
 
 
+def test_native_review_lifetime_is_bound_to_the_same_resume_generation(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(server, "_APPROVAL_REVIEWS", {})
+    clock = [10.0]
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    state = dict(agent_id=7, program="dsh", project_key="fixture", harness_state_dir="fixture")
+    document = dict(cwd="fixture", resume_attempt_at=1)
+    permission = dict(history_session_id="fixture", previous_approval="danger-full-access",
+                      approval_mode="workspace-write")
+    assert server._valid_permission_request(permission)
+
+    def issue():
+        return {**permission, **server._approval_review("Fixture", state, document, permission, True)}
+
+    def take(request, *, record=document):
+        return server._approval_review("Fixture", dict(state), record, request, False)
+
+    first, expiring = issue(), issue()
+    assert first["review"] != expiring["review"]
+    clock[0] = 99.999
+    # A review must remain usable for the same bound identity until its expiry.
+    assert take(first, record={**document, "display_label": "new label"}) == {}
+    with pytest.raises(ValueError, match="Approval review expired or the session changed"):
+        take(first)
+    clock[0] = 100.0
+    with pytest.raises(ValueError, match="Approval review expired or the session changed"):
+        take(expiring)
+
+    clock[0] = 101.0
+    changed = issue()
+    # The same name and SID do not authorize a different resume attempt.
+    with pytest.raises(ValueError, match="Approval review expired or the session changed"):
+        take(changed, record={**document, "resume_attempt_at": 2})
+    with pytest.raises(ValueError, match="Approval review expired or the session changed"):
+        take(changed)
+    assert server._APPROVAL_REVIEWS == {}
+
+
 def test_dsh_approval_panel_never_receives_exit_as_an_answer(monkeypatch):
     from pathlib import Path
     from _exit_terminal import ExitTerminal
