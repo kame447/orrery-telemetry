@@ -248,6 +248,44 @@ def test_a_changed_registration_needs_a_restart_and_a_new_request(adapter, dashb
     assert adapter.call('orrery_spawn_preview', {**PREVIEW, 'idempotency_key': 'two'})['model'] == 'claude-opus-5-5'
 
 
+def test_account_only_registration_change_needs_a_new_request(adapter, dashboard):
+    registered = {'provider': 'codex', 'model': 'gpt-5.6-sol', 'codex_account': 'lab'}
+    register(adapter.profile, dashboard.folder, **registered)
+    adapter.gateway = adapter.start()
+    authority = adapter.call('orrery_status', {})['spawn_authority']
+    preview = adapter.call('orrery_spawn_preview', PREVIEW)
+    key = digest(PREVIEW['idempotency_key'])
+    old = adapter.gateway.spawn._record(key)
+    status = adapter.call('orrery_spawn_status', {'idempotency_key': 'one'})
+    assert preview['status'] == 'previewed' and authority['launches'][1]['launch'] == PREVIEW['launch']
+    assert status == {k: v for k, v in preview.items() if k != 'task'}
+    checked = {'dir': dashboard.folder, **registered, 'task': TASK, 'standalone': True,
+               'require_spawn_root': True, 'dry_run': True}
+    assert dashboard.posts == [checked]
+    assert old['binding'] == adapter.gateway.spawn.binding and old['state'] == 'previewed'
+
+    revised = {**registered, 'codex_account': 'fixture-next'}
+    register(adapter.profile, dashboard.folder, **revised)
+    assert adapter.call('orrery_spawn_status', {'idempotency_key': 'one'}) == status
+    assert adapter.call('orrery_spawn_preview', {**PREVIEW, 'idempotency_key': 'two'})['error']['code'] == 'spawn_configuration_changed'
+    assert dashboard.posts == [checked]
+
+    adapter.gateway = adapter.start()
+    assert adapter.call('orrery_status', {})['spawn_authority'] == authority
+    assert adapter.call('orrery_spawn_status', {'idempotency_key': 'one'})['error']['code'] == 'spawn_binding_changed'
+    assert adapter.call('orrery_spawn_preview', PREVIEW)['error']['code'] == 'spawn_binding_changed'
+    assert dashboard.posts == [checked] and adapter.gateway.spawn.state.read(key) == old
+
+    fresh = adapter.call('orrery_spawn_preview', {**PREVIEW, 'idempotency_key': 'two'})
+    new = adapter.gateway.spawn._record(digest('two'))
+    assert fresh['status'] == 'previewed' and new['envelope'] == old['envelope']
+    assert new['binding'] == adapter.gateway.spawn.binding != old['binding']
+    assert new['preview_id'] != old['preview_id'] and new['state'] == 'previewed'
+    assert adapter.gateway.spawn.state.read(key) == old
+    assert dashboard.posts == [checked, {**checked, 'codex_account': revised['codex_account']}]
+    assert dashboard.launched == dashboard.approved == []
+
+
 @pytest.mark.parametrize('content', [
     {'kind': 'orrery-mcp-spawn-v2'}, {'launches': {}}, {'launches': []}, {'more': 1}, {'launches': {'review': 'claude'}},
     {'launches': {'Bad name': {'dir': '/', 'provider': 'claude', 'model': 'm'}}}, {'launches': {'review': {'dir': '/', 'provider': 'claude', 'model': ''}}},

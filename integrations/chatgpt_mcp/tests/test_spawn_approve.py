@@ -14,8 +14,8 @@ import time
 import pytest
 
 from orrery_chatgpt_mcp.message_requests import digest
-from orrery_chatgpt_mcp.spawn_approve import marked, visible
-from orrery_chatgpt_mcp.spawn_requests import SpawnRequests
+from orrery_chatgpt_mcp.spawn_approve import Approval, marked, visible
+from orrery_chatgpt_mcp.spawn_requests import NOTE, SpawnRequests
 from test_spawn_requests import PREVIEW, TASK, adapter, dashboard, register  # noqa: F401
 
 SOURCE = str(Path(__file__).resolve().parents[1] / 'src')
@@ -120,6 +120,45 @@ def test_the_person_reads_the_whole_request_and_starts_one_agent(adapter, dashbo
     assert '差分を確認する' in window.read(asked=True)
     window.type('\n')
     assert window.finish() == ('\nNot started.\n', 0)
+
+
+def test_registered_named_codex_preview_keeps_private_account_data_local(adapter, dashboard, monkeypatch):  # noqa: F811
+    register(adapter.profile, dashboard.folder, provider='codex', model='gpt-5.6-sol', codex_account='lab')
+    adapter.gateway = adapter.start()
+    private_home = 'synthetic-named-home-not-public'
+    private_email = 'synthetic-named-account@example.test'
+    dashboard.answer.update(launcher_env={'CODEX_HOME': private_home,
+                                         'AGENTSTACK_NAMED_CODEX_HOME': private_home,
+                                         'AGENTSTACK_NAMED_CODEX_ID': 'lab'}, expected_email=private_email)
+
+    # An app cannot replace the operator's registered account.
+    denied = adapter.call('orrery_spawn_preview', {**PREVIEW, 'codex_account': 'personal'})
+    assert denied['error']['code'] == 'invalid_arguments' and dashboard.posts == []
+    preview = adapter.call('orrery_spawn_preview', PREVIEW)
+    assert preview == {'status': 'previewed', 'launch': 'review', 'provider': 'codex', 'model': 'gpt-5.6-sol',
+                       'expires_at': preview['expires_at'], 'task': TASK, 'note': NOTE}
+    assert adapter.call('orrery_spawn_status', {'idempotency_key': PREVIEW['idempotency_key']}) == {
+        k: v for k, v in preview.items() if k != 'task'}
+    checked = {'dir': dashboard.folder, 'provider': 'codex', 'model': 'gpt-5.6-sol',
+               'codex_account': 'lab', 'task': TASK, 'standalone': True, 'require_spawn_root': True, 'dry_run': True}
+    assert dashboard.posts == [checked]
+    assert all(private_home not in reply and private_email not in reply for reply in adapter.replies)
+
+    # Inspect the human-facing fields without sending or approving the recorded request.
+    approval = Approval(adapter.profile, adapter.config.state_dir, adapter.gateway.spawn.dashboard)
+    record = adapter.gateway.spawn._record(digest(PREVIEW['idempotency_key']))
+    expected = {**checked, 'async': True, 'dry_run': False}
+    assert approval.body(record) == expected
+    monkeypatch.setattr(os, 'get_terminal_size', lambda: os.terminal_size((80, 24)))
+    shown = approval.shown(record)
+    fields = shown.partition('  task:\n')[0].splitlines()[2:]
+    assert '  codex_account: "lab"' in fields
+    assert sorted(fields) == sorted(visible(f'  {name}: {json.dumps(value, ensure_ascii=False)}')
+                                    for name, value in expected.items() if name != 'task')
+    assert private_home not in shown and private_email not in shown
+    assert approval.binding == record['binding']
+    assert dashboard.posts == [checked]
+    assert dashboard.launched == dashboard.approved == []
 
 
 def test_the_length_of_a_long_task_is_shown_next_to_the_question(adapter, terminal):  # noqa: F811
