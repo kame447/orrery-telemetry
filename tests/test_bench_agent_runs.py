@@ -279,6 +279,29 @@ def test_codex_invalid_last_cache_write_is_missing(tmp_path, written, expected):
     assert val(run, "tokens.cache_write") == expected
 
 
+@pytest.mark.parametrize("field,metric", [
+    ("cached_input_tokens", "tokens.cache_read"),
+    ("reasoning_output_tokens", "tokens.reasoning"),
+])
+@pytest.mark.parametrize("invalid", [-1, True, "100"])
+def test_codex_invalid_last_other_usage_is_missing(tmp_path, field, metric, invalid):
+    total = dict(usage_codex(1000, 400, 50, 100), reasoning_output_tokens=10)
+    last = {**total, field: invalid}
+    run = one(codex_run(tmp_path, records=[codex_token(7, total, last)]), tmp_path)
+    assert val(run, "model_requests") == (1, None)
+    assert val(run, "tokens.cumulative_input") == (1000, None)
+    assert val(run, "tokens.max_context") == (1000, None)
+    assert val(run, "tokens.output") == (50, None)
+    assert val(run, "tokens.cache_write") == (100, None)
+    assert val(run, metric) == (None, "missing")
+    if field == "cached_input_tokens":
+        assert val(run, "tokens.reasoning") == (10, None)
+        assert val(run, "tokens.uncached_input") == (None, "missing")
+    else:
+        assert val(run, "tokens.cache_read") == (400, None)
+        assert val(run, "tokens.uncached_input") == (500, None)
+
+
 def test_codex_derives_request_from_cumulative_when_last_usage_missing(tmp_path):
     body = [codex_token(7, usage_codex(1000, 400, 50), {}), codex_token(9, usage_codex(2200, 1000, 90), {})]
     run = one(codex_run(tmp_path, body), tmp_path)
