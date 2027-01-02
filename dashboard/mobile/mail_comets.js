@@ -44,9 +44,26 @@ class Deliveries{
   const local=new Map();
   for(const event of (localEvents||[])){
    const pair=Deliveries.base(event?.source)+'\0'+Deliveries.base(event?.target);
-   if(!local.has(pair))local.set(pair,new Set());
-   local.get(pair).add(Number(event?.event_at)||0);
+   if(!local.has(pair))local.set(pair,[]);
+   local.get(pair).push(event);
   }
+  let machineAliases=null;
+  const knownMachine=name=>{
+   const raw=String(name||''),at=raw.indexOf('@');
+   if(at<=0||at===raw.length-1||at!==raw.lastIndexOf('@'))return null;
+   if(machineAliases===null){
+    machineAliases=new Map();
+    for(const machine of machines){
+     if(!machine)continue;
+     const id=typeof machine.id==='string'&&machine.id?machine.id:null;
+     const aliases=new Set([machine.slug,machine.name,machine.peer_id].filter(label=>
+      typeof label==='string').map(label=>label.toLowerCase()));
+     for(const alias of aliases)machineAliases.set(alias,machineAliases.has(alias)?null:id);
+    }
+   }
+   return machineAliases.get(raw.slice(at+1).toLowerCase())??null;
+  };
+  const compatible=(left,right)=>left===null||right===null||left===right;
   const outgoing=[];
   for(const message of delivered){
    const key=this.peerKey(message);
@@ -57,8 +74,15 @@ class Deliveries{
    if(!source||!target||source===target)continue;
    // A local delivery that already played from this machine's own timeline
    // must not play twice. The same Mail is present in both sources.
-   const times=local.get(Deliveries.base(source)+'\0'+Deliveries.base(target));
-   if(times&&[...times].some(stamp=>Math.abs(stamp-at)<=2))continue;
+   const echoes=local.get(Deliveries.base(source)+'\0'+Deliveries.base(target));
+   let sourceId,targetId;
+   if(echoes&&echoes.some(event=>{
+    if(!(Math.abs((Number(event?.event_at)||0)-at)<=2))return false;
+    if(sourceId===undefined)sourceId=knownMachine(source);
+    if(!compatible(knownMachine(event?.source),sourceId))return false;
+    if(targetId===undefined)targetId=knownMachine(target);
+    return compatible(knownMachine(event?.target),targetId);
+   }))continue;
    outgoing.push({key:'peer:'+key,source,target,kind:'to',event_at:at,count:1,
     subject:typeof message.subject==='string'?message.subject:'',importance:message.importance,_peer:true});
   }

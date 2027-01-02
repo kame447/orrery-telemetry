@@ -61,6 +61,106 @@ console.log(JSON.stringify([first,next,repeat,duplicate,hidden]));
                  event_at=101,count=1,subject='two',_peer=True)], [], [], []]
 
 
+def test_peer_echo_only_suppresses_compatible_machine_parties():
+    rows = node("""
+const machines=[
+ {id:'m-local',slug:'local',name:'Local'},
+ {id:'m-b',slug:'host-b',name:'Lab',peer_id:'shared'},
+ {id:'m-c',slug:'host-c',name:'Other',peer_id:'shared'}];
+const snap=messages=>({configured:true,machines,agents:[],messages});
+const message=(id,at)=>({id,delivery_state:'delivered',shareable:true,subject:'fixture',created_ts:at,
+ sender_party:{name:'Alpha',machine_id:'m-b',isLocal:false},
+ recipients:[{name:'Beta',machine_id:'m-b',isLocal:false}]});
+const cases=[
+ ['same-qualified','Alpha@host-b','Beta@host-b',102],
+ ['other-machine','Alpha@host-c','Beta@host-c',102],
+ ['mixed-other-target','Alpha@host-b','Beta@host-c',102],
+ ['mixed-other-source','Alpha@host-c','Beta@host-b',102],
+ ['source-other-target-bare','Alpha@host-c','Beta',102],
+ ['target-other-source-bare','Alpha','Beta@host-c',102],
+ ['target-other-source-unknown','Alpha@missing','Beta@host-c',102],
+ ['multi-at','Alpha@junk@host-c','Beta@host-b',102],
+ ['same-alias','Alpha@LAB','Beta@Lab',102],
+ ['unknown-legacy','Alpha@missing','Beta@missing',102],
+ ['bare','Alpha','Beta',102],
+ ['far','Alpha@host-b','Beta@host-b',105],
+ ['no-match','Gamma@host-b','Beta@host-b',102],
+ ['ambiguous-alias','Alpha@shared','Beta@shared',102],
+];
+cases.push(['malformed-unrelated','Alpha@host-c','Beta@host-b',102],
+ ['peer-source-bare','Alpha','Beta@host-c',102],['peer-target-bare','Alpha@host-c','Beta',102],
+ ['same-row-duplicate-label','Alpha@host-c','Beta@host-b',102],
+ ['duplicate-machine-row','Alpha@host-c','Beta@host-b',102],
+ ['invalid-matching','Alpha@host-c','Beta@host-b',102],
+ ['canonical-alias-collision','Alpha@host-c','Beta@host-b',102],
+ ['invalid-only','Alpha@bad','Beta@host-b',102],
+ ['exactly-two','Alpha@host-b','Beta@host-b',104],
+ ['nan-time','Alpha@host-b','Beta@host-b',Infinity]);
+const rows=cases.map(([name,source,target,event_at])=>{
+ const d=new Deliveries(),base=message('old',100),fresh=message('new',102);
+ if(name==='peer-source-bare')for(const row of [base,fresh])row.sender_party={name:'Alpha',machine_id:'m-local',isLocal:true};
+ if(name==='peer-target-bare')for(const row of [base,fresh])row.recipients=[{name:'Beta',machine_id:'m-local',isLocal:true}];
+ if(name==='nan-time')fresh.created_ts=Infinity;
+ const make=messages=>{
+  let list=machines;
+  if(name==='malformed-unrelated')list=[...machines,{id:null,slug:'unrelated'}];
+  if(name==='same-row-duplicate-label')list=machines.map(m=>m.id==='m-b'?{...m,name:'HOST-B',peer_id:'host-b'}:m);
+  if(name==='duplicate-machine-row')list=[...machines,machines[2]];
+  if(name==='invalid-matching')list=[...machines,{id:null,slug:'host-c'}];
+  if(name==='canonical-alias-collision')list=machines.map(m=>m.id==='m-c'?{...m,name:'host-b'}:m);
+  if(name==='invalid-only')list=[...machines,{id:null,slug:'bad'}];
+  return {...snap(messages),machines:list};
+ };
+ const first=d.observePeers(make([base]),true,[]);
+ const local=[{source,target,event_at}],next=d.observePeers(make([base,fresh]),true,local);
+ const repeat=d.observePeers(make([base,fresh]),true,local);
+ return [name,first,next,repeat];
+});
+console.log(JSON.stringify(rows));
+""")
+    assert [row[0] for row in rows] == [
+        'same-qualified', 'other-machine', 'mixed-other-target', 'mixed-other-source',
+        'source-other-target-bare', 'target-other-source-bare', 'target-other-source-unknown',
+        'multi-at', 'same-alias', 'unknown-legacy', 'bare', 'far', 'no-match', 'ambiguous-alias',
+        'malformed-unrelated', 'peer-source-bare', 'peer-target-bare',
+        'same-row-duplicate-label', 'duplicate-machine-row', 'invalid-matching',
+        'canonical-alias-collision', 'invalid-only', 'exactly-two', 'nan-time',
+    ]
+    keep = {
+        'other-machine', 'mixed-other-target', 'mixed-other-source', 'source-other-target-bare',
+        'target-other-source-bare', 'target-other-source-unknown', 'far', 'no-match',
+        'malformed-unrelated', 'peer-source-bare', 'peer-target-bare',
+        'same-row-duplicate-label', 'nan-time',
+    }
+    for name, first, new_events, repeat in rows:
+        assert first == repeat == []
+        if name not in keep:
+            assert new_events == [], name
+            continue
+        source = 'Alpha' if name == 'peer-source-bare' else 'Alpha@host-b'
+        target = 'Beta' if name == 'peer-target-bare' else 'Beta@host-b'
+        at = None if name == 'nan-time' else 102  # JSON serializes Infinity as null.
+        assert new_events == [dict(key='peer:new', source=source, target=target, kind='to',
+                                   event_at=at, count=1, subject='fixture', _peer=True)], name
+
+
+def test_peer_echo_aliases_are_rebuilt_when_names_change_with_same_scope():
+    assert node("""
+const d=new Deliveries();
+const create=(messages,rename=false)=>({configured:true,machines:[
+{id:'m-b',slug:'host-b',name:rename?'Moved':'Lab'},
+{id:'m-c',slug:'host-c',name:rename?'Lab':'Other'}],agents:[],messages});
+const m=(id,at)=>({id,delivery_state:'delivered',created_ts:at,subject:'fixture',
+ sender_party:{name:'Alpha',machine_id:'m-b'},recipients:[{name:'Beta',machine_id:'m-b'}]});
+const old=m('old',100),f=m('first',102),s=m('second',104);
+const base=d.observePeers(create([old]),true,[]);
+const r1=d.observePeers(create([old,f]),true,[{source:'Alpha@Lab',target:'Beta@host-b',event_at:102}]);
+const r2=d.observePeers(create([old,f,s],true),true,[{source:'Alpha@Lab',target:'Beta@host-b',event_at:104}]);
+const rows=[base,r1,r2];
+console.log(JSON.stringify(rows.map(keys)));
+""") == [[], [], ['peer:second']]
+
+
 def test_peer_message_parties_fall_back_to_qualified_machine_names():
     assert node("""
 const d=new Deliveries();
