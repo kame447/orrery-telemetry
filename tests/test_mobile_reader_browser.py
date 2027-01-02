@@ -1236,6 +1236,40 @@ def test_markdown_copy_safe_links_and_shell(phone):
     assert js("document.querySelectorAll('.conversation-shell').length===1&&document.querySelector('.conversation-shell').innerText.includes('SHELL')&&document.querySelector('.conversation-shell').innerText.includes('done')")
 
 
+def test_reader_single_inline_arrow_keeps_source_and_code_literal(phone):
+    _, js, wait, state = phone
+    arrow = r'$\rightarrow$'
+    unsupported = r'$$\rightarrow$$'
+    html = '<script>window.arrowFixture=1</script> <img src=x onerror=alert(1)>'
+    destination = 'https://example.test/' + arrow
+    source = '\n\n'.join(['前'+arrow+'後', unsupported, '`'+arrow+'`',
+                          '[safe]('+destination+')', html+' '+arrow, '```tex\n'+arrow+'\n```'])
+    before = len(state['calls'])
+    state['events'].extend([
+        dict(id='arrow-reply', kind='text', role='assistant', text=source, ts='', truncated=False),
+        dict(id='arrow-user', kind='text', role='user', text=arrow, ts='', truncated=False),
+    ])
+    js("document.dispatchEvent(new Event('visibilitychange'))")
+    row = '[data-id=arrow-reply]'
+    body = row + ' .conversation-text'
+    wait(f"Boolean(document.querySelector('{body} pre code'))&&Boolean(document.querySelector('[data-id=arrow-user] .conversation-text'))", 8)
+    assert js(f"[...document.querySelectorAll('{body} > p')].map(p=>p.textContent)") == [
+        '前→後', unsupported, arrow, 'safe', html+' →']
+    assert js(f"document.querySelector('{body} p code').textContent") == arrow
+    assert js(f"document.querySelector('{body} pre code').textContent") == arrow+'\n'
+    assert js(f"document.querySelector('{body} a[href^=https]').href") == js('new URL('+json.dumps(destination)+').href')
+    assert js(f"document.querySelector('{body} script,{body} img')===null&&window.arrowFixture===undefined")
+    assert js("document.querySelector('[data-id=arrow-user] .conversation-text').textContent") == arrow
+    js("window.arrowCopied=null;Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async t=>{window.arrowCopied=t}}})")
+    js(f"document.querySelector('{body} .conversation-code-copy').click()")
+    wait('arrowCopied!==null')
+    assert js('arrowCopied') == arrow+'\n'
+    js(f"arrowCopied=null;document.querySelector('{row} .conversation-reply-copy button').click()")
+    wait('arrowCopied!==null')
+    assert js('arrowCopied') == source
+    assert not [op for op,_ in state['calls'][before:] if op in ('prepare','commit','keys','queue','interrupt')]
+
+
 def test_markdown_table_copy_status_leaves_the_line_and_border_uncovered(phone):
     _, js, wait, state = phone
     state['events'].append(dict(id='table-status', kind='text', role='assistant', ts='',

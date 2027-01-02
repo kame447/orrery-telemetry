@@ -1,16 +1,17 @@
 # Bundled Markdown renderer
 
-`conversation_markdown.js` is from `gyroid-eth/orrery`,
-`bridge/conversation_markdown.js` at commit `5dd166ab`, under the
+`conversation_markdown.js` is from `kame447/orrery`,
+`bridge/conversation_markdown.js` at commit `3874bba230e099252e9233692f6b1654b911254b`
+(a source-only fork of `gyroid-eth/orrery` commit `5dd166ab13f7badd27c247cd6836df6210d1f136`), under the
 Apache License 2.0 with the "Commons Clause" License Condition v1.0 (Copyright © 2026 gyroid).
 The first line records provenance; every byte after that line is unchanged.
 Mobile styling and integration belong in `mobile.css` and `conversation.js`.
 Do not edit the bundled parser independently.
 
-To update, replace the body from the upstream file, update its commit in the
-first line and here, then update the pinned SHA-256 in
+To update, replace the body from the reviewed source file, update its repository
+and commit in the first line and here, then update the pinned SHA-256 in
 `tests/test_mobile_markdown_source.py`. Run the source comparison with
-`ORRERY_MARKDOWN_SOURCE` pointing to the upstream `bridge/conversation_markdown.js`:
+`ORRERY_MARKDOWN_SOURCE` pointing to that exact `bridge/conversation_markdown.js`:
 
 ```sh
 PYTHONPATH=. .venv/bin/python -m pytest -q tests/test_mobile_markdown_source.py
@@ -24,7 +25,7 @@ HTTP(S) image targets become links. An absolute path in an assistant reply
 becomes a link only after the cockpit's existing path probe; tapping it opens
 the same preview as the PC cockpit (Markdown, text or image).
 
-`conversation_document.js` is adapted from `bridge/conversation_document.js` from the same repository.
+`conversation_document.js` is adapted from `bridge/conversation_document.js` in upstream `gyroid-eth/orrery`.
 Its source blob is `ef45204268b738d38ef30e1fc82ff750927cf0e6`. Preserve the phone’s onComment callback, selection range and speaker placement when updating.
 The helper shares link activation, headings, media elements and reading position.
 It needs `conversation_document_quote.js`, a copy of the upstream file of the same name
