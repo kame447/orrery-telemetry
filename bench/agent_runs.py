@@ -809,10 +809,20 @@ def analyze_run(run, *, home, max_bytes=MAX_BYTES):
         collected, scope, harness, path, sid, max_bytes, result["warnings"], result)
     for name, why in run["invalid_metrics"].items():  # operator-declared: measurement known to be unusable
         hit = False
-        for node in (metrics, result["total_including_subagents"]):
-            if isinstance(node, dict) and name in node:
-                node[name] = {"value": None, "reason": "invalid", "detail": why}
-                hit = True
+        if name.startswith("tokens."):
+            field = name[len("tokens."):]
+            if field in TOKEN_FIELDS and "." not in field:
+                for node in (metrics, result["total_including_subagents"]):
+                    if isinstance(node, dict):
+                        tokens = node.get("tokens")
+                        if isinstance(tokens, dict) and field in tokens:
+                            tokens[field] = {"value": None, "reason": "invalid", "detail": why}
+                            hit = True
+        else:
+            for node in (metrics, result["total_including_subagents"]):
+                if isinstance(node, dict) and name in node:
+                    node[name] = {"value": None, "reason": "invalid", "detail": why}
+                    hit = True
         if not hit:
             result["warnings"].append(f"invalid_metrics names an unknown metric: {name[:40]}")
     return result

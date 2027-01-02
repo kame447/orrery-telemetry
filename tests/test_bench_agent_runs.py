@@ -697,6 +697,49 @@ def test_work_start_source_and_operator_invalid_metrics(tmp_path):
     assert bad["binding"]["status"] == "invalid"
 
 
+def test_operator_invalid_token_metrics_are_excluded_from_groups_and_pairs(tmp_path):
+    def build(label, rid, cached, written, pair_id, invalid=None):
+        usage = usage_codex(1000, cached, 50, written)
+        records = [codex_token(7, usage, usage)]
+        return codex_run(tmp_path, records, sid=f"fixture-{rid}", run_id=rid,
+                         condition=label, pair_id=pair_id, execution_mode="seq_AB",
+                         invalid_metrics=invalid or {})
+
+    flagged = {
+        "tokens.cache_write": "write not observed",
+        "tokens.cache_read": "read not observed",
+        "tokens.nope": "unknown",
+        "tokens.cache_write.value": "not a metric",
+    }
+    result = analyze([
+        build("A", "a1", 400, 0, "p1", flagged),
+        build("A", "a2", 300, 100, "p2"),
+        build("B", "b1", 500, 50, "p1"),
+    ], tmp_path)
+    run = next(r for r in result["runs"] if r["run_id"] == "a1")
+    for scope in (run["metrics"], run["total_including_subagents"]):
+        for field in ("cache_write", "cache_read"):
+            assert scope["tokens"][field] == {
+                "value": None, "reason": "invalid", "detail": flagged[f"tokens.{field}"]}
+        assert scope["tokens"]["uncached_input"] == {"value": 600, "reason": None}
+        assert scope["tokens"]["cumulative_input"] == {"value": 1000, "reason": None}
+        assert scope["tokens"]["max_context"] == {"value": 1000, "reason": None}
+        assert scope["tokens"]["output"] == {"value": 50, "reason": None}
+        assert scope["model_requests"] == {"value": 1, "reason": None}
+    assert sorted(w for w in run["warnings"] if w.startswith("invalid_metrics names")) == [
+        "invalid_metrics names an unknown metric: tokens.cache_write.value",
+        "invalid_metrics names an unknown metric: tokens.nope"]
+
+    group = next(g for g in result["groups"] if g["condition"] == "A")["metrics"]
+    assert group["tokens.cache_write"] == {"n": 1, "median": 100, "min": 100, "max": 100}
+    assert group["tokens.cache_read"] == {"n": 1, "median": 300, "min": 300, "max": 300}
+    assert group["tokens.uncached_input"]["n"] == group["tokens.cumulative_input"]["n"] == 2
+    pair = next(p for p in result["pairs"]["items"] if p["pair_id"] == "p1")["deltas"]
+    assert pair["tokens.cache_write"] is None and pair["tokens.cache_read"] is None
+    assert pair["tokens.cumulative_input"] == 0 and pair["tokens.uncached_input"] == -150
+    assert pair["model_requests"] == 0
+
+
 def test_codex_cache_write_is_passed_through(tmp_path):
     records = [{"type": "event_msg", "timestamp": ts(4), "payload": {"type": "task_started"}},
                codex_token(7, usage_codex(1000, 400, 50, 100), usage_codex(1000, 400, 50, 100))]
