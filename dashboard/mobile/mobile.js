@@ -1383,6 +1383,7 @@ async function poll(){
   }else{
    retryCount=0;refreshCount=0;fastRefresh=false;
   }
+  if(document.hidden)return;
   noteUiVersion(data.ui_version);
   render(data);
   if(switched.size)nextDelay=2000;
