@@ -224,7 +224,7 @@
     measure ??= document.createElement('canvas').getContext('2d');
     const style = grid.ownerDocument.defaultView.getComputedStyle(values[0]);
     measure.font = style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily;
-    const width = Math.max(...values.map(b => measure.measureText(b.textContent).width));
+    const width = Math.max(...[...new Set(values.map(b => b.textContent))].map(t => measure.measureText(t).width));
     const count = values.length;
     const fits = n => width*n+12*(n-1) <= grid.clientWidth+1;
     const columns = fits(count) ? count : count>=5 && fits(3) ? 3 : count>=4 && count%2===0 && fits(2) ? 2 : 1;

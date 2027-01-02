@@ -125,6 +125,31 @@ def test_usage_card_keeps_unavailable_readings_inside_phone_width(phone):
           && entries.length===4 && entries[0].height>0
           && entries.every(entry => entry.right <= strip.right && entry.bottom <= strip.bottom);
     })()""")
+    result = js("""(() => {
+        const grid = document.querySelector('[data-home=info] .provider-grid');
+        window.OrreryUsage.summary(grid); // Establish the same visible layout before measuring again.
+        const readings = () => [...grid.querySelectorAll('b')].map(node => node.textContent);
+        const initial = {width:grid.clientWidth, texts:readings(), columns:grid.dataset.columns,
+            twoRows:grid.classList.contains('two-rows'), style:grid.style.getPropertyValue('--columns')};
+        const prototype = CanvasRenderingContext2D.prototype;
+        const descriptor = Object.getOwnPropertyDescriptor(prototype, 'measureText');
+        const calls = [];
+        try {
+            Object.defineProperty(prototype, 'measureText', {...descriptor, value:function(text) {
+                calls.push(text);
+                return descriptor.value.call(this, text);
+            }});
+            window.OrreryUsage.summary(grid);
+        } finally {
+            Object.defineProperty(prototype, 'measureText', descriptor);
+        }
+        return {calls, visible:initial.width>0, before:initial.texts, after:readings(),
+            columnsSame:grid.dataset.columns===initial.columns,
+            twoRowsSame:grid.classList.contains('two-rows')===initial.twoRows,
+            styleSame:grid.style.getPropertyValue('--columns')===initial.style};
+    })()""")
+    assert result == dict(calls=['—'], visible=True, before=['—']*4, after=['—']*4,
+                          columnsSame=True, twoRowsSame=True, styleSame=True)
 
 
 def test_usage_shows_no_row_for_a_provider_outside_the_telemetry_set(phone):
