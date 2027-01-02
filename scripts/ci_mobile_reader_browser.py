@@ -27,6 +27,10 @@ NODE_IDS = (
     "tests/test_mcp_node_reader_ui.py::test_mcp_node_opens_read_only_mail_and_ordinary_nodes_keep_their_ui[legacy]",
     "tests/test_mcp_node_reader_ui.py::test_mcp_node_opens_read_only_mail_and_ordinary_nodes_keep_their_ui[mobile]",
     "tests/test_mcp_node_reader_ui.py::test_mobile_offline_history_remains_page_local_and_denial_clears_it",
+    "tests/test_mobile_reader_browser.py::test_history_only_terminal_access_recheck_requires_explicit_reopen[initial-unavailable]",
+    "tests/test_mobile_reader_browser.py::test_history_only_terminal_access_recheck_requires_explicit_reopen[policy-disabled]",
+    "tests/test_mobile_reader_browser.py::test_unparsed_review_offers_terminal_view_not_a_choice[awaiting-review]",
+    "tests/test_mobile_reader_browser.py::test_unparsed_review_offers_terminal_view_not_a_choice[ordinary-work]",
 )
 
 
