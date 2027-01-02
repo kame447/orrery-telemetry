@@ -571,6 +571,11 @@ def _find_chrome() -> str | None:
     configured = os.environ.get("AGENTSTACK_CHROME")
     if configured:
         return configured
+    configured = os.environ.get("ORRERY_TEST_BROWSER_BIN")
+    if configured:
+        if not Path(configured).is_file() or not os.access(configured, os.X_OK):
+            raise RuntimeError("ORRERY_TEST_BROWSER_BIN is not an executable file")
+        return configured
     homes = [Path.home()]
     try:
         pw_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
@@ -602,6 +607,55 @@ def _find_chrome() -> str | None:
         ]
     )
     return next((str(c) for c in candidates if c and Path(c).is_file()), None)
+
+
+@pytest.mark.parametrize("legacy", [None, "legacy-browser"], ids=["ci-override", "legacy-override"])
+def test_find_chrome_honors_explicit_browser_before_discovery(monkeypatch, legacy):
+    ci_browser = "/fixture/ci-browser"
+    monkeypatch.setenv("ORRERY_TEST_BROWSER_BIN", ci_browser)
+    if legacy is None:
+        monkeypatch.delenv("AGENTSTACK_CHROME", raising=False)
+    else:
+        monkeypatch.setenv("AGENTSTACK_CHROME", legacy)
+    with monkeypatch.context() as m:
+        m.setattr(Path, "home", lambda: pytest.fail("unexpected browser discovery"))
+        m.setattr(Path, "is_file", lambda path: path == Path(ci_browser))
+        m.setattr(os, "access", lambda path, mode: path == ci_browser and mode == os.X_OK)
+        assert _find_chrome() == (legacy or ci_browser)
+
+
+@pytest.mark.parametrize(
+    "is_file,executable", [(False, False), (True, False), (False, True)],
+    ids=["missing", "not-executable", "directory"],
+)
+def test_find_chrome_rejects_invalid_ci_override(monkeypatch, is_file, executable):
+    monkeypatch.delenv("AGENTSTACK_CHROME", raising=False)
+    monkeypatch.setenv("ORRERY_TEST_BROWSER_BIN", "/fixture/invalid-browser")
+    with monkeypatch.context() as m:
+        m.setattr(Path, "home", lambda: pytest.fail("unexpected browser discovery"))
+        m.setattr(Path, "is_file", lambda _path: is_file)
+        m.setattr(os, "access", lambda _path, _mode: executable)
+        with pytest.raises(RuntimeError, match="ORRERY_TEST_BROWSER_BIN is not an executable file"):
+            _find_chrome()
+
+
+@pytest.mark.parametrize("ci_override", [None, ""], ids=["unset", "empty"])
+def test_find_chrome_keeps_legacy_discovery_without_explicit_override(monkeypatch, ci_override):
+    monkeypatch.delenv("AGENTSTACK_CHROME", raising=False)
+    if ci_override is None:
+        monkeypatch.delenv("ORRERY_TEST_BROWSER_BIN", raising=False)
+    else:
+        monkeypatch.setenv("ORRERY_TEST_BROWSER_BIN", ci_override)
+    browser = str(Path("/fixture/chromium"))
+    with monkeypatch.context() as m:
+        m.setattr(Path, "home", lambda: Path("/fixture/home"))
+        m.setattr(pwd, "getpwuid", lambda _uid: pwd.struct_passwd(
+            ("fixture", "x", 1, 1, "", "/fixture/home", "")
+        ))
+        m.setattr(glob, "glob", lambda _pattern: [])
+        m.setattr(shutil, "which", lambda name: browser if name == "chromium" else None)
+        m.setattr(Path, "is_file", lambda path: path == Path(browser))
+        assert _find_chrome() == browser
 
 
 def _free_port() -> int:

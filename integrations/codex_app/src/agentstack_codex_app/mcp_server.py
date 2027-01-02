@@ -1427,6 +1427,8 @@ TOOL_DEFINITIONS = [
             "then pass the smallest ID received. Both ID bounds are exclusive. "
             "unread_only selects unread mail. unacked_only selects pending ACK requests. "
             "Both together require both conditions. read_ts and ack_ts are yours or null."
+            " For required notice-body fetch #N (exact header ID 1..9007199254740990), if both bounds exist, "
+            "use since_id=N-1, before_id=N+1, limit=1, include_bodies=true. Verify ID=N. If ID or bounds absent, use normal lookup."
         ),
         "inputSchema": _schema(
             {
