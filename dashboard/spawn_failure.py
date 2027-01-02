@@ -34,6 +34,15 @@ TEXTS = {
     "speed_not_declared": ("settings", "This model does not list that speed. Refresh and select again or omit the speed."),
     "speed_catalog_stale": ("settings", "The speed choices expired. Refresh and select the model and speed again."),
     "speed_catalog_unavailable": ("settings", "Speed choices are unavailable. Refresh the model list and select again."),
+    "named_codex_account_unregistered": ("settings", "The selected named Codex account is not registered."),
+    "named_codex_account_changed": ("settings", "The saved named Codex account changed before launch."),
+    "named_codex_account_required": ("settings", "The saved named Codex account must be retained."),
+    "named_codex_account_unverified": ("settings", "The selected named Codex account could not be verified."),
+    "named_codex_history_plugin_required": ("settings", "The ORRERY history plugin is missing or disabled in the selected Codex account."),
+    "named_codex_cli_missing": ("settings", "No usable Codex CLI was found for the selected named account."),
+    "named_codex_model_id_required": ("settings", "Choose an explicit Codex model ID for the named account."),
+    "named_codex_launch_unsupported": ("settings", "Named Codex accounts currently require a legacy Codex launch."),
+    "codex_effort_unrecognized": ("settings", "That Codex reasoning effort is unrecognized. Refresh model choices or clear Effort."),
     "server_url_changed": ("settings", "The connection changed. Refresh and select the model again."),
     "url_selection_required": ("settings", "The connection is missing. Refresh and select the model again."),
     "credential_item_missing": ("settings", "The keyring has no item for this connection. "
@@ -105,6 +114,21 @@ _PERSONAL_BROWSER_ERRORS = tuple(
                    "{app}'s DevTools did not respond ", "ORRERY could not check {app} on ")
 )
 
+# These preflight refusals precede a launcher invocation. Match complete fixed
+# sentences, not account names, paths or provider diagnostics.
+_CODEX_PREFLIGHT_ERRORS = {
+    "Named Codex account is not registered": "named_codex_account_unregistered",
+    "The saved named Codex account changed before launch.": "named_codex_account_changed",
+    "The saved named Codex account must be retained.": "named_codex_account_required",
+    "Named Codex account could not be verified": "named_codex_account_unverified",
+    "ORRERY history plugin missing or disabled in the selected Codex account. Install/enable it in that account and review /hooks before launching.": "named_codex_history_plugin_required",
+    "No usable Codex CLI was found for the selected Codex account": "named_codex_cli_missing",
+    "Choose an explicit Codex model ID for the named account": "named_codex_model_id_required",
+    "Named Codex accounts currently require a legacy Codex launch": "named_codex_launch_unsupported",
+    "unknown Codex reasoning effort": "codex_effort_unrecognized",
+}
+
+
 # Fixed prefixes of dashboard and launcher errors (never their free text).
 _ERROR_CODES = (
     (("remote parent requires", "remote parent machine "), "remote_parent_peer"),
@@ -166,6 +190,7 @@ _RESULT_ERROR_CODES = {
     "speed_not_declared": "speed_not_declared",
     "speed_catalog_stale": "speed_catalog_stale",
     "speed_catalog_unavailable": "speed_catalog_unavailable",
+    "named_codex_history_plugin_required": "named_codex_history_plugin_required",
 }
 
 
@@ -199,6 +224,8 @@ def from_log(text: str) -> dict | None:
 
 
 def _code_from_error(error: str) -> str:
+    if error in _CODEX_PREFLIGHT_ERRORS:
+        return _CODEX_PREFLIGHT_ERRORS[error]
     if error == "not_running":
         return "browser_setup"
     for prefixes, code in _ERROR_CODES:

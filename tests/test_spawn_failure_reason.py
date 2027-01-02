@@ -108,6 +108,67 @@ def test_directory_error_code_survives_unrecognized_error_text(error_code):
     assert spawn_failure.describe({"error_code": [error_code]})["code"] == "launcher_exit"
 
 
+@pytest.mark.parametrize(("error", "error_code", "code", "text"), [
+    pytest.param("Named Codex account is not registered", None, "named_codex_account_unregistered",
+                 "The selected named Codex account is not registered.", id="unregistered"),
+    pytest.param("The saved named Codex account changed before launch.", None, "named_codex_account_changed",
+                 "The saved named Codex account changed before launch.", id="changed-home"),
+    pytest.param("The saved named Codex account must be retained.", None, "named_codex_account_required",
+                 "The saved named Codex account must be retained.", id="retain-required"),
+    pytest.param("Named Codex account could not be verified", None, "named_codex_account_unverified",
+                 "The selected named Codex account could not be verified.", id="unverified-login"),
+    pytest.param("ORRERY history plugin missing or disabled in the selected Codex account. "
+                 "Install/enable it in that account and review /hooks before launching.", None,
+                 "named_codex_history_plugin_required",
+                 "The ORRERY history plugin is missing or disabled in the selected Codex account.", id="plugin-text"),
+    pytest.param(PRIVATE[0], "named_codex_history_plugin_required", "named_codex_history_plugin_required",
+                 "The ORRERY history plugin is missing or disabled in the selected Codex account.", id="plugin-code"),
+    pytest.param("No usable Codex CLI was found for the selected Codex account", None, "named_codex_cli_missing",
+                 "No usable Codex CLI was found for the selected named account.", id="cli-missing"),
+    pytest.param("Choose an explicit Codex model ID for the named account", None, "named_codex_model_id_required",
+                 "Choose an explicit Codex model ID for the named account.", id="explicit-model"),
+    pytest.param("Named Codex accounts currently require a legacy Codex launch", None, "named_codex_launch_unsupported",
+                 "Named Codex accounts currently require a legacy Codex launch.", id="unsupported-launch"),
+    pytest.param("unknown Codex reasoning effort", None, "codex_effort_unrecognized",
+                 "That Codex reasoning effort is unrecognized. Refresh model choices or clear Effort.", id="unknown-effort"),
+    pytest.param(PRIVATE[0], "speed_catalog_unavailable", "speed_catalog_unavailable",
+                 "Speed choices are unavailable. Refresh the model list and select again.", id="speed-unavailable-control"),
+    pytest.param(PRIVATE[0], "speed_catalog_stale", "speed_catalog_stale",
+                 "The speed choices expired. Refresh and select the model and speed again.", id="speed-stale-control"),
+])
+def test_codex_preflight_failures_keep_their_fixed_public_settings_reason(error, error_code, code, text):
+    # No launch, account lookup or credential is needed to classify the failure.
+    response = {"ok": False, "error": error, "detail": " ".join(PRIVATE)}
+    if error_code is not None:
+        response["error_code"] = error_code
+    result = server._spawn_failure_noted("FixtureCurie", "codex", response)
+    assert result["error"] == error and result["detail"] == response["detail"]
+    failure = result["failure"]
+    assert (failure["code"], failure["stage"], failure["text"]) == (code, "settings", text)
+    assert failure["registration_retained"] is False and failure["cleanup_incomplete"] is False
+    assert spawn_failure.public(failure) == failure
+    assert spawn_failure.LOG_HINT not in failure["text"]
+    _assert_private_absent(failure)
+    _assert_private_absent(spawn_failure.log_line("FixtureCurie", "codex", failure))
+
+    # PC reads the structured failure. The mobile relay may also receive an older
+    # dashboard's generic launcher_exit plus the same recognized rejection.
+    generic = spawn_failure.public({"code": "launcher_exit"})
+    for incoming in (result, {**response, "failure": generic}):
+        receipt = mobile_spawn.Receipt(epoch=None, expiry=0, state="failed")
+        receipt.failed(incoming)
+        public = receipt.public()
+        assert public == {"state": "failed", "failure_reason": "check_settings",
+                          "failure_stage": "settings", "failure_text": text}
+        _assert_private_absent(public)
+
+    # An arbitrary extended diagnostic is not evidence of the fixed cause.
+    if error_code is None:
+        unknown = spawn_failure.describe({"error": error + " " + PRIVATE[0]})
+        assert unknown["code"] == "launcher_exit" and unknown["stage"] == "launcher"
+        _assert_private_absent(unknown)
+
+
 def test_unavailable_claude_cli_uses_its_fixed_name():
     failure = spawn_failure.describe({"error": "could not find the claude a child would run " + PRIVATE[0]})
     assert (failure["code"], failure["cli"], failure["stage"]) == ("cli_missing", "Claude", "startup")
